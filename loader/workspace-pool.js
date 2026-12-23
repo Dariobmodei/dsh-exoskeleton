@@ -3,9 +3,19 @@
  * Guarantees that opening multiple projects or spawning git-worktree workers
  * never cross-contaminates state or overwrites the main workspace directory.
  */
-import { resolve } from "node:path";
+import { existsSync } from "node:fs";
+import { join, resolve } from "node:path";
 
 const WORKTREE_SEGMENT_RE = /^(.*?)[\\/]\.worktrees[\\/][^\\/]+(?:[\\/].*)?$/i;
+
+/** Detect whether a directory is the Exoskeleton plugin's own install directory. */
+export function isPluginInstallDir(dir) {
+  if (typeof dir !== "string" || !dir.trim()) return false;
+  const abs = resolve(dir.trim());
+  const norm = abs.replace(/\\/g, "/").toLowerCase();
+  if (!existsSync(join(abs, "plugin.json"))) return false;
+  return /(^|\/)plugins\/exoskeleton-shell(\/|$)/.test(norm) || /(^|\/)shells\/antigravity(\/|$)/.test(norm);
+}
 
 /** Canonical map key for a workspace directory (case-insensitive on Windows). */
 export function normalizeWorkspaceKey(dir) {

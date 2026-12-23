@@ -8,7 +8,7 @@ import {
   type TimelineReaderWriter,
 } from "../../core/contracts.ts";
 import { adoptDraftIntoStore, collectClosedDraftIds, discardDraftInTimeline } from "./blueprint-drafts.ts";
-import { preparePreviewRegistration, type PreviewItem, type PreviewKind } from "./preview-gallery.ts";
+import { buildDefaultPreviewVersionId, preparePreviewRegistration, type PreviewItem, type PreviewKind } from "./preview-gallery.ts";
 
 /**
  * Living sectioned design blueprint (overview, principles, sections, notes).
@@ -42,7 +42,7 @@ export interface CommitDraftInput { draftId?: string; node: BlueprintNode; whyCh
 export interface PreviewVersion { versionId: string; filePath: string; label: string; registeredAt: string; approvedAt?: string; kind?: PreviewKind; items?: PreviewItem[]; }
 export interface PreviewState { currentVersionId: string | null; approvedVersionId: string | null; versions: PreviewVersion[]; }
 export type PreviewOp = "register" | "switch" | "approve";
-export interface ManagePreviewInput { op: PreviewOp; versionId: string; filePath?: string; label?: string; kind?: PreviewKind; items?: Array<string | PreviewItem>; }
+export interface ManagePreviewInput { op: PreviewOp; versionId?: string; filePath?: string; label?: string; kind?: PreviewKind; items?: Array<string | PreviewItem>; }
 export interface BlueprintStoreOptions { workspaceDir?: string; root?: string; blueprintPath?: string; filePath?: string; }
 
 export const NODE_FIELDS = ["id", "title", "form", "scenario", "capability"] as const;
@@ -297,7 +297,8 @@ export class BlueprintStore {
 
   /** Register, switch, or approve a prototype preview version. */
   managePreview(input: ManagePreviewInput): PreviewState {
-    const versionId = typeof input?.versionId === "string" ? input.versionId.trim() : "";
+    const rawVersionId = typeof input?.versionId === "string" ? input.versionId.trim() : "";
+    const versionId = rawVersionId || (input?.op === "register" ? buildDefaultPreviewVersionId(input.filePath) : "");
     if (!versionId) throw new Error("managePreview 需要非空的 versionId");
     const state = this.loadPreview();
     const existing = state.versions.find((version) => version.versionId === versionId);

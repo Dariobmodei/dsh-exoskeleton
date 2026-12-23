@@ -85,12 +85,23 @@ function resolveRuntimeFilePath() {
   return join(resolveExoHome(), "runtime.json");
 }
 
+function isPluginSelfDir(dir) {
+  if (typeof dir !== "string" || !dir.trim()) return false;
+  const abs = resolve(dir.trim());
+  const norm = abs.replace(/\\/g, "/").toLowerCase();
+  const selfNorm = PLUGIN_ROOT.replace(/\\/g, "/").toLowerCase();
+  if (norm === selfNorm) return true;
+  if (!existsSync(join(abs, "plugin.json"))) return false;
+  return /(^|\/)plugins\/exoskeleton-shell(\/|$)/.test(norm) || /(^|\/)shells\/antigravity(\/|$)/.test(norm);
+}
+
 function resolveDefaultWorkspaceDir() {
-  return (
+  const candidate =
     CLI.workspaceDir ||
     process.env.EXOSKELETON_WORKSPACE?.trim() ||
-    ""
-  );
+    "";
+  if (!candidate || isPluginSelfDir(candidate)) return "";
+  return candidate;
 }
 
 function resolveAppHtmlPath() {
@@ -540,6 +551,7 @@ async function invokeDaemonTool(name, args = {}, opts = {}) {
   const wsDir = typeof opts.workspaceDir === "string" && opts.workspaceDir.trim()
     ? opts.workspaceDir.trim()
     : resolveDefaultWorkspaceDir();
+  const sid = typeof opts.sessionId === "string" && opts.sessionId.trim() ? opts.sessionId.trim() : "";
   const res = await daemonFetch("/tool", {
     method: "POST",
     timeoutMs: opts.timeoutMs || 45000,
@@ -549,6 +561,7 @@ async function invokeDaemonTool(name, args = {}, opts = {}) {
       actor: opts.actor || "antigravity",
       role: opts.role || "coordinator",
       ...(wsDir ? { workspaceDir: wsDir } : {}),
+      ...(sid ? { sessionId: sid } : {}),
     },
   });
   return res?.data !== undefined ? res.data : res;
@@ -594,20 +607,32 @@ function normalizePreviewUrl(origin, rawUrl) {
 function summarizePreviews(state, origin) {
   const raw = state?.previews;
   const versions = Array.isArray(raw?.versions) ? raw.versions : [];
-  const activeId = typeof raw?.activeVersionId === "string" ? raw.activeVersionId : "";
+  const activeId = typeof raw?.currentVersionId === "string" && raw.currentVersionId
+    ? raw.currentVersionId
+    : (typeof raw?.activeVersionId === "string" ? raw.activeVersionId : "");
+  const approvedId = typeof raw?.approvedVersionId === "string" ? raw.approvedVersionId : "";
+  const wsDir = typeof state?.workspaceDir === "string" ? state.workspaceDir : "";
+  const wsParam = wsDir ? `workspaceDir=${encodeURIComponent(wsDir)}&` : "";
   return {
     activeVersionId: activeId,
+    currentVersionId: activeId,
+    approvedVersionId: approvedId,
     count: versions.length,
-    items: versions.slice(-12).reverse().map((v) => ({
-      id: v?.id || "",
-      label: v?.label || v?.filePath || v?.id || "未命名预览",
-      kind: v?.kind || "web",
-      status: v?.approved ? "approved" : (v?.id === activeId ? "active" : "draft"),
-      approved: Boolean(v?.approved),
-      filePath: v?.filePath || "",
-      url: normalizePreviewUrl(origin, v?.url || (v?.id ? `/api/workbench-v2/preview/${encodeURIComponent(v.id)}/` : "")),
-      createdAt: v?.createdAt || "",
-    })),
+    items: versions.slice(-12).reverse().map((v) => {
+      const vid = v?.versionId || v?.id || "";
+      const approved = Boolean(v?.approved || v?.approvedAt || (vid && approvedId === vid));
+      return {
+        id: vid,
+        versionId: vid,
+        label: v?.label || v?.filePath || vid || "未命名预览",
+        kind: v?.kind || "web",
+        status: approved ? "approved" : (vid && vid === activeId ? "active" : "draft"),
+        approved,
+        filePath: v?.filePath || "",
+        url: normalizePreviewUrl(origin, v?.url || (vid ? `/api/workbench-v2/preview?${wsParam}versionId=${encodeURIComponent(vid)}` : "")),
+        createdAt: v?.registeredAt || v?.createdAt || "",
+      };
+    }),
   };
 }
 
@@ -617,10 +642,15 @@ function summarizeTickets(state) {
     return { total: 0, backlog: 0, inProgress: 0, inReview: 0, done: 0, blocked: 0, items: [] };
   }
   const cols = snap.columns && typeof snap.columns === "object" ? snap.columns : {};
-  const listFrom = (k) => (Array.isArray(cols[k]) ? cols[k] : []);
+  const listFrom = (...keys) => {
+    for (const k of keys) {
+      if (Array.isArray(cols[k])) return cols[k];
+    }
+    return [];
+  };
   const backlog = listFrom("backlog");
-  const inProgress = listFrom("in_progress");
-  const inReview = listFrom("in_review");
+  const inProgress = listFrom("inProgress", "in_progress");
+  const inReview = listFrom("inReview", "in_review");
   const done = listFrom("done");
   const blocked = listFrom("blocked");
   const all = [...inProgress, ...inReview, ...blocked, ...backlog, ...done];
@@ -632,9 +662,12 @@ function summarizeTickets(state) {
     done: done.length,
     blocked: blocked.length,
     items: all.slice(0, 8).map((t) => ({
-      id: t?.id || "",
-      title: t?.title || t?.goal || t?.id || "未命名任务",
+      id: t?.ticketId || t?.id || "",
+      ticketId: t?.ticketId || t?.id || "",
+      title: t?.title || t?.goal || t?.ticketId || t?.id || "未命名任务",
       column: t?.column || "",
+      hold: Boolean(t?.hold),
+      dependsOn: Array.isArray(t?.dependsOn) ? t.dependsOn : [],
       roleId: t?.roleId || "",
       updatedAt: t?.updatedAt || "",
     })),
@@ -780,18 +813,24 @@ function summarizeVault(state, cortexCards = null) {
 
 async function buildUiSnapshot(opts = {}) {
   const daemon = await ensureDaemonAndRegister(opts.forceRefresh === true);
-  const wsParam = typeof opts.workspaceDir === "string" && opts.workspaceDir.trim()
-    ? `?workspaceDir=${encodeURIComponent(opts.workspaceDir.trim())}`
-    : "";
+  const qs = new URLSearchParams();
+  if (typeof opts.workspaceDir === "string" && opts.workspaceDir.trim()) qs.set("workspaceDir", opts.workspaceDir.trim());
+  if (typeof opts.sessionId === "string" && opts.sessionId.trim()) qs.set("sessionId", opts.sessionId.trim());
+  const wsParam = qs.toString() ? `?${qs.toString()}` : "";
+  const strictWorkspace = opts.strictWorkspace === true && Boolean(wsParam);
+
+  const statePromise = strictWorkspace
+    ? daemonFetch(`/state${wsParam}`, { method: "GET", timeoutMs: 4000 })
+    : daemonFetch(`/state${wsParam}`, { method: "GET", timeoutMs: 4000 }).catch(() => ({}));
 
   const [health, caps, state, parts, mobilePass, cortexCards, surfaceState, remoteStatus, mobileHostsRes, pairUriRes, memorySync, safetyStatus, blindReviewState] = await Promise.all([
     daemonFetch("/health", { method: "GET", timeoutMs: 2000 }).catch(() => ({ ok: true, pid: daemon.pid, version: daemon.version })),
     daemonFetch("/capabilities", { method: "GET", timeoutMs: 2500 }).catch(() => ({ ok: true, connectedShells: [], effectiveCapabilities: [] })),
-    daemonFetch(`/state${wsParam}`, { method: "GET", timeoutMs: 4000 }).catch(() => ({})),
+    statePromise,
     daemonFetch(`/parts${wsParam}`, { method: "GET", timeoutMs: 3000 }).catch(() => ([])),
     daemonFetch("/mobile/precomputed-pass", { method: "GET", timeoutMs: 2500 }).catch(() => null),
     daemonFetch("/api/exoskeleton/memory/cards", { method: "GET", timeoutMs: 3000 }).catch(() => null),
-    daemonFetch("/api/exoskeleton/surface/state", { method: "GET", timeoutMs: 2500 }).catch(() => null),
+    daemonFetch(`/api/exoskeleton/surface/state${wsParam}`, { method: "GET", timeoutMs: 2500 }).catch(() => null),
     daemonFetch("/api/exoskeleton/remote/status", { method: "GET", timeoutMs: 2500 }).catch(() => null),
     daemonFetch("/api/exoskeleton/mobile/hosts", { method: "GET", timeoutMs: 2500 }).catch(() => null),
     daemonFetch("/mobile/pair-uri", { method: "GET", timeoutMs: 2500 }).catch(() => null),
@@ -1049,10 +1088,12 @@ const TOOL_DEFINITIONS = [
           description: "op=preview 时的子动作，默认 list。",
         },
         filePath: { type: "string", description: "工作区内待预览文件或图集目录路径（previewOp=register）。" },
-        versionId: { type: "string", description: "预览版本 ID（previewOp=switch|approve）。" },
+        versionId: { type: "string", description: "预览版本 ID（previewOp=register 时可省略自动生成；switch|approve 时必填）。" },
         label: { type: "string", description: "预览标题标签（previewOp=register）。" },
         kind: { type: "string", enum: ["web", "images", "markdown", "table"], description: "可选预览类型。" },
+        items: { type: "array", items: { type: "object", additionalProperties: true }, description: "可选多图预览列表。" },
         workspaceDir: { type: "string", description: "可选：指定工作区目录。" },
+        sessionId: { type: "string", description: "可选：指定会话 ID。" },
       },
       required: ["op"],
       additionalProperties: true,
@@ -1088,6 +1129,7 @@ const TOOL_DEFINITIONS = [
         needDecision: { type: "boolean", description: "可选：是否登记为待拍板问题。" },
         options: { type: "array", items: { type: "string" }, description: "可选：供拍板选择的候选方案。" },
         workspaceDir: { type: "string", description: "可选：指定工作区目录。" },
+        sessionId: { type: "string", description: "可选：指定会话 ID。" },
       },
       required: ["op"],
       additionalProperties: true,
@@ -1109,7 +1151,8 @@ const TOOL_DEFINITIONS = [
         },
         organId: { type: "string", description: "op=call 时目标扩展器官 ID、内核工具名或总线能力 ID。" },
         action: { type: "string", description: "op=call 时要执行的子动作名称。" },
-        args: { type: "object", additionalProperties: true, description: "op=call 时的结构化参数对象。" },
+        args: { type: "object", additionalProperties: true, description: "op=call 时的结构化参数对象（同时向下兼容 payload）。" },
+        payload: { type: "object", additionalProperties: true, description: "向下兼容别名：等同于 args。" },
         task: { type: "string", description: "op=call 走总线借力时的可选任务说明。" },
         idempotent: { type: "boolean", description: "op=call 时标记是否为只读幂等操作（默认 false）。" },
         timeoutMs: { type: "number", description: "op=call 时的可选超时毫秒。" },
@@ -1178,6 +1221,7 @@ const TOOL_DEFINITIONS = [
         },
         taskGlass: { type: "object", description: "可选：嵌套形式的 taskGlass 对象。", additionalProperties: true },
         workspaceDir: { type: "string", description: "可选：指定工作区目录。" },
+        sessionId: { type: "string", description: "可选：指定会话 ID。" },
       },
       required: ["op"],
       additionalProperties: true,
@@ -1363,13 +1407,15 @@ async function handleExoMemory(args = {}) {
 
 async function handleExoExec(args = {}) {
   const op = String(args.op || "state").trim().toLowerCase();
-  const wsDir = typeof args.workspaceDir === "string" ? args.workspaceDir : undefined;
+  const wsDir = typeof args.workspaceDir === "string" && args.workspaceDir.trim() ? args.workspaceDir.trim() : undefined;
+  const sid = typeof args.sessionId === "string" && args.sessionId.trim() ? args.sessionId.trim() : undefined;
 
   if (op === "state") {
-    const snap = await buildUiSnapshot({ workspaceDir: wsDir });
+    const snap = await buildUiSnapshot({ workspaceDir: wsDir, sessionId: sid, strictWorkspace: Boolean(wsDir || sid) });
+    const hitWs = snap.workspace.dir || wsDir || "";
     return okResult(
-      `中枢在线（端口 ${snap.daemon.port}），工作区 ${snap.workspace.name}，手机：${snap.mobile.statusLabel}，预览 ${snap.previews.count} 项，工单 ${snap.tickets.total} 个。`,
-      snap,
+      `中枢在线（端口 ${snap.daemon.port}），工作区：${hitWs}（${snap.workspace.name}），手机：${snap.mobile.statusLabel}，预览 ${snap.previews.count} 项，工单 ${snap.tickets.total} 个。`,
+      { ...snap, workspaceDir: hitWs },
     );
   }
 
@@ -1503,14 +1549,18 @@ async function handleExoExec(args = {}) {
     const previewOp = String(args.previewOp || "list").trim().toLowerCase();
     const daemon = await ensureDaemonAndRegister(false);
     if (previewOp === "list") {
-      const wsQuery = wsDir ? `?workspaceDir=${encodeURIComponent(wsDir)}` : "";
+      const qs = new URLSearchParams();
+      if (wsDir) qs.set("workspaceDir", wsDir);
+      if (sid) qs.set("sessionId", sid);
+      const wsQuery = qs.toString() ? `?${qs.toString()}` : "";
       const state = await daemonFetch(`/state${wsQuery}`, { method: "GET", timeoutMs: 4000 });
+      const hitWs = String(state?.workspaceDir || wsDir || "");
       const previews = summarizePreviews(state, daemon.origin);
       return okResult(
         previews.count > 0
-          ? `当前共有 ${previews.count} 个预览成品：\n${previews.items.map((p) => `- ${p.label} (${p.kind}) → ${p.url}`).join("\n")}`
-          : "当前工作区还没有已登记的预览成品。",
-        { ok: true, op, previewOp, previews },
+          ? `工作区：${hitWs}\n当前共有 ${previews.count} 个预览成品：\n${previews.items.map((p) => `- ${p.label} (${p.kind}) → ${p.url}`).join("\n")}`
+          : `工作区：${hitWs}\n当前工作区还没有已登记的预览成品。`,
+        { ok: true, op, previewOp, workspaceDir: hitWs, previews },
       );
     }
     if (["register", "switch", "approve"].includes(previewOp)) {
@@ -1525,9 +1575,10 @@ async function handleExoExec(args = {}) {
           ...(args.kind ? { kind: String(args.kind) } : {}),
           ...(Array.isArray(args.items) ? { items: args.items } : {}),
         },
-        { workspaceDir: wsDir },
+        { workspaceDir: wsDir, sessionId: sid },
       );
-      return okResult(`预览操作 ${previewOp} 已完成：\n${clipText(JSON.stringify(data, null, 2), 8000)}`, { ok: true, op, previewOp, data });
+      const hitWs = String(data?.workspaceDir || wsDir || "");
+      return okResult(`工作区：${hitWs}\n预览操作 ${previewOp} 已完成：\n${clipText(JSON.stringify(data, null, 2), 8000)}`, { ok: true, op, previewOp, workspaceDir: hitWs, data });
     }
     return errorResult(`未知的 previewOp：${previewOp}`);
   }
@@ -1562,13 +1613,28 @@ async function handleExoBus(args = {}) {
 }
 
 async function handleExoOrgan(args = {}) {
-  const op = String(args.op || "list").trim().toLowerCase();
+  const validOps = ["list", "call", "adapter_spec", "assemble", "surface_state"];
+  const op = String(args.op || "").trim().toLowerCase();
+  if (!op) {
+    return errorResult(
+      `exo_organ 必须显式指定 op 参数（合法值：${validOps.join(" | ")}），拒绝静默回落到 list`,
+      { validOps },
+    );
+  }
   if (op === "call" && !String(args.organId || "").trim()) {
     return errorResult("exo_organ(call) 需要提供非空的 organId");
   }
+  const normalizedArgs = args.args && typeof args.args === "object" && !Array.isArray(args.args)
+    ? args.args
+    : (args.payload && typeof args.payload === "object" && !Array.isArray(args.payload) ? args.payload : undefined);
   return callCoreMcp(
     "exo_organ",
-    { ...args, op, ...(op === "assemble" && !args.trigger ? { trigger: "agent" } : {}) },
+    {
+      ...args,
+      op,
+      ...(normalizedArgs !== undefined ? { args: normalizedArgs } : {}),
+      ...(op === "assemble" && !args.trigger ? { trigger: "agent" } : {}),
+    },
     op === "call" ? Math.min(50000, Math.max(5000, Number(args.timeoutMs) || 20000)) : 10000,
   );
 }

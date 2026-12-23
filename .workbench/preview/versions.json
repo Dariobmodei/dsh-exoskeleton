@@ -1,5 +1,5 @@
 {
-  "currentVersionId": "sandbox-v1",
+  "currentVersionId": "exo-blueprint-sandbox-v2",
   "approvedVersionId": "sandbox-v1",
   "versions": [
     {
@@ -15,6 +15,41 @@
       "label": "跨端触手原型 v1",
       "registeredAt": "2026-12-02T12:44:59.338Z",
       "approvedAt": "2026-12-03T03:53:26.224Z"
+    },
+    {
+      "versionId": "exo-blueprint-sandbox-v2",
+      "filePath": "docs/design/exoskeleton-blueprint-sandbox.html",
+      "label": "外骨骼完整设计蓝图交互沙盒（全 8 板块 + 大脑手脚借力演示）",
+      "registeredAt": "2026-12-22T12:53:18.651Z",
+      "kind": "web"
+    },
+    {
+      "versionId": "exo-design-master-md",
+      "filePath": "docs/design/exoskeleton-master-design.md",
+      "label": "设计原件 1：外骨骼总架构设计文档（含全 245 轮补齐共识）",
+      "registeredAt": "2026-12-22T12:53:19.109Z",
+      "kind": "markdown"
+    },
+    {
+      "versionId": "exo-design-desktop-md",
+      "filePath": "docs/design/exoskeleton-desktop-app-design.md",
+      "label": "设计原件 2：Electron 桌面本体与宿主侧栏设计蓝图",
+      "registeredAt": "2026-12-22T12:53:19.471Z",
+      "kind": "markdown"
+    },
+    {
+      "versionId": "exo-design-shellmind-md",
+      "filePath": "docs/design/shellmind-v4-ux-design.md",
+      "label": "设计原件 3：ShellMind 4.0 手机与平板设计规范",
+      "registeredAt": "2026-12-22T12:53:19.753Z",
+      "kind": "markdown"
+    },
+    {
+      "versionId": "exoskeleton-wish-vision-mxyrjexy-73276f",
+      "filePath": "docs/design/exoskeleton-wish-vision.md",
+      "label": "设计愿景讨论稿 0.1：一个外骨骼，剩下的全靠许愿",
+      "registeredAt": "2026-12-22T13:52:12.649Z",
+      "kind": "markdown"
     }
   ]
 }

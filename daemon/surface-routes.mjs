@@ -75,7 +75,7 @@ function normSteps(raw) {
   if (!Array.isArray(raw)) return null;
   return raw.slice(0, 8).map((x) => {
     if (!x || typeof x !== "object") return null;
-    const title = clean(x.title, 120);
+    const title = clean(x.title || x.label, 120);
     if (!title) return null;
     const detail = clean(x.detail, 180);
     const sec = typeof x.elapsedSec === "number" && Number.isFinite(x.elapsedSec) && x.elapsedSec >= 0 ? Math.round(x.elapsedSec) : undefined;
@@ -157,10 +157,23 @@ export function mountSurfaceRoutes(webServer, opts = {}) {
     try { atomicWriteJson(prefsPath, { version: 1, pinned: [...pinnedSet], updatedAt }); } catch {}
   };
 
-  function buildCatalog() {
-    let snap = null, wsDir = "";
-    try { snap = typeof opts.getStateSnapshot === "function" ? opts.getStateSnapshot() : null; } catch {}
-    try { wsDir = typeof opts.getWorkspaceDir === "function" ? String(opts.getWorkspaceDir() || "").trim() : ""; } catch {}
+  function resolveTargetWorkspace(requestedWs) {
+    const cleanReq = typeof requestedWs === "string" ? requestedWs.trim() : "";
+    try {
+      if (typeof opts.getWorkspaceDir === "function") {
+        const out = opts.getWorkspaceDir(cleanReq || undefined);
+        return typeof out === "string" ? out.trim() : "";
+      }
+    } catch (err) {
+      if (cleanReq) throw err;
+    }
+    return cleanReq;
+  }
+
+  function buildCatalog(requestedWs) {
+    let snap = null;
+    const wsDir = resolveTargetWorkspace(requestedWs);
+    try { snap = typeof opts.getStateSnapshot === "function" ? opts.getStateSnapshot(wsDir || undefined) : null; } catch {}
     const mobileOn = mobileOnlineFrom(snap);
     const hasGit = !wsDir || existsSync(join(wsDir, ".git"));
     return SURFACE_MODULE_CATALOG.map((item) => {
@@ -199,14 +212,22 @@ export function mountSurfaceRoutes(webServer, opts = {}) {
     };
   }
 
-  function getState() {
+  function getState(requestedWs) {
+    const wsDir = resolveTargetWorkspace(requestedWs);
     const assembled = [...assembledMap.values()].sort((a, b) => {
       if (a.id === "glass" && b.id !== "glass") return -1;
       if (b.id === "glass" && a.id !== "glass") return 1;
       if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
       return String(b.assembledAt).localeCompare(String(a.assembledAt));
     });
-    return { ok: true, assembled, catalog: buildCatalog(), taskGlass: buildTaskGlass(), updatedAt };
+    return {
+      ok: true,
+      ...(wsDir ? { workspaceDir: wsDir } : {}),
+      assembled,
+      catalog: buildCatalog(wsDir || undefined),
+      taskGlass: buildTaskGlass(),
+      updatedAt,
+    };
   }
 
   function patchGlass(p, nowIso) {
@@ -262,7 +283,8 @@ export function mountSurfaceRoutes(webServer, opts = {}) {
     }
     updatedAt = nowIso;
     if (trigger === "human" && dismissed.size > 0) savePrefs();
-    const snap = getState();
+    const reqWs = typeof body.workspaceDir === "string" && body.workspaceDir.trim() ? body.workspaceDir.trim() : undefined;
+    const snap = getState(reqWs);
     emitEvent("surface.updated", snap);
     return snap;
   }
@@ -336,9 +358,17 @@ export function mountSurfaceRoutes(webServer, opts = {}) {
       try { await fn(req, res); } catch (err) { sendJson(res, 400, { ok: false, error: err instanceof Error ? err.message : String(err) }); }
     },
   });
+  const parseQueryWs = (req) => {
+    try { return new URL(req?.url || "/", "http://127.0.0.1").searchParams.get("workspaceDir")?.trim() || undefined; }
+    catch { return undefined; }
+  };
   const disposers = [
-    reg("/api/exoskeleton/surface/state", "GET", (_req, res) => sendJson(res, 200, getState())),
-    reg("/api/exoskeleton/surface/assemble", "POST", async (req, res) => sendJson(res, 200, assemble(await readJsonBody(req)))),
+    reg("/api/exoskeleton/surface/state", "GET", (req, res) => sendJson(res, 200, getState(parseQueryWs(req)))),
+    reg("/api/exoskeleton/surface/assemble", "POST", async (req, res) => {
+      const b = await readJsonBody(req);
+      const qWs = parseQueryWs(req);
+      sendJson(res, 200, assemble(qWs && !b.workspaceDir ? { ...b, workspaceDir: qWs } : b));
+    }),
     reg("/api/exoskeleton/surface/pin", "POST", async (req, res) => { const b = await readJsonBody(req); sendJson(res, 200, setPin(b.moduleId, b.pinned)); }),
     reg("/api/exoskeleton/surface/pulse", "POST", async (req, res) => sendJson(res, 200, recordAutoPulse(await readJsonBody(req)))),
   ];

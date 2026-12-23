@@ -73,8 +73,15 @@ export const sendJson = (res: any, status: number, body: unknown): void => {
   res.end?.(safeJson(body));
 };
 
-export const sendError = (res: any, status: number, error: unknown): void =>
-  sendJson(res, status, { error: error instanceof Error ? error.message : String(error) });
+export const sendError = (res: any, status: number, error: unknown): void => {
+  const rec = error && typeof error === "object" ? (error as { status?: number; reason?: string }) : null;
+  const code = typeof rec?.status === "number" && rec.status >= 400 && rec.status < 600 ? rec.status : status;
+  sendJson(res, code, {
+    ok: false,
+    error: error instanceof Error ? error.message : String(error),
+    ...(typeof rec?.reason === "string" && rec.reason ? { reason: rec.reason } : {}),
+  });
+};
 
 export const allowMethod = (req: Req, res: any, method: string): boolean => {
   if ((req.method ?? "GET").toUpperCase() === method) return true;

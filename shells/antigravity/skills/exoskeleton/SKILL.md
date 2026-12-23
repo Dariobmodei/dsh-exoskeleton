@@ -21,7 +21,9 @@ description: 在任意反重力对话中直连本机独立外骨骼服务：打�
 | 查手机状态、配对或让手机后台查软件 | `exo_exec({ "op": "mobile_status" })` | `mobile` 优先用 `bg_scroll_collect` 纯文本+本地离线识字直采；也支持 `mobile_pair`、`preview`、`state` |
 | 查整机可用能力或跨软件借力 | `exo_bus({ "op": "directory" })` | 支持 `status`、`capabilities`、`directory`、`borrow`（可传 `dryRun: true` 预检）、`sync`、`timeline` |
 | 运行循环工作流或扩展器官 | `exo_organ({ "op": "call", "organId": "workflow-loop", "action": "list_definitions" })` | 统一调用热插拔器官：`workflow-loop`（带自动备份与手机拍板的循环流程）、`war-room`（多方协作）、`adaptive-swarm`（并行隔离与预演合并） |
-| 按需显示功能卡片与任务进度 | `exo_organ({ "op": "assemble", "modules": ["glass", "undo"], "goal": "...", "steps": [...] })` | 支持 `assemble`、`surface_state`、`list`、`adapter_spec` |
+| 读写项目蓝图、沙盒预览与批注 | `exo_organ({ "op": "call", "organId": "wb_plan", "args": { "action": "overview", ... }, "workspaceDir": "<项目目录>" })` | 支持 `overview` / `commit` / `remove` / `draft` / `adopt_draft` / `discard_draft` / `annotate` / `preview`（登记可省略 `versionId` 自动生成）；完整示范见 `shells/BLUEPRINT_KIT.md` |
+| 拆出施工工单、待派池开闸或提问拍板 | `exo_organ({ "op": "call", "organId": "wb_ticket", "args": { "action": "dispatch", "nodeId": "...", "hold": true }, "workspaceDir": "<项目目录>" })` | 支持 `dispatch` / `quick` / `release` / `start` / `rework` / `intervene` / `defer` / `resolve_question` / `snapshot` |
+| 按需显示功能卡片与任务进度 | `exo_organ({ "op": "assemble", "modules": ["glass", "undo"], "goal": "...", "steps": [{ "title": "...", "status": "in_progress" }] })` | 必须显式传 `op`（`list` / `call` / `adapter_spec` / `assemble` / `surface_state`）；`steps` 推荐用 `title`（向下兼容 `label`） |
 
 ## 新用户首次破冰（AI 强干预引导）
 
@@ -38,4 +40,5 @@ description: 在任意反重力对话中直连本机独立外骨骼服务：打�
 3. **查经验先搜记忆，挑刺用盲审**：先用 `exo_memory(op="search")` 找线索再按行 `read`；审稿或客观挑错时传 `blindReview: true` 临时屏蔽旧套路剧本。
 4. **缺工具先查能力地图**：遇到浏览器操控、桌面操作或本机命令行需求，先 `exo_bus(op="directory")` 查看现成插件或在线宿主，优先直接复用或借力。
 5. **操控手机先看状态、优先文字采集**：先 `exo_exec(op="mobile_status")`，多页信息收集优先 `bg_scroll_collect` 省流量。
-6. **长任务及时在界面呈现进展**：适时调 `exo_organ(op="assemble")` 显示任务进度与撤销入口，让用户随时看得见进展、随时可叫停。
+6. **多工作区操作务必显式传 `workspaceDir`**：读写项目蓝图（`wb_plan`）、工单（`wb_ticket`）、预览（`exo_exec(preview)`）或共享时间线（`exo_bus(sync|timeline)`）时，始终传入目标项目的真实 `workspaceDir`，绝不混用默认工作区；完整端到端范例见 `shells/BLUEPRINT_KIT.md`。
+7. **长任务及时在界面呈现进展**：适时调 `exo_organ(op="assemble")` 显示任务进度与撤销入口，让用户随时看得见进展、随时可叫停。

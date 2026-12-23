@@ -1,5 +1,24 @@
+import { createHash } from "node:crypto";
 import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { basename, extname, isAbsolute, relative, resolve, sep } from "node:path";
+
+export function buildDefaultPreviewVersionId(filePath?: string): string {
+  const clean = typeof filePath === "string" ? filePath.trim() : "";
+  const rawName = clean ? basename(clean.replace(/[\\/]+$/, "")) : "";
+  const ext = rawName ? extname(rawName) : "";
+  const base = ext && rawName.length > ext.length ? rawName.slice(0, -ext.length) : rawName;
+  const stem = base
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 28) || "preview";
+  const ts = Date.now().toString(36);
+  const hash = createHash("sha1")
+    .update(`${clean}|${Date.now()}|${Math.random()}`)
+    .digest("hex")
+    .slice(0, 6);
+  return `${stem}-${ts}-${hash}`;
+}
 
 export type PreviewKind = "web" | "images" | "markdown" | "table";
 export interface PreviewItem { path: string; label?: string; }

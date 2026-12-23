@@ -150,7 +150,12 @@ function enrichCallPayload(req) {
   const wsDir = resolveWorkspaceDir();
   const params = req.params && typeof req.params === "object" && !Array.isArray(req.params) ? req.params : {};
   const args = params.arguments && typeof params.arguments === "object" && !Array.isArray(params.arguments) ? { ...params.arguments } : {};
-  if (wsDir && args.workspaceDir === undefined) args.workspaceDir = wsDir;
+  const hasExplicitWs = typeof args.workspaceDir === "string" && args.workspaceDir.trim().length > 0;
+  const nestedWs = !hasExplicitWs && args.args && typeof args.args === "object" && typeof args.args.workspaceDir === "string" && args.args.workspaceDir.trim()
+    ? args.args.workspaceDir.trim()
+    : "";
+  if (nestedWs) args.workspaceDir = nestedWs;
+  else if (wsDir && args.workspaceDir === undefined) args.workspaceDir = wsDir;
   return { ...req, params: { ...params, arguments: args } };
 }
 

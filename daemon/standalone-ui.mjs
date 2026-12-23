@@ -179,6 +179,9 @@ ${bridgeScriptTag ? `${bridgeScriptTag}\n` : ""}<style>${renderCockpitStyles()}<
           <svg class="ic ic-sm" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16"/></svg>
         </button>
         <span class="topic-title" id="topTopicTitle">桌面外骨骼</span>
+        <div class="ws-picker-wrap hidden" id="wsPickerWrap" title="切换当前查看的项目工作区">
+          <select class="ws-select" id="workspaceSelect" aria-label="切换项目工作区"></select>
+        </div>
       </div>
 
       <div class="topbar-right">
@@ -342,7 +345,7 @@ ${bridgeScriptTag ? `${bridgeScriptTag}\n` : ""}<style>${renderCockpitStyles()}<
     <div class="right-header">
       <div class="right-tabs">
         <button type="button" class="right-tab active" data-rtab="monitor">实时监控</button>
-        <button type="button" class="right-tab" data-rtab="preview">成品预览</button>
+        <button type="button" class="right-tab" data-rtab="preview">蓝图与预览</button>
         <button type="button" class="right-tab" data-rtab="memory">记忆柜</button>
       </div>
       <button type="button" class="icon-btn" id="closeRightBtn" title="关闭画板">
@@ -503,14 +506,36 @@ ${bridgeScriptTag ? `${bridgeScriptTag}\n` : ""}<style>${renderCockpitStyles()}<
           <div class="preview-frame-head">
             <div>
               <div class="preview-frame-title">成品预览画板</div>
-              <div class="preview-frame-sub">网页原型、图表与回传画面会实时呈现在这里</div>
+              <div class="preview-frame-sub" id="previewWorkspaceSub">网页原型、图表与回传画面会实时呈现在这里</div>
             </div>
             <span class="pill-green" id="previewStatusPill">实时预览</span>
           </div>
+          <div class="preview-ver-bar hidden" id="previewVersionBar" aria-label="切换预览版本"></div>
           <iframe id="previewFrame" class="preview-iframe" title="成品实时预览"></iframe>
           <div class="preview-fallback" id="previewFallback" style="display:none">
             当前暂无正在展示的预览页面。有新成品生成时会自动同步到这里。
           </div>
+        </div>
+
+        <div class="sm-card bp-card" id="blueprintBoardCard">
+          <div class="bp-card-head">
+            <div class="bp-card-title">项目蓝图</div>
+            <span class="deliverable-status-pill" id="bpCountBadge">0 节</span>
+          </div>
+          <div class="bp-overview-box" id="bpOverviewBox"></div>
+          <div class="bp-tree-box" id="blueprintTreeBox"></div>
+        </div>
+
+        <div class="sm-card tk-card" id="ticketBoardCard">
+          <div class="tk-card-head">
+            <div class="bp-card-title">工单看板</div>
+            <div style="display:inline-flex;align-items:center;gap:6px">
+              <span class="deliverable-status-pill" id="tkCountBadge">0 单</span>
+              <button type="button" class="btn-mini primary hidden" id="ticketReleaseAllBtn" data-ticket-release-all="1">全部开闸</button>
+            </div>
+          </div>
+          <div class="tk-summary" id="tkSummaryRow"></div>
+          <div class="tk-list" id="ticketBoardBox"></div>
         </div>
 
         <div class="preview-note">

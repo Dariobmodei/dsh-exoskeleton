@@ -2,13 +2,15 @@
  * Standard L2 Streamable-HTTP JSON-RPC 2.0 MCP endpoint (`daemon/mcp-http-routes.mjs`).
  * Exposes the 4 fixed orthogonal primitives (`exo_memory`, `exo_exec`, `exo_bus`, `exo_organ`)
  * at `POST /api/exoskeleton/mcp` for zero-config clients (Cursor, Claude Desktop, etc.).
- * Pure Node ESM, zero external dependencies, strictly <= 260 LOC.
+ * Pure Node ESM, zero external dependencies.
  */
 import { randomUUID } from "node:crypto";
 
 const MCP_PATH = "/api/exoskeleton/mcp";
 const SERVER_NAME = "exoskeleton-core-mcp";
 const STAGE1_THRESHOLD_CHARS = 12288;
+const VALID_ORGAN_OPS = Object.freeze(["list", "call", "adapter_spec", "assemble", "surface_state"]);
+const CORE_TOOL_PRIORITY = Object.freeze(["wb_plan", "wb_ticket", "wb_sync", "wb_surface"]);
 
 export const MCP_HTTP_TOOLS = Object.freeze([
   {
@@ -34,13 +36,15 @@ export const MCP_HTTP_TOOLS = Object.freeze([
   },
   {
     name: "exo_exec",
-    description: "直连本机外骨骼中枢查看状态(state)、手机伴侣状态(mobile_status)、配对码(mobile_pair)、后台操控手机(mobile)或管理预览(preview)。",
+    description: "直连本机外骨骼中枢查看状态(state)、手机伴侣状态(mobile_status)、配对码(mobile_pair)、后台操控手机(mobile)或管理预览(preview)。支持显式传 workspaceDir / sessionId。",
     inputSchema: {
       type: "object",
       properties: {
         op: { type: "string", enum: ["state", "mobile_status", "mobile_pair", "mobile", "preview"] },
-        mobileOp: { type: "string" }, pairAction: { type: "string" }, previewOp: { type: "string" },
-        app: { type: "string" }, query: { type: "string" }, filePath: { type: "string" }, label: { type: "string" },
+        mobileOp: { type: "string" }, pairAction: { type: "string" }, previewOp: { type: "string", enum: ["list", "register", "switch", "approve"] },
+        app: { type: "string" }, query: { type: "string" }, filePath: { type: "string" }, versionId: { type: "string" },
+        label: { type: "string" }, kind: { type: "string" }, items: { type: "array", items: { type: "object" } },
+        workspaceDir: { type: "string" }, sessionId: { type: "string" },
       },
       required: ["op"],
       additionalProperties: true,
@@ -48,7 +52,7 @@ export const MCP_HTTP_TOOLS = Object.freeze([
   },
   {
     name: "exo_bus",
-    description: "查询中枢健康状态(status)、能力明细(capabilities)、可借能力目录(directory)、跨宿主借力(borrow)或读写共享时间线(sync/timeline)。",
+    description: "查询中枢健康状态(status)、能力明细(capabilities)、可借能力目录(directory)、跨宿主借力(borrow)或读写共享时间线(sync/timeline)。支持显式传 workspaceDir / sessionId。",
     inputSchema: {
       type: "object",
       properties: {
@@ -56,6 +60,7 @@ export const MCP_HTTP_TOOLS = Object.freeze([
         capability: { type: "string" }, targetHostId: { type: "string" }, task: { type: "string" },
         action: { type: "string" }, args: { type: "object" }, dryRun: { type: "boolean" }, idempotent: { type: "boolean" },
         topic: { type: "string" }, message: { type: "string" }, to: { type: "string" },
+        workspaceDir: { type: "string" }, sessionId: { type: "string" },
       },
       required: ["op"],
       additionalProperties: true,
@@ -63,14 +68,17 @@ export const MCP_HTTP_TOOLS = Object.freeze([
   },
   {
     name: "exo_organ",
-    description: "列出已挂载零件(list)、调用扩展器官或工具(call)、按需装配功能面板(assemble/surface_state，含新手首次破冰时按需求现场点亮对应单张卡片)或读取自适配契约(adapter_spec)。",
+    description: "列出已挂载零件与工具(list)、调用扩展器官或内核工具(call)、按需装配功能面板(assemble/surface_state)或读取自适配契约(adapter_spec)。支持显式传 workspaceDir / sessionId。",
     inputSchema: {
       type: "object",
       properties: {
         op: { type: "string", enum: ["list", "call", "adapter_spec", "assemble", "surface_state"] },
-        organId: { type: "string" }, action: { type: "string" }, args: { type: "object" }, idempotent: { type: "boolean" },
+        organId: { type: "string" }, action: { type: "string" }, args: { type: "object" }, payload: { type: "object" },
+        idempotent: { type: "boolean" },
         modules: { type: "array", items: { type: "string" } }, dismiss: { type: "array", items: { type: "string" } },
         reason: { type: "string" }, taskGlass: { type: "object" },
+        steps: { type: "array", items: { type: "object", properties: { title: { type: "string" }, status: { type: "string" }, detail: { type: "string" }, elapsedSec: { type: "number" } } } },
+        workspaceDir: { type: "string" }, sessionId: { type: "string" },
       },
       required: ["op"],
       additionalProperties: true,
@@ -81,15 +89,31 @@ export const MCP_HTTP_TOOLS = Object.freeze([
 const okTool = (text, structuredContent) => ({ content: [{ type: "text", text }], structuredContent });
 const errTool = (msg, detail = {}) => ({ isError: true, content: [{ type: "text", text: `操作未完成：${msg}` }], structuredContent: { ok: false, error: msg, ...detail } });
 
+function extractWsCtx(args = {}) {
+  const ctx = {};
+  if (typeof args.workspaceDir === "string" && args.workspaceDir.trim()) ctx.workspaceDir = args.workspaceDir.trim();
+  if (typeof args.sessionId === "string" && args.sessionId.trim()) ctx.sessionId = args.sessionId.trim();
+  return ctx;
+}
+
+function extractOrganArgs(args = {}) {
+  if (args.args && typeof args.args === "object" && !Array.isArray(args.args)) return { ...args.args };
+  if (args.payload && typeof args.payload === "object" && !Array.isArray(args.payload)) return { ...args.payload };
+  return {};
+}
+
 export function mountMcpHttpRoutes(webServer, opts = {}) {
   if (!webServer || typeof webServer.register !== "function") throw new TypeError("mountMcpHttpRoutes requires WebServer.register()");
   const checkAccess = typeof opts.checkAccess === "function" ? opts.checkAccess : () => ({ ok: true, status: 200, error: "" });
   const cortex = opts.cortex;
   const invokeKernelTool = typeof opts.invokeKernelTool === "function" ? opts.invokeKernelTool : null;
+  const managePreview = typeof opts.managePreview === "function" ? opts.managePreview : null;
   const callOrgan = typeof opts.callOrgan === "function" ? opts.callOrgan : null;
+  const resolveWorkspace = typeof opts.resolveWorkspace === "function" ? opts.resolveWorkspace : null;
   const getCapabilities = typeof opts.getCapabilities === "function" ? opts.getCapabilities : () => ({ ok: true, connectedShells: [] });
   const getAdapterSpec = typeof opts.getAdapterSpec === "function" ? opts.getAdapterSpec : () => ({ ok: true });
   const getStateSnapshot = typeof opts.getStateSnapshot === "function" ? opts.getStateSnapshot : () => ({});
+  const getHotOrganIds = typeof opts.getHotOrganIds === "function" ? opts.getHotOrganIds : () => [];
   const version = String(opts.version || "0.7.0");
   const { readJsonBody, sendJson } = opts;
 
@@ -107,6 +131,27 @@ export function mountMcpHttpRoutes(webServer, opts = {}) {
     let data = {};
     if (raw) { try { data = JSON.parse(raw); } catch { data = { rawText: raw }; } }
     return { status, data };
+  }
+
+  async function resolveWsOrErr(wsCtx) {
+    if (!resolveWorkspace) return { ok: true, workspaceDir: wsCtx.workspaceDir || "" };
+    const res = await resolveWorkspace(wsCtx);
+    if (!res || res.ok === false) {
+      return { ok: false, error: res?.error || "无法解析目标工作区", reason: res?.reason || "invalid_workspace" };
+    }
+    return { ok: true, workspaceDir: String(res.workspaceDir || wsCtx.workspaceDir || ""), entry: res.entry, kernel: res.kernel };
+  }
+
+  async function readStateFor(wsCtx) {
+    const wsRes = await resolveWsOrErr(wsCtx);
+    if (!wsRes.ok) return wsRes;
+    const snap = await Promise.resolve(getStateSnapshot({ ...wsCtx, ...(wsRes.workspaceDir ? { workspaceDir: wsRes.workspaceDir } : {}) }));
+    if (snap && snap.ok === false && snap.error) {
+      return { ok: false, error: snap.error, reason: snap.reason || "state_error" };
+    }
+    const state = snap && typeof snap === "object" ? snap : {};
+    const workspaceDir = String(state.workspaceDir || wsRes.workspaceDir || "");
+    return { ok: true, workspaceDir, state };
   }
 
   function applyStage1Guard(toolName, args, result) {
@@ -128,6 +173,7 @@ export function mountMcpHttpRoutes(webServer, opts = {}) {
 
   async function runTool(name, args = {}) {
     const op = String(args.op || "").trim().toLowerCase();
+    const wsCtx = extractWsCtx(args);
     if (name === "exo_memory") {
       if (!cortex) return errTool("本地记忆引擎未就绪");
       if (op === "tree") { const d = cortex.getTree(args); return okTool(JSON.stringify(d, null, 2), { ok: true, op, backend: "cortex", data: d }); }
@@ -161,18 +207,51 @@ export function mountMcpHttpRoutes(webServer, opts = {}) {
       return errTool(`未知的 exo_memory 操作：${op}`);
     }
     if (name === "exo_exec") {
-      if (op === "state") { const s = getStateSnapshot() || {}; return okTool(`工作区：${s.workspaceDir || ""}`, { ok: true, op, state: s }); }
+      if (op === "state") {
+        const r = await readStateFor(wsCtx);
+        if (!r.ok) return errTool(r.error, { reason: r.reason });
+        const nodeCount = Array.isArray(r.state?.blueprint?.nodes) ? r.state.blueprint.nodes.length : 0;
+        const previewCount = Array.isArray(r.state?.previews?.versions) ? r.state.previews.versions.length : 0;
+        return okTool(`工作区：${r.workspaceDir}\n蓝图节点：${nodeCount} 个 · 预览版本：${previewCount} 个`, {
+          ok: true, op, workspaceDir: r.workspaceDir, state: r.state,
+        });
+      }
       if (op === "mobile_status") { const r = await dispatchInternal("GET", "/api/exoskeleton/mobile/status"); return okTool(JSON.stringify(r.data, null, 2), r.data); }
       if (op === "mobile_pair") { const r = await dispatchInternal("GET", "/api/workbench-v2/mobile/pair-uri"); return okTool(`6位连接码：${r.data?.pairCode || ""}\n配对链接：${r.data?.pairUri || ""}`, r.data); }
       if (op === "mobile" && invokeKernelTool) {
-        const { op: _o, mobileOp, ...rest } = args;
-        const d = await invokeKernelTool("wb_mobile", { op: mobileOp || "bg_catalog", ...rest }, { actor: "mcp-http", role: "coordinator" });
-        return okTool(JSON.stringify(d, null, 2), { ok: d?.ok !== false, op, data: d });
+        const wsRes = await resolveWsOrErr(wsCtx);
+        if (!wsRes.ok) return errTool(wsRes.error, { reason: wsRes.reason });
+        const { op: _o, mobileOp, workspaceDir: _w, sessionId: _s, ...rest } = args;
+        const d = await invokeKernelTool("wb_mobile", { op: mobileOp || "bg_catalog", ...rest }, { actor: "mcp-http", role: "coordinator", ...wsCtx });
+        return okTool(JSON.stringify(d, null, 2), { ok: d?.ok !== false, op, workspaceDir: wsRes.workspaceDir, data: d });
       }
-      if (op === "preview" && invokeKernelTool) {
+      if (op === "preview" && (managePreview || invokeKernelTool)) {
         const previewOp = String(args.previewOp || "list").trim().toLowerCase();
-        const d = await invokeKernelTool("wb_plan", { action: "preview", op: previewOp, ...(args.filePath ? { filePath: args.filePath } : {}), ...(args.versionId ? { versionId: args.versionId } : {}), ...(args.label ? { label: args.label } : {}), ...(args.kind ? { kind: args.kind } : {}), ...(Array.isArray(args.items) ? { items: args.items } : {}) }, { actor: "mcp-http", role: "coordinator" });
-        return okTool(JSON.stringify(d, null, 2), { ok: true, op, previewOp, data: d });
+        if (previewOp === "list") {
+          const r = await readStateFor(wsCtx);
+          if (!r.ok) return errTool(r.error, { reason: r.reason });
+          const previews = r.state?.previews || { currentVersionId: null, approvedVersionId: null, versions: [] };
+          return okTool(`工作区：${r.workspaceDir}\n${JSON.stringify(previews, null, 2)}`, {
+            ok: true, op, previewOp, workspaceDir: r.workspaceDir, data: previews, previews,
+          });
+        }
+        const wsRes = await resolveWsOrErr(wsCtx);
+        if (!wsRes.ok) return errTool(wsRes.error, { reason: wsRes.reason });
+        const previewArgs = {
+          action: "preview",
+          op: previewOp,
+          ...(args.filePath ? { filePath: args.filePath } : {}),
+          ...(args.versionId ? { versionId: args.versionId } : {}),
+          ...(args.label ? { label: args.label } : {}),
+          ...(args.kind ? { kind: args.kind } : {}),
+          ...(Array.isArray(args.items) ? { items: args.items } : {}),
+        };
+        const d = managePreview
+          ? await managePreview({ ...args, previewOp }, { actor: "mcp-http", role: "coordinator", ...wsCtx })
+          : await invokeKernelTool("wb_plan", previewArgs, { actor: "mcp-http", role: "coordinator", ...wsCtx });
+        if (d && d.ok === false && d.error) return errTool(d.error, { ...d, workspaceDir: wsRes.workspaceDir });
+        const hitWs = String(d?.workspaceDir || wsRes.workspaceDir || "");
+        return okTool(`工作区：${hitWs}\n${JSON.stringify(d, null, 2)}`, { ok: true, op, previewOp, workspaceDir: hitWs, data: d });
       }
       return errTool(`未知或不可用的 exo_exec 操作：${op}`);
     }
@@ -187,24 +266,92 @@ export function mountMcpHttpRoutes(webServer, opts = {}) {
         return okTool(d.reply || d.message || d.error || JSON.stringify(d), d);
       }
       if (op === "sync" && invokeKernelTool) {
-        const d = await invokeKernelTool("wb_sync", { to: args.to || "broadcast", topic: args.topic, message: args.message, ...(args.ticketId ? { ticketId: args.ticketId } : {}), ...(typeof args.urgent === "boolean" ? { urgent: args.urgent } : {}), ...(typeof args.needDecision === "boolean" ? { needDecision: args.needDecision } : {}), ...(Array.isArray(args.options) ? { options: args.options } : {}) }, { actor: "mcp-http", role: "coordinator" });
-        return okTool(`已写入共享时间线（主题：${args.topic}）`, { ok: true, op, data: d });
+        const wsRes = await resolveWsOrErr(wsCtx);
+        if (!wsRes.ok) return errTool(wsRes.error, { reason: wsRes.reason });
+        const d = await invokeKernelTool("wb_sync", {
+          to: args.to || "broadcast", topic: args.topic, message: args.message,
+          ...(args.ticketId ? { ticketId: args.ticketId } : {}),
+          ...(typeof args.urgent === "boolean" ? { urgent: args.urgent } : {}),
+          ...(typeof args.needDecision === "boolean" ? { needDecision: args.needDecision } : {}),
+          ...(Array.isArray(args.options) ? { options: args.options } : {}),
+        }, { actor: "mcp-http", role: "coordinator", ...wsCtx });
+        return okTool(`已写入共享时间线（工作区：${wsRes.workspaceDir}，主题：${args.topic}）`, {
+          ok: true, op, workspaceDir: wsRes.workspaceDir, data: d,
+        });
       }
-      if (op === "timeline") { const s = getStateSnapshot() || {}; const tail = Array.isArray(s.timelineTail) ? s.timelineTail.slice(-20) : []; return okTool(JSON.stringify({ timeline: tail, questions: s.questions || [] }, null, 2), { ok: true, op, timeline: tail, questions: s.questions || [] }); }
+      if (op === "timeline") {
+        const r = await readStateFor(wsCtx);
+        if (!r.ok) return errTool(r.error, { reason: r.reason });
+        const tail = Array.isArray(r.state?.timelineTail) ? r.state.timelineTail.slice(-20) : [];
+        const questions = Array.isArray(r.state?.questions) ? r.state.questions : [];
+        return okTool(`工作区：${r.workspaceDir}\n${JSON.stringify({ workspaceDir: r.workspaceDir, timeline: tail, questions }, null, 2)}`, {
+          ok: true, op, workspaceDir: r.workspaceDir, timeline: tail, questions,
+        });
+      }
       return errTool(`未知的 exo_bus 操作：${op}`);
     }
     if (name === "exo_organ") {
+      if (!op) {
+        return errTool(
+          `exo_organ 必须显式指定 op 参数（合法值：${VALID_ORGAN_OPS.join(" | ")}），拒绝静默回落到 list`,
+          { validOps: [...VALID_ORGAN_OPS] },
+        );
+      }
       if (op === "list") {
-        const r = await dispatchInternal("GET", "/api/workbench-v2/parts");
-        const parts = Array.isArray(r.data) ? r.data : [];
-        const enabled = parts.filter((p) => p && p.enabled !== false && p.status !== "disabled").length;
-        return okTool(`已挂载 ${parts.length} 个零件（启用 ${enabled} 个）`, { ok: true, op, total: parts.length, enabled, parts });
+        const r = await readStateFor(wsCtx);
+        if (!r.ok) return errTool(r.error, { reason: r.reason });
+        const qs = r.workspaceDir ? `?workspaceDir=${encodeURIComponent(r.workspaceDir)}` : "";
+        const partsRes = await dispatchInternal("GET", `/api/workbench-v2/parts${qs}`);
+        const parts = Array.isArray(partsRes.data) ? partsRes.data : [];
+        const enabledParts = parts.filter((p) => p && p.enabled !== false && p.status !== "disabled");
+        const partIds = enabledParts.map((p) => p.id).filter(Boolean);
+        const stateTools = Array.isArray(r.state?.tools) ? r.state.tools.map((t) => t?.name).filter(Boolean) : [];
+        const orderedTools = [
+          ...CORE_TOOL_PRIORITY.filter((t) => stateTools.includes(t)),
+          ...stateTools.filter((t) => !CORE_TOOL_PRIORITY.includes(t)),
+        ];
+        const hotOrganIds = [...new Set([
+          ...getHotOrganIds(),
+          ...parts.filter((p) => p?.id && ["workflow-loop", "war-room", "adaptive-swarm"].includes(p.id)).map((p) => p.id),
+        ])];
+        const lines = [
+          `工作区：${r.workspaceDir}`,
+          `已挂载 ${parts.length} 个零件（启用 ${enabledParts.length} 个）：${partIds.join(", ") || "(无)"}`,
+          `核心工具（via exo_organ op="call"）：${orderedTools.join(", ") || "(无)"}`,
+          `扩展器官（via exo_organ op="call"）：${hotOrganIds.join(", ") || "(无)"}`,
+        ];
+        return okTool(lines.join("\n"), {
+          ok: true, op, workspaceDir: r.workspaceDir, total: parts.length, enabled: enabledParts.length,
+          parts, coreTools: orderedTools, hotOrgans: hotOrganIds,
+        });
       }
       if (op === "adapter_spec") { const spec = getAdapterSpec(); return okTool(JSON.stringify(spec, null, 2), spec); }
-      if (op === "surface_state") { const r = await dispatchInternal("GET", "/api/exoskeleton/surface/state"); return okTool(JSON.stringify(r.data, null, 2), r.data); }
-      if (op === "assemble") { const r = await dispatchInternal("POST", "/api/exoskeleton/surface/assemble", args); return okTool("已更新功能面板状态。", r.data); }
-      if (op === "call" && callOrgan) { const d = await callOrgan(args); return d?.ok === false ? errTool(d.error || "扩展器官调用失败", d) : okTool(d?.reply || JSON.stringify(d, null, 2), d); }
-      return errTool(`未知的 exo_organ 操作：${op}`);
+      if (op === "surface_state") {
+        const wsRes = wsCtx.workspaceDir || wsCtx.sessionId ? await resolveWsOrErr(wsCtx) : { ok: true, workspaceDir: "" };
+        if (!wsRes.ok) return errTool(wsRes.error, { reason: wsRes.reason });
+        const qs = wsRes.workspaceDir ? `?workspaceDir=${encodeURIComponent(wsRes.workspaceDir)}` : "";
+        const r = await dispatchInternal("GET", `/api/exoskeleton/surface/state${qs}`);
+        if (r.status >= 400 || r.data?.ok === false) return errTool(r.data?.error || "读取功能面板状态失败", r.data);
+        return okTool(JSON.stringify(r.data, null, 2), r.data);
+      }
+      if (op === "assemble") {
+        const wsRes = wsCtx.workspaceDir || wsCtx.sessionId ? await resolveWsOrErr(wsCtx) : { ok: true, workspaceDir: "" };
+        if (!wsRes.ok) return errTool(wsRes.error, { reason: wsRes.reason });
+        const body = wsRes.workspaceDir ? { ...args, workspaceDir: wsRes.workspaceDir } : args;
+        const r = await dispatchInternal("POST", "/api/exoskeleton/surface/assemble", body);
+        if (r.status >= 400 || r.data?.ok === false) return errTool(r.data?.error || "更新功能面板失败", r.data);
+        return okTool("已更新功能面板状态。", r.data);
+      }
+      if (op === "call" && callOrgan) {
+        const d = await callOrgan({ ...args, args: extractOrganArgs(args), ...wsCtx });
+        if (d?.ok === false) return errTool(d.error || "扩展器官调用失败", d);
+        const hitWs = String(d?.workspaceDir || d?.data?.workspaceDir || wsCtx.workspaceDir || "");
+        const outObj = hitWs && d && typeof d === "object" && !d.workspaceDir ? { ...d, workspaceDir: hitWs } : d;
+        const bodyText = d?.reply || JSON.stringify(outObj, null, 2);
+        const text = hitWs && !bodyText.includes(hitWs) ? `工作区：${hitWs}\n${bodyText}` : bodyText;
+        return okTool(text, outObj);
+      }
+      return errTool(`未知的 exo_organ 操作：${op}（合法值：${VALID_ORGAN_OPS.join(" | ")}）`, { validOps: [...VALID_ORGAN_OPS] });
     }
     return null;
   }

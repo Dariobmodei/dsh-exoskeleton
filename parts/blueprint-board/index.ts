@@ -95,7 +95,7 @@ const blueprintBoardMount = (chassis: WorkbenchChassis, env: PartEnv): void => {
       items: { type: "array", description: "可选多图预览列表（路径字符串或 { path, label } 对象数组）。", items: { type: "object" } },
     },
     execute(args, callCtx) {
-      return executePlanAction(chassis, blueprint, args, callCtx);
+      return executePlanAction(chassis, blueprint, args, callCtx, env);
     },
   });
 
@@ -224,7 +224,9 @@ const blueprintBoardMount = (chassis: WorkbenchChassis, env: PartEnv): void => {
         });
       }
       if (action === "snapshot") return board.getSnapshot();
-      throw new Error(`未知的 wb_ticket 操作：${action}`);
+      throw new Error(
+        `未知的 wb_ticket 操作：${action || "(空)"}（合法 action：dispatch | quick | release | start | rework | intervene | batch_plan | batch_checkpoint | defer | open_question | resolve_question | snapshot）`,
+      );
     },
   });
 

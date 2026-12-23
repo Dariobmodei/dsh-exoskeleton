@@ -916,7 +916,20 @@ export function mountVitalsRoutes(webServer, opts = {}) {
       return [];
     }
   };
-  const resolveWorkspaceDir = () => {
+  const resolveWorkspaceDir = (requestedWs) => {
+    const cleanReq = typeof requestedWs === "string" ? requestedWs.trim() : "";
+    if (cleanReq) {
+      if (typeof opts.resolveExplicitWorkspace === "function") {
+        return opts.resolveExplicitWorkspace(cleanReq);
+      }
+      const abs = resolve(cleanReq);
+      if (!existsSync(abs) || !statSync(abs).isDirectory()) {
+        const err = new Error(`工作区目录不存在或不是有效目录：${cleanReq}`);
+        err.status = 400;
+        throw err;
+      }
+      return abs;
+    }
     try {
       if (typeof opts.getWorkspaceDir === "function") return String(opts.getWorkspaceDir() || "");
       if (typeof opts.workspaceDir === "function") return String(opts.workspaceDir() || "");
@@ -924,6 +937,10 @@ export function mountVitalsRoutes(webServer, opts = {}) {
     } catch {
       return "";
     }
+  };
+  const readQueryWorkspace = (req) => {
+    try { return new URL(req?.url || "/", "http://127.0.0.1").searchParams.get("workspaceDir")?.trim() || ""; }
+    catch { return ""; }
   };
   const readStateSnapshot = async () => {
     if (typeof opts.getStateSnapshot !== "function") return { snap: null, failed: false };
@@ -1304,7 +1321,14 @@ export function mountVitalsRoutes(webServer, opts = {}) {
           sendJson(res, 405, { ok: false, error: `Method ${req.method} not allowed` });
           return;
         }
-        sendJson(res, 200, await listUndoCommits(resolveWorkspaceDir()));
+        let wsDir = "";
+        try {
+          wsDir = resolveWorkspaceDir(readQueryWorkspace(req));
+        } catch (err) {
+          sendJson(res, err?.status || 400, { ok: false, error: err instanceof Error ? err.message : String(err) });
+          return;
+        }
+        sendJson(res, 200, await listUndoCommits(wsDir));
       },
     }),
   );
@@ -1330,7 +1354,17 @@ export function mountVitalsRoutes(webServer, opts = {}) {
           sendJson(res, 400, { ok: false, error: err instanceof Error ? err.message : String(err) });
           return;
         }
-        const outcome = await performGitRevert(resolveWorkspaceDir(), body.hash, { mode: body.mode });
+        let wsDir = "";
+        try {
+          const explicitWs = typeof body.workspaceDir === "string" && body.workspaceDir.trim()
+            ? body.workspaceDir.trim()
+            : readQueryWorkspace(req);
+          wsDir = resolveWorkspaceDir(explicitWs);
+        } catch (err) {
+          sendJson(res, err?.status || 400, { ok: false, error: err instanceof Error ? err.message : String(err) });
+          return;
+        }
+        const outcome = await performGitRevert(wsDir, body.hash, { mode: body.mode });
         if (outcome.body?.ok) {
           pushInternalEvent(
             "已执行一键撤回",

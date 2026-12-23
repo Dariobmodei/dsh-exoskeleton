@@ -320,8 +320,14 @@ export function createWebServerHandlers({
       const wsDir = typeof body.workspaceDir === "string" ? body.workspaceDir : url?.searchParams?.get("workspaceDir") || undefined;
       const sid = typeof body.sessionId === "string" ? body.sessionId : url?.searchParams?.get("sessionId") || undefined;
       const target = pool.resolveEntry({ workspaceDir: wsDir, sessionId: sid });
-      const name = typeof body.name === "string" ? body.name : "";
-      const args = body.args && typeof body.args === "object" ? body.args : {};
+      await awaitEntryReady(target);
+      const name = typeof body.name === "string" && body.name.trim()
+        ? body.name.trim()
+        : (typeof body.tool === "string" ? body.tool.trim() : "");
+      const rawArgs = body.args && typeof body.args === "object" && !Array.isArray(body.args)
+        ? body.args
+        : (body.payload && typeof body.payload === "object" && !Array.isArray(body.payload) ? body.payload : {});
+      const args = rawArgs;
       const actor = typeof body.actor === "string" ? body.actor : "external";
       const k = target.loader.getKernel?.();
       const boundRole = sid && typeof k?.resolveRoleForSession === "function" ? k.resolveRoleForSession(sid) : undefined;
@@ -336,7 +342,11 @@ export function createWebServerHandlers({
       } else {
         role = "coordinator";
       }
-      return { ok: true, data: await target.loader.callTool(name, args, { actor, role, ...(roleId ? { roleId } : {}), ...(sid ? { sessionId: sid } : {}) }) };
+      return {
+        ok: true,
+        workspaceDir: target.workspaceDir,
+        data: await target.loader.callTool(name, args, { actor, role, ...(roleId ? { roleId } : {}), ...(sid ? { sessionId: sid } : {}) }),
+      };
     },
     onClientsChanged: (count) => pool.setActiveClients(count),
     emitEvent: (event, payload, url) => {

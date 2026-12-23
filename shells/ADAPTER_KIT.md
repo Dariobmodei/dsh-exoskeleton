@@ -54,7 +54,7 @@
 只有收到 HTTP 200 且 `ok === true` 才算中枢在线；超时或拒绝连接说明 `runtime.json` 是上次异常退出留下的旧文件，必须当作离线处理。
 
 ### 第 3 步：能力登记与退出注销
-- **启动/上线时登记**：`POST <apiBase>/shell/register`
+- **启动/上线时登记**：`POST <apiBase>/shell/register`（也可直接导入宿主中立通用桥 `shells/core-bridge.mjs` 的 `createExoskeletonShellBridge`，默认 `capabilities: []`，零私有权限虚报）。注册回执中的 `discovery` 字段会直接给出常用端点、工作区直达链接模板、核心工具与无原生侧栏时的浏览器降级路径。
 
 ```json
 {
@@ -139,13 +139,111 @@ GET <apiBase>/adapter-spec
 | `/api/workbench-v2/capabilities` | `GET` | 查询核心能力、当前在线薄壳列表与合并后的 `effectiveCapabilities` |
 | `/api/workbench-v2/shell/register` | `POST` | 注册或更新薄壳信息（幂等） |
 | `/api/workbench-v2/shell/unregister` | `POST` | 薄壳退出/停用时注销 |
-| `/api/workbench-v2/state` | `GET` | 获取当前工作区状态、零件、面板与可用工具清单 |
-| `/api/workbench-v2/events` | `GET` | SSE 实时事件流（含 `shell.updated` 等事件） |
-| `/api/workbench-v2/tool` | `POST` | 统一转发工具调用：`{ "name": "...", "args": {}, "actor": "..." }` |
+| `/api/workbench-v2/state?workspaceDir=<路径>` | `GET` | 获取指定项目工作区的实时蓝图、沙盒预览列表、工单看板、共享时间线与可用工具清单（无效路径或 `sessionId` 冲突直接报错，不静默回退） |
+| `/api/workbench-v2/workspaces` | `GET` | 列出当前中枢已挂载的全部项目工作区、活动目录与蓝图/预览/工单计数 |
+| `/api/workbench-v2/events` | `GET` | SSE 实时事件流（支持 `?workspaceDir=` 过滤；含 `shell.updated`、`blueprint.updated`、`preview.updated`、`ticket.*`、`bus.borrow` 等事件） |
+| `/api/workbench-v2/tool` | `POST` | 统一转发工具调用：`{ "name": "wb_plan", "args": {...}, "workspaceDir": "<项目绝对路径>", "actor": "<你的宿主ID>" }`（`name` 兼容别名 `tool`，`args` 兼容别名 `payload`） |
+| `/api/exoskeleton/mcp` | `POST` | 原生 Streamable-HTTP MCP 入口（支持 MCP 的客户端可直接挂载 4 颗正交原语） |
 | `/api/workbench-v2/surface` | `POST` | 打开/聚焦/关闭工作台可视化面板 |
 | `/api/workbench-v2/parts` | `GET` | 列出已加载的核心零件与扩展器官 |
 | `/api/workbench-v2/config` | `GET \| POST` | 读取或更新外骨骼配置 |
 | `/api/workbench-v2/client-bundle.js` | `GET` | 获取浏览器端可嵌入面板静态包 |
+
+---
+
+## 4.5 跨软件交流、共写蓝图/沙盒与「大脑+手脚」双向注册规范
+
+当一台电脑上同时运行多款 AI 软件（例如 GPTwork / Codex、Antigravity、DSH 等）并协作同一个项目时，新薄壳按以下统一契约接入即可实现**跨软件共享蓝图、共看沙盒、时间线互聊以及双向主动唤醒**：
+
+### 1. 读写同一项目的蓝图、沙盒与共享时间线（务必显式传 `workspaceDir`）
+每次面向具体工程读写状态，请求体或查询参数务必带上同一项目绝对路径 `workspaceDir`（防止落进默认工作区；完整端到端蓝图、沙盒与工单示范见 [`shells/BLUEPRINT_KIT.md`](BLUEPRINT_KIT.md)）：
+
+- **读取项目全景（蓝图节点 + 沙盒预览 + 工单 + 共享时间线）**：
+  ```text
+  GET <apiBase>/state?workspaceDir=<URL编码的项目绝对路径>
+  ```
+- **写蓝图草稿、正式章节或留评审批注（`wb_plan`）**：
+  ```json
+  POST <apiBase>/tool
+  {
+    "name": "wb_plan",
+    "workspaceDir": "C:\\path\\to\\project",
+    "actor": "gptwork",
+    "args": {
+      "action": "annotate",
+      "nodeId": "目标蓝图章节ID",
+      "text": "来自另一个 AI 软件的评审意见或补充方案"
+    }
+  }
+  ```
+  `action` 支持：`overview`（总纲与红线）、`commit`（写入/更新章节 `node: { id, title, summary, parentId?, previewVersionId? }`）、`remove`（删除章节）、`draft`（发草稿）、`adopt_draft` / `discard_draft`（收纳或丢弃草稿）、`annotate`（给已有章节留批注）、`preview`（沙盒预览管理）。
+- **登记并切换沙盒预览原件（`wb_plan` `action="preview"`）**：
+  - 沙盒文件必须位于项目工作区的普通路径下（禁止 `.git`/`.env` 等敏感目录与越界路径），登记时可传可读 `versionId`，省略时会自动按文件名和时间戳生成安全合法的 `versionId`：
+  ```json
+  POST <apiBase>/tool
+  {
+    "name": "wb_plan",
+    "workspaceDir": "C:\\path\\to\\project",
+    "actor": "gptwork",
+    "args": {
+      "action": "preview",
+      "op": "register",
+      "versionId": "design-proposal-v1",
+      "kind": "web",
+      "filePath": "docs/design-preview.html",
+      "label": "交互设计预览 v1"
+    }
+  }
+  ```
+  `kind` 支持 `web` / `markdown` / `images` / `table`；`op` 支持 `list` / `register` / `switch` / `approve`。返回体附带 `workbenchUrl`（`/?workspaceDir=...`）与 `previewUrl` 直达链接。
+- **向共享时间线发跨软件留言（供其他 AI 软件读取或回应）**：
+  ```json
+  POST <apiBase>/tool
+  {
+    "tool": "wb_sync",
+    "workspaceDir": "C:\\path\\to\\project",
+    "actor": "gptwork",
+    "args": {
+      "to": "@antigravity",
+      "topic": "design-review",
+      "message": "我已把评审意见和沙盒预览写入该项目，请查看并回复。"
+    }
+  }
+  ```
+
+### 2. 注册为双向可唤醒宿主（`callable: true`）并平等声明「大脑 + 手脚」
+想让本机其他 AI 软件（如反重力或 DSH）可以通过外骨骼主动向你发消息或借用你的模型与工具，只需在薄壳内起一个仅监听 `127.0.0.1` 随机端口的本地 HTTP 回调服务，并在 `POST <apiBase>/shell/register` 时声明 `callbackUrl` 与 `provides`：
+
+```json
+{
+  "hostId": "your-host-id",
+  "hostName": "你的 AI 软件名称",
+  "version": "1.0.0",
+  "workspaceDir": "C:\\path\\to\\project",
+  "pid": 23456,
+  "capabilities": ["session.wake", "chat.sendMessage"],
+  "callbackUrl": "http://127.0.0.1:51234/exoskeleton/command",
+  "provides": [
+    {
+      "id": "host.delegate",
+      "label": "委托本软件处理任务或跨软件讨论",
+      "mode": "command",
+      "endpoint": "http://127.0.0.1:51234/exoskeleton/command"
+    },
+    {
+      "id": "llm.chat",
+      "label": "提供本软件在线模型思考与评审能力",
+      "description": "可声明本宿主可用模型，供其他在线软件按需借脑",
+      "mode": "rpc",
+      "endpoint": "http://127.0.0.1:51234/exoskeleton/borrow"
+    }
+  ]
+}
+```
+
+- 注册后立刻验证 `GET <apiBase>/capabilities/directory`，确认你的 `hostId` 出现在 `hosts` 中且 `callable: true`，同时出现在 `borrowable` 清单中。
+- 当另一款软件发起 `POST <apiBase>/bus/borrow` 时，你的本地回环端点将收到 `{ capability, action, args, task, fromHost }`（`rpc` 模式）或 `{ text, fromHost, workspaceDir }`（`command` 模式），由你的薄壳翻译为本软件的原生对话或模型调用并返回 `{ "ok": true, "reply": "...", "data": {} }`。
+- 如果本宿主当前暂不支持外部程序直接唤醒已有窗口（只能人工驱动或会话内主动拉取），则**不要虚报 `callbackUrl`**，诚实保持 `callable: false`，通过「读写同一 `workspaceDir` 的蓝图批注 + `wb_sync` 共享时间线 + 订阅 SSE `/events`」完成异步零丢消息协作；待你把唤醒回调接通后再升级为全自动双向互聊。
 
 ---
 

@@ -468,6 +468,26 @@ function encodeDnsRr(name, type, rrClass, ttl, rdata) {
   return Buffer.concat([nameBuf, meta, rdata]);
 }
 
+const GLOBAL_AUTO_HEAL_GATE_KEY = Symbol.for("dsh.mobileCompanion.globalAutoHealGate.v1");
+function getGlobalAutoHealGate(scopeKey = "default") {
+  const g = globalThis;
+  if (!(g[GLOBAL_AUTO_HEAL_GATE_KEY] instanceof Map)) {
+    g[GLOBAL_AUTO_HEAL_GATE_KEY] = new Map();
+  }
+  const key = process.env.VITEST ? String(scopeKey || "default") : "global";
+  let gate = g[GLOBAL_AUTO_HEAL_GATE_KEY].get(key);
+  if (!gate) {
+    gate = {
+      lastActiveLanScanAtMs: 0,
+      lastOfflineProbeAtMs: 0,
+      inFlightScanPromise: null,
+      inFlightDiscoverPromise: null,
+    };
+    g[GLOBAL_AUTO_HEAL_GATE_KEY].set(key, gate);
+  }
+  return gate;
+}
+
 function buildMdnsResponsePacket(msg, hubPort) {
   if (!Buffer.isBuffer(msg) || msg.length < 12) return null;
   const reqId = msg.readUInt16BE(0);
@@ -3882,13 +3902,21 @@ export default {
       return null;
     };
 
-    const tryAutoHealCompanionHost = async (snap) => {
+    const tryAutoHealCompanionHost = async (snap, opts = {}) => {
       if (disableLanDiscovery || disposed || chassis.signal.aborted) return false;
       const activeDev = companionStore.getActiveDevice();
       if (!activeDev || !activeDev.paired || consecutiveTransportFailures < 1) return false;
+      const allowActiveLanScan = opts?.allowActiveLanScan === true;
       const now = Date.now();
-      if (now - lastAutoHealAtMs < 20_000) return false;
+      const gate = getGlobalAutoHealGate(env.workspaceDir);
+      // Background offline idle ticks MUST NOT spam mDNS (UDP 5353), ARP, or UDP 8954 broadcasts.
+      // Only allow one process-wide active LAN/mDNS scan on an actual drop from online or NIC change,
+      // strictly rate-limited to at most once every 120 seconds across ALL workspaces in this process.
+      if (!allowActiveLanScan) return false;
+      const scanCooldownMs = process.env.VITEST ? 20_000 : 120_000;
+      if (now - lastAutoHealAtMs < scanCooldownMs || now - gate.lastActiveLanScanAtMs < scanCooldownMs) return false;
       lastAutoHealAtMs = now;
+      gate.lastActiveLanScanAtMs = now;
 
       const knownId = activeDev.deviceId && activeDev.deviceId !== "mobile-companion"
         ? activeDev.deviceId
@@ -3898,12 +3926,17 @@ export default {
       const lo = await probeLoopbackCompanions(350);
       if (lo) candidates.push(lo);
       if (candidates.length === 0) {
-        const [mdnsHits, neighborHits, udpHits] = await Promise.all([
-          discoverViaMdns(1200),
-          discoverViaNeighborsAndGateways(1800),
-          discoverViaUdp(800),
-        ]);
-        candidates.push(...mdnsHits, ...neighborHits, ...udpHits);
+        if (!gate.inFlightScanPromise) {
+          gate.inFlightScanPromise = Promise.all([
+            discoverViaMdns(1200),
+            discoverViaNeighborsAndGateways(1800),
+            discoverViaUdp(800),
+          ])
+            .then(([mdnsHits, neighborHits, udpHits]) => [...mdnsHits, ...neighborHits, ...udpHits])
+            .finally(() => { gate.inFlightScanPromise = null; });
+        }
+        const scanned = await gate.inFlightScanPromise;
+        candidates.push(...scanned);
       }
 
       const match = candidates.find((hit) => {
@@ -3948,16 +3981,21 @@ export default {
       const snap = cfgReader.snapshot();
       try {
         const nicChanged = await checkNicChangeAndReload();
-        if (nicChanged && !activePhoneHost) {
-          lastAutoHealAtMs = 0;
-        }
-
         const activeDev = companionStore.getActiveDevice();
         if (!activePhoneHost && activeDev?.paired) {
-          const hit = await tryProbeStoredEndpoints(1200);
-          if (!hit) {
-            consecutiveTransportFailures += 1;
-            await tryAutoHealCompanionHost(snap);
+          const gate = getGlobalAutoHealGate(env.workspaceDir);
+          const nowMs = Date.now();
+          const probeIntervalMs = process.env.VITEST ? 0 : 25_000;
+          // Process-wide throttle so N loaded workspaces never multiply offline probes by N.
+          if (nicChanged || nowMs - gate.lastOfflineProbeAtMs >= probeIntervalMs) {
+            gate.lastOfflineProbeAtMs = nowMs;
+            const hit = await tryProbeStoredEndpoints(1200);
+            if (!hit) {
+              consecutiveTransportFailures += 1;
+              if (nicChanged) {
+                await tryAutoHealCompanionHost(snap, { allowActiveLanScan: true });
+              }
+            }
           }
         }
 
@@ -4039,15 +4077,23 @@ export default {
         const failedHost = activePhoneHost || getPrimaryStoredHost();
         lastOutboundError = humanizeTransportError(err, failedHost);
         if (isTransportFailure(err)) {
+          const wasConnected = Boolean(activePhoneHost);
           if (failedHost) companionStore.invalidateEndpoint(device.deviceId || "", failedHost);
           activePhoneHost = "";
           activePhoneTransport = "";
           consecutiveTransportFailures += 1;
-          await tryAutoHealCompanionHost(snap);
+          if (wasConnected) {
+            await tryAutoHealCompanionHost(snap, { allowActiveLanScan: true });
+          }
         }
       } finally {
         outboundTickRunning = false;
-        scheduleNextOutboundTick(activePhoneHost ? 1500 : 12_000);
+        const offlineBackoffMs = consecutiveTransportFailures <= 1
+          ? 30_000
+          : consecutiveTransportFailures <= 3
+            ? 60_000
+            : 120_000;
+        scheduleNextOutboundTick(activePhoneHost ? 1500 : offlineBackoffMs);
       }
     };
 
@@ -4380,7 +4426,12 @@ export default {
     });
 
     registerMobileRoute("/remote/mobile/discover", {}, async ({ res, body }) => {
-      const disc = await discoverCompanion({ quickOnly: false });
+      const gate = getGlobalAutoHealGate(env.workspaceDir);
+      if (!gate.inFlightDiscoverPromise) {
+        gate.inFlightDiscoverPromise = discoverCompanion({ quickOnly: false })
+          .finally(() => { gate.inFlightDiscoverPromise = null; });
+      }
+      const disc = await gate.inFlightDiscoverPromise;
       const snap = cfgReader.snapshot();
       const explicitCode = typeof body.pairingCode === "string" ? body.pairingCode.trim() : "";
       const hits = Array.isArray(disc.hits) ? disc.hits : [];

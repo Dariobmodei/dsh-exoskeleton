@@ -155,7 +155,14 @@ ${storageHelpers}
     kitsInstallBusy: false,
     kitsSlopGenre: "prose",
     kitsSlopBusy: false,
-    kitsSlopReport: null
+    kitsSlopReport: null,
+    selectedWorkspaceDir: "",
+    workspaces: [],
+    activePreviewVersionId: "",
+    openAnnotateNodeId: "",
+    annotatingNodeId: "",
+    releasingTicketIds: {},
+    sseSource: null
   };
 
   var DESKTOP_ICEBREAKERS = [
@@ -332,6 +339,120 @@ ${storageHelpers}
     return name || id || "外部成员";
   }
 
+  function getTargetWorkspaceDir() {
+    var s = String(state.selectedWorkspaceDir || "").trim();
+    if (s) return s;
+    if (state.wbState && typeof state.wbState.workspaceDir === "string" && state.wbState.workspaceDir.trim()) {
+      return state.wbState.workspaceDir.trim();
+    }
+    return (BOOT && typeof BOOT.workspaceDir === "string") ? BOOT.workspaceDir.trim() : "";
+  }
+
+  function withWorkspaceQuery(baseUrl, extra) {
+    var ws = getTargetWorkspaceDir();
+    var params = [];
+    if (ws) params.push("workspaceDir=" + encodeURIComponent(ws));
+    if (extra && typeof extra === "object") {
+      var keys = Object.keys(extra);
+      for (var i = 0; i < keys.length; i += 1) {
+        var k = keys[i];
+        var v = extra[k];
+        if (v !== undefined && v !== null && String(v).trim() !== "") {
+          params.push(encodeURIComponent(k) + "=" + encodeURIComponent(String(v).trim()));
+        }
+      }
+    }
+    if (!params.length) return baseUrl;
+    return baseUrl + (baseUrl.indexOf("?") >= 0 ? "&" : "?") + params.join("&");
+  }
+
+  function wsBaseName(dir) {
+    var clean = String(dir || "").trim().replace(/[\\/]+$/, "");
+    if (!clean) return "默认工作区";
+    var parts = clean.split(/[\\/]/);
+    return parts[parts.length - 1] || clean;
+  }
+
+  function renderWorkspaceSelector() {
+    var wrap = $("wsPickerWrap");
+    var sel = $("workspaceSelect");
+    var sub = $("previewWorkspaceSub");
+    var advSub = $("smPortAdvSub");
+    var currentWs = getTargetWorkspaceDir();
+    if (sub) {
+      sub.textContent = currentWs ? ("当前项目：" + wsBaseName(currentWs)) : "网页原型、图表与回传画面会实时呈现在这里";
+    }
+    if (advSub && currentWs) {
+      advSub.textContent = currentWs;
+    }
+    if (!wrap || !sel) return;
+    var list = Array.isArray(state.workspaces) ? state.workspaces.slice() : [];
+    var hasCurrent = false;
+    for (var i = 0; i < list.length; i += 1) {
+      if (list[i] && list[i].workspaceDir === currentWs) { hasCurrent = true; break; }
+    }
+    if (currentWs && !hasCurrent) {
+      list.unshift({ workspaceDir: currentWs, name: wsBaseName(currentWs), isActive: true });
+    }
+    if (!list.length) {
+      wrap.classList.add("hidden");
+      return;
+    }
+    wrap.classList.remove("hidden");
+    sel.innerHTML = list.map(function (w) {
+      var dir = String(w.workspaceDir || "");
+      var label = String(w.name || wsBaseName(dir));
+      var meta = [];
+      if (typeof w.blueprintNodeCount === "number" && w.blueprintNodeCount > 0) meta.push(w.blueprintNodeCount + "节");
+      if (typeof w.previewCount === "number" && w.previewCount > 0) meta.push(w.previewCount + "预览");
+      if (typeof w.ticketCount === "number" && w.ticketCount > 0) meta.push(w.ticketCount + "单");
+      var text = meta.length ? (label + " (" + meta.join("/") + ")") : label;
+      var selected = dir === currentWs ? " selected" : "";
+      return '<option value="' + escapeHtml(dir) + '" title="' + escapeHtml(dir) + '"' + selected + '>' + escapeHtml(text) + '</option>';
+    }).join("");
+  }
+
+  function refreshWorkspaces() {
+    return fetchJson(API + "/workspaces").then(function (res) {
+      if (res.ok && res.data && res.data.ok) {
+        state.workspaces = Array.isArray(res.data.workspaces) ? res.data.workspaces : [];
+        if (!state.selectedWorkspaceDir && typeof res.data.activeWorkspaceDir === "string" && res.data.activeWorkspaceDir.trim()) {
+          state.selectedWorkspaceDir = res.data.activeWorkspaceDir.trim();
+        }
+        renderWorkspaceSelector();
+      }
+    });
+  }
+
+  function switchWorkspace(nextDir) {
+    var clean = String(nextDir || "").trim();
+    if (!clean || clean === state.selectedWorkspaceDir) return;
+    state.selectedWorkspaceDir = clean;
+    state.activePreviewVersionId = "";
+    state.previewLoadedOnce = false;
+    state.openAnnotateNodeId = "";
+    renderWorkspaceSelector();
+    if (!isEmbeddedHost() && typeof window.history === "object" && typeof window.history.replaceState === "function") {
+      try {
+        var u = new URL(window.location.href);
+        u.searchParams.set("workspaceDir", clean);
+        window.history.replaceState(null, "", u.pathname + u.search + u.hash);
+      } catch (e) {}
+    }
+    connectSse();
+    Promise.all([
+      refreshWorkbenchState(),
+      refreshUndoList(),
+      refreshSurfaceState(),
+      refreshWorkspaces()
+    ]).then(function () {
+      if (state.rightPanel === "preview") {
+        ensurePreviewFrameLoaded(true);
+      }
+      showToast("已切换到项目：" + wsBaseName(clean));
+    });
+  }
+
   function fetchJson(url, opts) {
     var options = opts || {};
     var headers = Object.assign({ "x-workbench-client": "1" }, options.headers || {});
@@ -470,8 +591,9 @@ ${storageHelpers}
         showToast("尚未获取到本机独立控制台地址，请稍后再试");
         return;
       }
-      openExternalUrl(url).then(function (ok) {
-        showToast(ok ? "正在浏览器打开独立网页控制台" : ("独立网页地址：" + url));
+      var targetUrl = withWorkspaceQuery(url);
+      openExternalUrl(targetUrl).then(function (ok) {
+        showToast(ok ? "正在浏览器打开独立网页控制台" : ("独立网页地址：" + targetUrl));
       });
     });
   }
@@ -535,7 +657,11 @@ ${storageHelpers}
     if (target === "monitor") {
       refreshVitals(true);
     } else if (target === "preview") {
-      ensurePreviewFrameLoaded();
+      renderWorkspaceSelector();
+      renderPreviewVersionBar();
+      renderBlueprintTree();
+      renderTicketBoard();
+      ensurePreviewFrameLoaded(true);
       refreshUndoList();
     } else if (target === "memory") {
       refreshMemoryCards();
@@ -1685,7 +1811,7 @@ ${storageHelpers}
   }
 
   function refreshSurfaceState() {
-    return fetchJson("/api/exoskeleton/surface/state").then(function (res) {
+    return fetchJson(withWorkspaceQuery("/api/exoskeleton/surface/state")).then(function (res) {
       if (res.ok && res.data && res.data.ok) {
         applySurfaceSnapshot(res.data, false);
       }
@@ -3037,21 +3163,44 @@ ${storageHelpers}
     if ($("syncTime")) $("syncTime").textContent = "同步：" + formatTime(v.checkedAt);
   }
 
-  /* ===== Preview & Safe Git Undo Rendering ===== */
-  function ensurePreviewFrameLoaded() {
+  /* ===== Preview, Blueprint Tree, Ticket Board & Safe Git Undo Rendering ===== */
+  function buildPreviewUrl(versionId) {
+    var base = (BOOT && BOOT.embeddedHost && state.daemonOrigin)
+      ? (state.daemonOrigin + API + "/preview")
+      : (API + "/preview");
+    return withWorkspaceQuery(base, versionId ? { versionId: versionId } : null);
+  }
+
+  function ensurePreviewFrameLoaded(forceReload, explicitVersionId) {
     var frame = $("previewFrame");
     var fallback = $("previewFallback");
+    var pill = $("previewStatusPill");
     if (!frame) return;
-    if (!state.previewLoadedOnce) {
+    var previews = (state.wbState && state.wbState.previews) || null;
+    var versions = (previews && Array.isArray(previews.versions)) ? previews.versions : [];
+    var chosenId = explicitVersionId
+      || state.activePreviewVersionId
+      || (previews && (previews.currentVersionId || previews.approvedVersionId))
+      || (versions.length > 0 ? (versions[versions.length - 1].versionId || "") : "");
+    if (explicitVersionId) state.activePreviewVersionId = explicitVersionId;
+    if (pill) {
+      pill.textContent = chosenId ? ("版本 " + chosenId) : (versions.length > 0 ? "实时预览" : "暂无预览");
+    }
+    if (!versions.length && !explicitVersionId) {
+      if (fallback) fallback.style.display = "block";
+      frame.style.display = "none";
+      state.previewLoadedOnce = false;
+      return;
+    }
+    if (BOOT && BOOT.embeddedHost && !state.daemonOrigin) {
+      if (fallback) fallback.style.display = "block";
+      frame.style.display = "none";
+      return;
+    }
+    var src = buildPreviewUrl(chosenId);
+    if (!state.previewLoadedOnce || forceReload || frame.getAttribute("data-loaded-src") !== src) {
       state.previewLoadedOnce = true;
-      var src = (BOOT && BOOT.embeddedHost && state.daemonOrigin)
-        ? (state.daemonOrigin + API + "/preview")
-        : (API + "/preview");
-      if (BOOT && BOOT.embeddedHost && !state.daemonOrigin) {
-        if (fallback) fallback.style.display = "block";
-        frame.style.display = "none";
-        return;
-      }
+      frame.setAttribute("data-loaded-src", src);
       frame.src = src;
       frame.onload = function () {
         if (fallback) fallback.style.display = "none";
@@ -3062,6 +3211,271 @@ ${storageHelpers}
         frame.style.display = "none";
       };
     }
+  }
+
+  function renderPreviewVersionBar() {
+    var bar = $("previewVersionBar");
+    if (!bar) return;
+    var previews = (state.wbState && state.wbState.previews) || null;
+    var versions = (previews && Array.isArray(previews.versions)) ? previews.versions : [];
+    if (!versions.length) {
+      bar.classList.add("hidden");
+      bar.innerHTML = "";
+      return;
+    }
+    var curId = state.activePreviewVersionId || previews.currentVersionId || previews.approvedVersionId || versions[versions.length - 1].versionId;
+    bar.classList.remove("hidden");
+    bar.innerHTML = versions.map(function (v) {
+      var vid = String(v.versionId || "");
+      var label = String(v.label || vid);
+      var suffix = previews.approvedVersionId === vid ? " (定稿)" : (previews.currentVersionId === vid ? " (当前)" : "");
+      return '<button type="button" class="preview-ver-chip' + (vid === curId ? " active" : "") + '" data-preview-ver="' + escapeHtml(vid) + '">' +
+        escapeHtml(label + suffix) +
+      '</button>';
+    }).join("");
+  }
+
+  function switchPreviewVersion(versionId) {
+    var vid = String(versionId || "").trim();
+    if (!vid) return;
+    state.activePreviewVersionId = vid;
+    renderPreviewVersionBar();
+    ensurePreviewFrameLoaded(true, vid);
+    fetchJson(API + "/tool", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        name: "wb_plan",
+        workspaceDir: getTargetWorkspaceDir() || undefined,
+        actor: "human",
+        args: { action: "preview", op: "switch", versionId: vid }
+      })
+    }).then(function (res) {
+      if (res.ok && res.data && res.data.ok !== false) {
+        refreshWorkbenchState();
+      }
+    });
+  }
+
+  function renderBlueprintTree() {
+    var badge = $("bpCountBadge");
+    var ovBox = $("bpOverviewBox");
+    var treeBox = $("blueprintTreeBox");
+    if (!ovBox || !treeBox) return;
+    var bp = (state.wbState && state.wbState.blueprint) || null;
+    var nodes = (bp && Array.isArray(bp.nodes)) ? bp.nodes : [];
+    if (badge) badge.textContent = nodes.length + " 节";
+
+    var ovHtml = "";
+    if (bp && (bp.title || bp.overview || (Array.isArray(bp.principles) && bp.principles.length))) {
+      if (bp.title) ovHtml += '<div class="bp-overview-title">' + escapeHtml(bp.title) + '</div>';
+      if (bp.overview) ovHtml += '<div class="bp-overview-desc">' + escapeHtml(bp.overview) + '</div>';
+      if (Array.isArray(bp.principles) && bp.principles.length > 0) {
+        ovHtml += '<ul class="bp-principles">' + bp.principles.map(function (p) {
+          return '<li>' + escapeHtml(p) + '</li>';
+        }).join("") + '</ul>';
+      }
+    }
+    ovBox.innerHTML = ovHtml;
+
+    if (!nodes.length) {
+      treeBox.innerHTML = '<div class="nav-empty-hint" style="padding:4px 0">当前项目暂无蓝图章节，可在任意 AI 客户端调 wb_plan 写入。</div>';
+      return;
+    }
+
+    var byId = {};
+    var childrenMap = {};
+    var roots = [];
+    for (var i = 0; i < nodes.length; i += 1) {
+      if (nodes[i] && nodes[i].id) byId[nodes[i].id] = nodes[i];
+    }
+    for (var j = 0; j < nodes.length; j += 1) {
+      var n = nodes[j];
+      if (!n || !n.id) continue;
+      var pid = typeof n.parentId === "string" && n.parentId.trim() && byId[n.parentId.trim()] && n.parentId.trim() !== n.id
+        ? n.parentId.trim()
+        : "";
+      if (pid) {
+        if (!childrenMap[pid]) childrenMap[pid] = [];
+        childrenMap[pid].push(n);
+      } else {
+        roots.push(n);
+      }
+    }
+
+    var visited = {};
+    var out = [];
+    function renderNode(node, depth) {
+      if (!node || !node.id || visited[node.id]) return;
+      visited[node.id] = true;
+      var indent = Math.min(depth, 4) * 12;
+      var summary = node.summary || [node.form, node.scenario, node.capability].filter(Boolean).join(" / ");
+      var notes = Array.isArray(node.notes) ? node.notes : [];
+      var isAnnotOpen = state.openAnnotateNodeId === node.id;
+      var isBusy = state.annotatingNodeId === node.id;
+      var notesHtml = notes.length
+        ? '<div class="bp-notes">' + notes.map(function (nt) {
+            return '<div class="bp-note-item"><span class="bp-note-meta">' + escapeHtml(nt.author || "human") + ':</span>' + escapeHtml(nt.text || "") + '</div>';
+          }).join("") + '</div>'
+        : '';
+      var formHtml = isAnnotOpen
+        ? '<div class="bp-annotate-form">' +
+            '<input type="text" class="bp-annotate-input" id="bpAnnotInput-' + escapeHtml(node.id) + '" placeholder="输入给该章节的批注..." autocomplete="off" />' +
+            '<button type="button" class="btn-mini primary" data-bp-annotate-submit="' + escapeHtml(node.id) + '"' + (isBusy ? ' disabled' : '') + '>' + (isBusy ? '提交中' : '提交') + '</button>' +
+          '</div>'
+        : '';
+      out.push(
+        '<div class="bp-node" style="margin-left:' + indent + 'px" data-bp-node-id="' + escapeHtml(node.id) + '">' +
+          '<div class="bp-node-head">' +
+            '<div class="bp-node-title">' + escapeHtml(node.title || node.id) + '<span class="bp-node-id">' + escapeHtml(node.id) + '</span></div>' +
+            '<div class="bp-node-actions">' +
+              (node.previewVersionId ? '<button type="button" class="btn-mini" data-bp-preview="' + escapeHtml(node.previewVersionId) + '">看预览</button>' : '') +
+              '<button type="button" class="btn-mini" data-bp-annotate-toggle="' + escapeHtml(node.id) + '">' + (isAnnotOpen ? '收起' : '批注') + '</button>' +
+            '</div>' +
+          '</div>' +
+          (summary ? '<div class="bp-node-summary">' + escapeHtml(summary) + '</div>' : '') +
+          notesHtml +
+          formHtml +
+        '</div>'
+      );
+      var kids = childrenMap[node.id] || [];
+      for (var k = 0; k < kids.length; k += 1) renderNode(kids[k], depth + 1);
+    }
+
+    for (var r = 0; r < roots.length; r += 1) renderNode(roots[r], 0);
+    for (var m = 0; m < nodes.length; m += 1) {
+      if (nodes[m] && nodes[m].id && !visited[nodes[m].id]) renderNode(nodes[m], 0);
+    }
+    treeBox.innerHTML = out.join("");
+  }
+
+  function submitBlueprintNote(nodeId) {
+    var nid = String(nodeId || "").trim();
+    if (!nid || state.annotatingNodeId) return;
+    var input = $("bpAnnotInput-" + nid);
+    var noteText = input ? input.value.trim() : "";
+    if (!noteText) {
+      showToast("请先输入批注内容");
+      return;
+    }
+    state.annotatingNodeId = nid;
+    renderBlueprintTree();
+    fetchJson(API + "/tool", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        name: "wb_plan",
+        workspaceDir: getTargetWorkspaceDir() || undefined,
+        actor: "human",
+        args: { action: "annotate", nodeId: nid, text: noteText }
+      })
+    }).then(function (res) {
+      state.annotatingNodeId = "";
+      if (res.ok && res.data && res.data.ok !== false) {
+        state.openAnnotateNodeId = "";
+        showToast("已添加章节批注");
+        refreshWorkbenchState();
+      } else {
+        showToast((res.data && res.data.error) || "添加批注失败");
+        renderBlueprintTree();
+      }
+    });
+  }
+
+  function renderTicketBoard() {
+    var badge = $("tkCountBadge");
+    var relAllBtn = $("ticketReleaseAllBtn");
+    var sumRow = $("tkSummaryRow");
+    var box = $("ticketBoardBox");
+    if (!box) return;
+    var snap = (state.wbState && state.wbState.tickets) || null;
+    var cols = (snap && snap.columns && typeof snap.columns === "object") ? snap.columns : {};
+    var getCol = function (a, b) { return Array.isArray(cols[a]) ? cols[a] : (b && Array.isArray(cols[b]) ? cols[b] : []); };
+    var backlog = getCol("backlog");
+    var inProg = getCol("inProgress", "in_progress");
+    var inRev = getCol("inReview", "in_review");
+    var done = getCol("done");
+    var blocked = getCol("blocked");
+    var colMap = [
+      { key: "backlog", label: "待办", items: backlog },
+      { key: "inProgress", label: "进行中", items: inProg },
+      { key: "inReview", label: "待验收", items: inRev },
+      { key: "blocked", label: "阻塞", items: blocked },
+      { key: "done", label: "已完成", items: done }
+    ];
+    var all = [];
+    var heldCount = 0;
+    for (var i = 0; i < colMap.length; i += 1) {
+      var list = colMap[i].items;
+      for (var j = 0; j < list.length; j += 1) {
+        var t = list[j];
+        if (!t) continue;
+        if (t.hold === true) heldCount += 1;
+        all.push({ ticket: t, colLabel: colMap[i].label, colKey: colMap[i].key });
+      }
+    }
+    if (badge) badge.textContent = all.length + " 单";
+    if (relAllBtn) relAllBtn.classList.toggle("hidden", heldCount === 0);
+    if (sumRow) {
+      sumRow.innerHTML =
+        '<span class="tk-stat-chip">待办 ' + backlog.length + (heldCount > 0 ? (" / 暂存 " + heldCount) : "") + '</span>' +
+        '<span class="tk-stat-chip">进行中 ' + inProg.length + '</span>' +
+        '<span class="tk-stat-chip">待验收 ' + inRev.length + '</span>' +
+        '<span class="tk-stat-chip">已完成 ' + done.length + '</span>';
+    }
+    if (!all.length) {
+      box.innerHTML = '<div class="nav-empty-hint" style="padding:4px 0">当前项目暂无工单记录。</div>';
+      return;
+    }
+    box.innerHTML = all.slice(0, 24).map(function (entry) {
+      var t = entry.ticket;
+      var tid = String(t.ticketId || t.id || "");
+      var title = String(t.title || t.goal || tid || "未命名工单");
+      var isHeld = t.hold === true;
+      var deps = Array.isArray(t.dependsOn) ? t.dependsOn : [];
+      var unmet = Array.isArray(t.unmetDeps) ? t.unmetDeps : [];
+      var busy = Boolean(state.releasingTicketIds[tid]);
+      var tagsHtml = '<span class="tk-tag' + (entry.colKey === "done" ? " done" : "") + '">' + escapeHtml(entry.colLabel) + '</span>';
+      if (isHeld) tagsHtml += '<span class="tk-tag hold">待派池暂存</span>';
+      if (t.nodeId) tagsHtml += '<span class="tk-tag dep">章节:' + escapeHtml(t.nodeId) + '</span>';
+      if (deps.length > 0) {
+        tagsHtml += '<span class="tk-tag dep">依赖:' + escapeHtml(deps.join(",")) + (unmet.length > 0 ? (" (待完成 " + unmet.length + ")") : "") + '</span>';
+      }
+      return '<div class="tk-item" data-ticket-id="' + escapeHtml(tid) + '">' +
+        '<div class="tk-item-head">' +
+          '<div class="tk-item-title">' + escapeHtml(tid ? (tid + " · " + title) : title) + '</div>' +
+          (isHeld ? '<button type="button" class="btn-mini primary" data-ticket-release="' + escapeHtml(tid) + '"' + (busy ? ' disabled' : '') + '>' + (busy ? '开闸中' : '一键开闸') + '</button>' : '') +
+        '</div>' +
+        '<div class="tk-tags">' + tagsHtml + '</div>' +
+      '</div>';
+    }).join("");
+  }
+
+  function releaseTicket(ticketId) {
+    var tid = String(ticketId || "").trim();
+    var busyKey = tid || "__ALL__";
+    if (state.releasingTicketIds[busyKey]) return;
+    state.releasingTicketIds[busyKey] = true;
+    renderTicketBoard();
+    fetchJson(API + "/tool", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        name: "wb_ticket",
+        workspaceDir: getTargetWorkspaceDir() || undefined,
+        actor: "human",
+        args: tid ? { action: "release", ticketId: tid } : { action: "release" }
+      })
+    }).then(function (res) {
+      delete state.releasingTicketIds[busyKey];
+      if (res.ok && res.data && res.data.ok !== false) {
+        showToast(tid ? ("已开闸放行工单 " + tid) : "已批量开闸所有待派工单");
+        refreshWorkbenchState();
+      } else {
+        showToast((res.data && res.data.error) || "开闸操作未完成");
+        renderTicketBoard();
+      }
+    });
   }
 
   function renderUndoPanel() {
@@ -3142,6 +3556,8 @@ ${storageHelpers}
       }
       reqBody = { hash: targetHash };
     }
+    var curWs = getTargetWorkspaceDir();
+    if (curWs) reqBody.workspaceDir = curWs;
     state.reverting = true;
     renderUndoPanel();
     renderCockpitStream();
@@ -3792,7 +4208,7 @@ ${storageHelpers}
   }
 
   function refreshUndoList() {
-    return fetchJson("/api/exoskeleton/undo/list").then(function (res) {
+    return fetchJson(withWorkspaceQuery("/api/exoskeleton/undo/list")).then(function (res) {
       if (res.ok && res.data && res.data.ok) {
         state.undo = res.data;
         renderUndoPanel();
@@ -3804,18 +4220,36 @@ ${storageHelpers}
 
   function refreshWorkbenchState() {
     return Promise.all([
-      fetchJson(API + "/state"),
-      fetchJson(API + "/capabilities")
+      fetchJson(withWorkspaceQuery(API + "/state")),
+      fetchJson(API + "/capabilities"),
+      fetchJson(API + "/workspaces")
     ]).then(function (results) {
       var stRes = results[0];
       var capRes = results[1];
+      var wsRes = results[2];
+      if (wsRes && wsRes.ok && wsRes.data && wsRes.data.ok) {
+        state.workspaces = Array.isArray(wsRes.data.workspaces) ? wsRes.data.workspaces : [];
+        if (!state.selectedWorkspaceDir && typeof wsRes.data.activeWorkspaceDir === "string" && wsRes.data.activeWorkspaceDir.trim()) {
+          state.selectedWorkspaceDir = wsRes.data.activeWorkspaceDir.trim();
+        }
+      }
       if (stRes.ok && stRes.data) {
         state.wbState = stRes.data;
+        if (!state.selectedWorkspaceDir && typeof stRes.data.workspaceDir === "string" && stRes.data.workspaceDir.trim()) {
+          state.selectedWorkspaceDir = stRes.data.workspaceDir.trim();
+        }
+        renderWorkspaceSelector();
         renderPendingGroup();
         syncMobileActionControls();
         updatePreviewBadge();
+        renderPreviewVersionBar();
+        renderBlueprintTree();
+        renderTicketBoard();
+        if (state.rightPanel === "preview") ensurePreviewFrameLoaded(false);
         renderRemoteHostCard();
         renderCockpitStream();
+      } else {
+        renderWorkspaceSelector();
       }
       if (capRes.ok && capRes.data) {
         state.capabilities = capRes.data;
@@ -4749,10 +5183,13 @@ ${storageHelpers}
     }
     if ($("previewPopoutBtn")) {
       $("previewPopoutBtn").addEventListener("click", function () {
-        var previewUrl = (BOOT && BOOT.embeddedHost && state.daemonOrigin)
-          ? (state.daemonOrigin + API + "/preview")
-          : (API + "/preview");
+        var previewUrl = buildPreviewUrl(state.activePreviewVersionId || "");
         openExternalUrl(previewUrl);
+      });
+    }
+    if ($("workspaceSelect")) {
+      $("workspaceSelect").addEventListener("change", function (ev) {
+        switchWorkspace(ev.target.value);
       });
     }
 
@@ -5262,6 +5699,48 @@ ${storageHelpers}
         return;
       }
 
+      var pvBtn = target.closest("[data-preview-ver]");
+      if (pvBtn) {
+        switchPreviewVersion(pvBtn.getAttribute("data-preview-ver") || "");
+        return;
+      }
+
+      var bpPrevBtn = target.closest("[data-bp-preview]");
+      if (bpPrevBtn) {
+        var targetVid = bpPrevBtn.getAttribute("data-bp-preview") || "";
+        if (targetVid) switchPreviewVersion(targetVid);
+        return;
+      }
+
+      var bpToggleBtn = target.closest("[data-bp-annotate-toggle]");
+      if (bpToggleBtn) {
+        var tidNode = bpToggleBtn.getAttribute("data-bp-annotate-toggle") || "";
+        state.openAnnotateNodeId = state.openAnnotateNodeId === tidNode ? "" : tidNode;
+        renderBlueprintTree();
+        return;
+      }
+
+      var bpSubmitBtn = target.closest("[data-bp-annotate-submit]");
+      if (bpSubmitBtn) {
+        if (bpSubmitBtn.disabled) return;
+        submitBlueprintNote(bpSubmitBtn.getAttribute("data-bp-annotate-submit") || "");
+        return;
+      }
+
+      var tkRelBtn = target.closest("[data-ticket-release]");
+      if (tkRelBtn) {
+        if (tkRelBtn.disabled) return;
+        releaseTicket(tkRelBtn.getAttribute("data-ticket-release") || "");
+        return;
+      }
+
+      var tkRelAllBtn = target.closest("[data-ticket-release-all]");
+      if (tkRelAllBtn) {
+        if (tkRelAllBtn.disabled) return;
+        releaseTicket("");
+        return;
+      }
+
       var actBtn = target.closest("[data-action]");
       if (actBtn) {
         var act = actBtn.getAttribute("data-action");
@@ -5346,8 +5825,13 @@ ${storageHelpers}
   /* ===== SSE Live Updates ===== */
   function connectSse() {
     if (typeof EventSource !== "function") return;
+    if (state.sseSource) {
+      try { state.sseSource.close(); } catch (e) {}
+      state.sseSource = null;
+    }
     try {
-      var es = new EventSource(API + "/events");
+      var es = new EventSource(withWorkspaceQuery(API + "/events"));
+      state.sseSource = es;
       es.addEventListener("shell.updated", function () {
         refreshWorkbenchState();
         refreshVitals(false);
@@ -5355,12 +5839,24 @@ ${storageHelpers}
         refreshMobileHosts();
         refreshDesktopDiscovery();
       });
-      es.addEventListener("state.changed", function () {
+      var onWsEvent = function () {
         refreshWorkbenchState();
         refreshVitals(false);
         refreshMobileStatus();
         refreshMobileHosts();
+      };
+      es.addEventListener("state.changed", onWsEvent);
+      es.addEventListener("blueprint.updated", onWsEvent);
+      es.addEventListener("preview.updated", function () {
+        onWsEvent();
+        if (state.rightPanel === "preview") ensurePreviewFrameLoaded(true);
       });
+      es.addEventListener("preview.approved", onWsEvent);
+      es.addEventListener("ticket.dispatched", onWsEvent);
+      es.addEventListener("ticket.released", onWsEvent);
+      es.addEventListener("ticket.submitted", onWsEvent);
+      es.addEventListener("ticket.completed", onWsEvent);
+      es.addEventListener("ticket.reworked", onWsEvent);
       es.addEventListener("surface.updated", function (ev) {
         try {
           var parsed = ev && ev.data ? JSON.parse(ev.data) : null;
@@ -5415,6 +5911,14 @@ ${storageHelpers}
     if (state.topics.length > 0) state.activeTopicId = state.topics[0].id;
 
     var params = new URLSearchParams(window.location.search || "");
+    var qWorkspace = params.get("workspaceDir");
+    if (qWorkspace && qWorkspace.trim()) {
+      state.selectedWorkspaceDir = qWorkspace.trim();
+    } else if (BOOT && typeof BOOT.workspaceDir === "string" && BOOT.workspaceDir.trim()) {
+      state.selectedWorkspaceDir = BOOT.workspaceDir.trim();
+    }
+    var qVersion = params.get("versionId");
+    if (qVersion && qVersion.trim()) state.activePreviewVersionId = qVersion.trim();
     var qTheme = params.get("theme");
     var docTheme = document.documentElement.getAttribute("data-theme");
     if (qTheme === "dark" || qTheme === "light") applyTheme(qTheme, false);
@@ -5503,7 +6007,7 @@ ${storageHelpers}
     if (isEmbeddedHost()) {
       surfacePollTimer = setInterval(function () {
         if (document.hidden) return;
-        fetchJson("/api/exoskeleton/surface/state").then(function (res) {
+        fetchJson(withWorkspaceQuery("/api/exoskeleton/surface/state")).then(function (res) {
           if (res.ok && res.data && res.data.ok) {
             var nextUpd = String(res.data.updatedAt || "");
             if (nextUpd && nextUpd !== state.lastSurfaceUpdatedAt) {

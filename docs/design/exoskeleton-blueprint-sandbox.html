@@ -1,0 +1,441 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>外骨骼（Exoskeleton）完整设计蓝图交互沙盒</title>
+  <style>
+    :root {
+      --bg: #ffffff;
+      --surface: #f7f7f8;
+      --card: #f2f3f5;
+      --border: #e6e8ec;
+      --text: #111214;
+      --muted: #666a73;
+      --accent: #111214;
+      --accent-fg: #ffffff;
+      --ok: #22a06b;
+      --warn: #d97706;
+      --danger: #dc2626;
+      --radius: 14px;
+    }
+    [data-theme="dark"] {
+      --bg: #111215;
+      --surface: #181a1f;
+      --card: #1f2228;
+      --border: #272b33;
+      --text: #f2f3f5;
+      --muted: #8d93a0;
+      --accent: #f2f3f5;
+      --accent-fg: #111215;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+      font-size: 14px;
+      line-height: 1.65;
+    }
+    header {
+      position: sticky;
+      top: 0;
+      z-index: 10;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 12px 18px;
+      background: color-mix(in srgb, var(--bg) 88%, transparent);
+      backdrop-filter: blur(12px);
+      border-bottom: 1px solid var(--border);
+    }
+    .brand { display: flex; align-items: center; gap: 10px; min-width: 0; }
+    .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--ok); flex: none; }
+    .brand h1 { margin: 0; font-size: 15px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .badge {
+      font-size: 11px; color: var(--muted); border: 1px solid var(--border);
+      padding: 2px 8px; border-radius: 999px; white-space: nowrap;
+    }
+    .toolbar { display: flex; gap: 8px; flex-wrap: wrap; }
+    button {
+      font: inherit; cursor: pointer; border-radius: 9px; padding: 6px 11px;
+      border: 1px solid var(--border); background: var(--surface); color: var(--text);
+      transition: opacity .15s ease, transform .15s ease;
+    }
+    button:hover { opacity: .88; }
+    button.primary { background: var(--accent); color: var(--accent-fg); border-color: var(--accent); }
+    .shell { display: grid; grid-template-columns: 260px 1fr; min-height: calc(100vh - 53px); }
+    nav {
+      border-right: 1px solid var(--border);
+      padding: 14px 10px;
+      background: var(--surface);
+      overflow-y: auto;
+    }
+    .nav-group { font-size: 11px; color: var(--muted); padding: 8px 10px 4px; letter-spacing: .04em; }
+    .nav-item {
+      display: flex; align-items: center; justify-content: space-between; gap: 8px;
+      width: 100%; text-align: left; border: 1px solid transparent; background: transparent;
+      padding: 8px 10px; border-radius: 10px; margin-bottom: 3px; font-size: 13px;
+    }
+    .nav-item.active {
+      background: var(--bg); border-color: var(--border); font-weight: 600;
+    }
+    .nav-item .tag { font-size: 11px; color: var(--muted); font-weight: 400; }
+    main { padding: 22px 26px 48px; max-width: 980px; width: 100%; }
+    .hero {
+      padding: 18px 20px; border: 1px solid var(--border); border-radius: var(--radius);
+      background: var(--surface); margin-bottom: 18px;
+    }
+    .hero h2 { margin: 0 0 6px; font-size: 20px; }
+    .hero p { margin: 0; color: var(--muted); }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 12px; margin: 14px 0; }
+    .card {
+      padding: 14px 16px; border: 1px solid var(--border); border-radius: var(--radius);
+      background: var(--surface);
+    }
+    .card h3 { margin: 0 0 6px; font-size: 14px; font-weight: 600; display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+    .card p, .card li { margin: 0; color: var(--muted); font-size: 13px; }
+    .card ul { margin: 6px 0 0; padding-left: 18px; }
+    .card li { margin-bottom: 4px; }
+    .pill { font-size: 11px; padding: 2px 7px; border-radius: 999px; border: 1px solid var(--border); color: var(--muted); }
+    .pill.ok { color: var(--ok); border-color: color-mix(in srgb, var(--ok) 40%, var(--border)); }
+    .pill.warn { color: var(--warn); border-color: color-mix(in srgb, var(--warn) 40%, var(--border)); }
+    .pill.danger { color: var(--danger); border-color: color-mix(in srgb, var(--danger) 40%, var(--border)); }
+    .arch-flow {
+      display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 10px;
+      margin: 14px 0;
+    }
+    .arch-box {
+      border: 1px dashed var(--border); border-radius: 12px; padding: 12px; background: var(--bg);
+    }
+    .arch-box strong { display: block; margin-bottom: 4px; font-size: 13px; }
+    .arch-box span { color: var(--muted); font-size: 12px; }
+    .sim-bar {
+      display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin: 12px 0;
+      padding: 10px 12px; border: 1px solid var(--border); border-radius: 12px; background: var(--card);
+    }
+    .sim-output {
+      padding: 12px 14px; border: 1px solid var(--border); border-radius: 12px;
+      background: var(--bg); font-size: 13px; color: var(--text);
+    }
+    .search-box {
+      width: 100%; padding: 7px 10px; border-radius: 9px; border: 1px solid var(--border);
+      background: var(--bg); color: var(--text); margin-bottom: 10px; font: inherit;
+    }
+    @media (max-width: 780px) {
+      .shell { grid-template-columns: 1fr; }
+      nav { border-right: none; border-bottom: 1px solid var(--border); display: flex; flex-wrap: wrap; gap: 4px; }
+      .nav-group, .search-box { width: 100%; }
+      .nav-item { width: auto; }
+      main { padding: 16px; }
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <span class="dot" aria-hidden="true"></span>
+      <h1>外骨骼（Exoskeleton）完整设计蓝图 · 交互沙盒</h1>
+      <span class="badge">核心 + 薄壳 · 四端单真值</span>
+    </div>
+    <div class="toolbar">
+      <button id="btnTheme" type="button">切换明暗</button>
+      <button id="btnAll" type="button" class="primary">总览全景</button>
+    </div>
+  </header>
+
+  <div class="shell">
+    <nav id="nav">
+      <input id="filterInput" class="search-box" type="search" placeholder="筛选章节或能力关键词…" />
+      <div class="nav-group">总架构与协议</div>
+      <div id="navCore"></div>
+      <div class="nav-group">四大标杆器官与双端体验</div>
+      <div id="navOrgans"></div>
+      <div class="nav-group">验收门禁与自举纪律</div>
+      <div id="navQa"></div>
+    </nav>
+    <main id="content"></main>
+  </div>
+
+  <script>
+    const SECTIONS = [
+      {
+        id: "vision",
+        group: "core",
+        title: "0. 顶层定位与反老化准则",
+        tag: "哲学",
+        lead: "人是唯一主体，大模型与软件是可热插拔算力芯片；外骨骼把个人记忆复利、跨端手脚与安全锁牢牢留在用户本地。",
+        cards: [
+          { title: "四条物理防呆铁律", badge: "不可妥协", tone: "ok", items: [
+            "单真值物理唯一：共享认知与事件流归 ~/.exoskeleton/，代码归磁盘与 Git，其余皆为可删重建视图。",
+            "零记忆流程：不逼模型背写入流程或手填交接表。",
+            "物理封死犯错空间：主脑物理隔离重工具、并发隔离目录与串行预演合并、支付与杀进程硬锁。",
+            "注意力分层与日常大白话：对外固定 4 颗正交原语，界面零黑话零自造词。"
+          ]},
+          { title: "面向强模型时代的 5 条防老化准则", badge: "Unhobbling", tone: "ok", items: [
+            "面向人类显形、面向模型隐形：不为驱动看板强迫模型每步填表报备。",
+            "判断权归还真智能：代码只做一手事实、物理能力与安全红线，不做死正则裁判。",
+            "文件即协议、拐杖可退役：每个零件写明退役条件，模型升级拔插对照不降质即果断删除。",
+            "开机前缀硬上限 + 规则分层：常驻仅保精简底色，专业规范按需加载。",
+            "外骨骼本位（不做外装甲）：优先宿主成熟插件 → 总线跨宿主借力 → 30–80 行回环薄桥。"
+          ]}
+        ]
+      },
+      {
+        id: "memory",
+        group: "core",
+        title: "1. 外置皮层三轨记忆与本地资料库",
+        tag: "Exocortex",
+        lead: "抛弃高噪音本地小向量模型，用「预分词 FTS5 + PageIndex 时间结构目录树 + 零 LLM 概念段落图 PPR + 效用分 Q」构建可解释、直指原文的本地检索脊柱。",
+        cards: [
+          { title: "单真值目录与写入铁律", badge: "Git 托管", tone: "ok", items: [
+            "cortex/ 存正面认知（canon/ 铁律区对后台整理物理只读），tape/ 只追加原始录像带，cache/ 可删秒重建。",
+            "严禁黑盒 LLM 全量覆写；采用稳定派生视图 + 未整合 Delta 尾流零阻塞读。",
+            "外部网页与终端报错强制带 untrusted 标记，物理阻断污点进入核心规则。"
+          ]},
+          { title: "视野调度与三项认知细则", badge: "90%+ 缓存", tone: "ok", items: [
+            "静态冻结前缀 < 800 tokens + 不变量豁免槽 + Append-Only 对话主干 + 四阶确定性减脂。",
+            "隔离只读子探针外置凝视万轮历史 + 一键洁净盲审模式。",
+            "留存思维相位锚点、惊奇度门控沉淀、简单问答零额外检索按难深挖。"
+          ]},
+          { title: "本地三类零配置挂载资料库", badge: "跨软件共用", tone: "ok", items: [
+            "能力资产卡：盘清本机已有插件与接口，避免重复开发。",
+            "实证思维知识库：一手现场→推导→正反例→自检，命中支持整篇通读。",
+            "原典样板库：挂载真人范文、模板与参考成品，动工定调、交卷盲审。"
+          ]}
+        ]
+      },
+      {
+        id: "protocol",
+        group: "core",
+        title: "2. 统一「大脑+手脚」平等借力与薄壳协议",
+        tag: "核心+壳",
+        lead: "不做两家软件间的专用胶水：任何宿主、本地模型或手机薄壳平等向核心能力目录声明自己可借的「大脑（模型）」与「手脚（工具）」，用户留在自己最信任的一个窗口即可调度整机。",
+        interactive: "borrow",
+        cards: [
+          { title: "大脑与手脚平等入网", badge: "零宿主硬编码", tone: "ok", items: [
+            "薄壳注册时统一声明手脚工具（provides）与可用在线模型清单（名称、快慢定位、直调能力）。",
+            "其他端发起标准 borrow 请求（支持 command 委托、rpc 调用与可选 model 路由），由目标薄壳翻译为原生调用。",
+            "DSH 薄壳（含 DeepSeek Flash 等）与反重力、Ollama、手机 ShellMind 均按同一契约平等接入。"
+          ]},
+          { title: "OS 内核单实例与薄壳热插拔铁律", badge: "物理唯一", tone: "ok", items: [
+            "启动第一毫秒独占系统命名管道（Windows）/ Unix Domain Socket，20 并发冷启仅存活 1 实例、崩溃 0ms 回收。",
+            "薄壳 4 原语统一透传 /api/exoskeleton/mcp，界面交互走白名单 daemon_http，核心热更新免重启宿主。",
+            "四端共享唯一前端源码，薄壳高频轮询与进程拉起彻底解耦，绝不制造进程风暴。"
+          ]}
+        ]
+      },
+      {
+        id: "desktop",
+        group: "core",
+        title: "3. Electron 桌面本体、侧栏规范与内置离线教具",
+        tag: "桌面端",
+        lead: "薄壳极薄防撕裂，本体精致体面零门槛：双击即装、无假绿灯、AI 破冰带上手、离线教具免翻墙即用。",
+        cards: [
+          { title: "双击安装 60 秒与一等原生适配", badge: "Electron", tone: "ok", items: [
+            "官方一等原生维护 DSH 与 Antigravity，DSH 支持离线扫描、配置备份、Junction 一键装卸与 8 秒自动重连。",
+            "未连上活体 AI 前锁定底部输入框杜绝假绿灯；首屏给出含真实端口与本地绝对路径的免翻墙 AI 接力口令卡。",
+            "无边框半透明毛玻璃主窗 + 屏幕侧边呼吸小标签（悬停/拖拽即探出）+ 桌面角落确认浮窗；关窗释放主渲染降内存。"
+          ]},
+          { title: "宿主嵌入式侧栏「初始台地留白」", badge: "0 像素隐身", tone: "ok", items: [
+            "新手首次打开保持留白呼吸态，只放唯一入口「让左边的 AI 带我试一次」，由活 AI 现场办成第一件真事并亮出唯一卡片。",
+            "支持输入槽位的宿主平时占 0 像素，仅新产出上升沿浮出可关闭单行轻提示；38px 极简顶栏，窄栏纵向列表、宽栏 ≥680px 展开四列。",
+            "单会话常规步骤进度退让给宿主原生时间线，侧栏聚焦预览验收、循环对比、记忆与手机联动。"
+          ]},
+          { title: "随包内置离线实战教具", badge: "免翻墙", tone: "ok", items: [
+            "首批随包内置「科研论文与答辩讲稿去 AI 味教具」（5 篇分体裁指南 + 防串味 my-corpus/ + 本地零依赖 check-ai-slop.mjs）。",
+            "无外网也可在软件首屏打开阅读、粘贴秒查文字毛病，并与循环工作流配合留底改稿。"
+          ]}
+        ]
+      },
+      {
+        id: "cockpit",
+        group: "core",
+        title: "4. 人机指挥面、桌面安全锁与三级过滤",
+        tag: "指挥面",
+        lead: "把「看清进展、管住风险、少打扰人、随时可撤回」做成物理机制，而不是口头承诺。",
+        cards: [
+          { title: "透明任务进度四要素与万能验收台", badge: "双盲验真", tone: "ok", items: [
+            "四要素：当前要不要人管 / 几秒前刚做了什么真实动作（>60s 诚实亮停顿）/ 3–5 大阶段与并行细条 / 改动文件与测试半成品小窗。",
+            "万能验收台支持网页、文档逐页图与图片集、Markdown、CSV/JSON 表格与版本对比，配视觉+数字/公式程序断言双盲核验。",
+            "前端暂停与批注先落盘再走 steer/queue 准入通道，彻底杜绝界面与运行中模型双写冲突。"
+          ]},
+          { title: "本机桌面操控安全锁与「离桌值守」", badge: "键鼠让路", tone: "warn", items: [
+            "物理键鼠永远最高优先级毫秒级礼貌让路（礼貌让路 / 已暂停 / 离桌值守三态），连按两次 Esc 硬件急停。",
+            "写代码工位物理禁止调用桌面键鼠；按需支持仅画框加箭头不代点击的「屏幕圈画指路」。",
+            "三级注意力过滤：执行层先正常退场自愈 → 主脑分诊消化 → 仅真需人类拍板才推桌面与手机双向消卡。"
+          ]}
+        ]
+      },
+      {
+        id: "organs_abd",
+        group: "organs",
+        title: "5. 标杆器官 A / B / D（作战室·蜂群·循环工作流）",
+        tag: "热插拔",
+        lead: "所有协作与反复微调玩法以热插拔器官长在脊柱插槽上，异常天然隔离、停用零残留。",
+        cards: [
+          { title: "器官 A：免 @ 跨软件作战室", badge: "防烧钱", tone: "ok", items: [
+            "主脑物理隔离重工具；Fast/Slow 两级过滤默认 observe 旁观建立信任后升 auto；线程订阅直通绕过主脑。",
+            "四重熔断：房间 3–5 跳上限、报错/diff 指纹停滞检测、SILENT 收敛、模型触限休眠（Seat Sleep）。"
+          ]},
+          { title: "器官 B：弹性蜂群引擎", badge: "并发防撞", tone: "ok", items: [
+            "日常档 / 轻活异构会诊档（免工单 1–2 轮逐句盲审）/ 分片爆兵档；严格读写并发分流。",
+            "Worktree 预热池 + 动态测试端口 + 文件软租约 + 工蜂横向窄黑板（一只踩坑全群避雷）+ 微批次 1–3 项落盘 + 零轮询真实活性监护 + 串行预演合并队列。"
+          ]},
+          { title: "器官 D：通用个人循环工作流（workflow-loop）", badge: "音场/改稿", tone: "ok", items: [
+            "模板 JSON 存 cortex/workflows/（可分享复用），每轮过程与备份存 tape/workflows/ 物理隔离。",
+            "启动即拍第 0 轮原样快照，每轮前后自动备份并支持一键回退原版/上一轮/任意轮/最佳轮。",
+            "支持自动借用本地工具薄桥与零脚本半自动双模式；跨端推送前后指标差值由人拍板，结项只写正面结论。"
+          ]}
+        ]
+      },
+      {
+        id: "shellmind",
+        group: "organs",
+        title: "6. 标杆器官 C：ShellMind 4.0 随身外骨骼",
+        tag: "手机/平板",
+        lead: "免 Root、开放任意模型的移动端通用 Agent Harness：单主幕零黑话、多路加密直连、后台副屏离线 OCR、驻留 AI 自主操控。",
+        cards: [
+          { title: "AI 顾问开场、磁吸面板与平板字宽现算", badge: "零硬编码", tone: "ok", items: [
+            "首连瞬间注入本机真实能力与权限矩阵，AI 问清痛点当场装配对应 1–2 张精密磁吸卡片；未就绪入口可见但灰显写清解锁条件。",
+            "零固定 dp 阈值：窗口与字号变化时实时测汉字宽度动态算 1/2/3 列与舒适双栏，完整适配华为平板多窗与磁吸键盘。",
+            "内置免联网零污染演示模式与带 SHA-256 校验的应用内原地无损覆盖更新。"
+          ]},
+          { title: "五态加密直连、热点破壁与手机电脑一体化", badge: "E2EE", tone: "ok", items: [
+            "USB 直连 > Wi-Fi/热点（UDP 8956 跨网卡发现 + 桌面绕 VPN 单向破壁全等价双向通道）> 远程 AES-256-GCM 加密直连 > 手机独立模型 > 离线快反。",
+            "桌面启动预计算凭据；同网双向对称「1 步点允许」+ exo://pair 一码全包；全通道（含远程 E2EE）双向同步电脑记忆。",
+            "手机指令在电脑端正名为人类本人、生活/工程隔离、拍照原子唤醒、双端双向消卡；4G 无隧道可借宿主远程壳打开窄屏核心一键接力。"
+          ]},
+          { title: "无线副屏、离线中文 OCR 与深思续航", badge: "免 Root", tone: "ok", items: [
+            "无线调试三关锁灰 + 分屏/不抢焦悬浮小键盘 + 常驻免 6 位码直连唤醒 + 一次 USB 预灌火种；副屏授权后自动续跑原任务。",
+            "无图优先采集链：语义树优先 → 随包 Apache-2.0 零 GMS 离线中文 OCR → bg_scroll_collect 连续翻页去重；登录/支付拦截走三段式人机接力。",
+            "驻留 AI 开放 shellmind_control 自控原语；高弹性步数（默认 64 可调 + 动态停滞熔断）与思考模型异常回滚；两级隐身统一状态机，保护手动无障碍不被误关。"
+          ]}
+        ]
+      },
+      {
+        id: "qa",
+        group: "qa",
+        title: "7. 哥布林测试、盲测文档与成品黑盒验收门槛",
+        tag: "质量红线",
+        lead: "功能真实跑通高于形式精妙；绝不拿单元测试绿灯或空目录空壳演示糊弄交付。",
+        cards: [
+          { title: "挑剔新手检验（哥布林测试）与双层文档", badge: "零黑话", tone: "ok", items: [
+            "不指望用户看超过两行说明书，按钮 0.5 秒看懂；长任务 2 秒看清要不要管与活没活着。",
+            "界面随便狂点点不坏（未就绪灰显标解锁条件，改乱一键撤回），张嘴提需求自动出面板。",
+            "人类文档（README/导览/UI）100% 大白话配一句话 AI 口令；AI 规范收拢 AGENTS.md 与 *_KIT.md，发版前经零上下文陌生 AI 盲测通过。"
+          ]},
+          { title: "双端真实成品黑盒验收与版本纪律", badge: "实拍目测", tone: "warn", items: [
+            "桌面端：用最终解包成品模拟未装插件的真实普通用户电脑，4 幕逐帧实拍 + 20 并发单实例压测。",
+            "手机端：纯裸机冷启、断线无线副屏、无副屏本机全工具实跑、离线中文 OCR 与本机外骨骼真联调，全部真截屏目测验收。",
+            "真机一律无损覆盖升级；宿主插件仅空闲静默重启；同版本补坑直接修稳对齐标签，不靠虚涨版本号掩盖修补。"
+          ]}
+        ]
+      }
+    ];
+
+    const navCore = document.getElementById("navCore");
+    const navOrgans = document.getElementById("navOrgans");
+    const navQa = document.getElementById("navQa");
+    const content = document.getElementById("content");
+    const filterInput = document.getElementById("filterInput");
+    let currentId = "vision";
+
+    function renderNav(q = "") {
+      const term = q.trim().toLowerCase();
+      [navCore, navOrgans, navQa].forEach((el) => { el.innerHTML = ""; });
+      SECTIONS.forEach((sec) => {
+        const hay = (sec.title + " " + sec.lead + " " + sec.cards.map((c) => c.title + " " + c.items.join(" ")).join(" ")).toLowerCase();
+        if (term && !hay.includes(term)) return;
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "nav-item" + (sec.id === currentId ? " active" : "");
+        btn.innerHTML = `<span>${sec.title}</span><span class="tag">${sec.tag}</span>`;
+        btn.onclick = () => { currentId = sec.id; renderNav(filterInput.value); renderMain(); };
+        if (sec.group === "core") navCore.appendChild(btn);
+        else if (sec.group === "organs") navOrgans.appendChild(btn);
+        else navQa.appendChild(btn);
+      });
+    }
+
+    function renderCards(sec) {
+      return `<div class="grid">${sec.cards.map((c) => `
+        <article class="card">
+          <h3><span>${c.title}</span><span class="pill ${c.tone || ""}">${c.badge}</span></h3>
+          <ul>${c.items.map((it) => `<li>${it}</li>`).join("")}</ul>
+        </article>
+      `).join("")}</div>`;
+    }
+
+    function renderBorrowSim() {
+      return `
+        <div class="card" style="margin-top:12px;">
+          <h3><span>交互演示：外骨骼核心「大脑 + 手脚」平等借力路由</span><span class="pill ok">零专用胶水</span></h3>
+          <div class="sim-bar">
+            <button type="button" data-sim="flash">借在线快模型（如 DS Flash）扫目录</button>
+            <button type="button" data-sim="cua">借在线桌面操控（礼貌让路锁）</button>
+            <button type="button" data-sim="mobile">借手机后台副屏 + 离线 OCR 查价</button>
+            <button type="button" data-sim="local">借本地 30 行脚本薄桥测频调音</button>
+          </div>
+          <div id="simOut" class="sim-output">点击上方任意场景，查看请求如何在「单一用户窗口 → 外骨骼统一能力目录 → 对应薄壳原生翻译」间流转。</div>
+        </div>
+      `;
+    }
+
+    function bindBorrowSim() {
+      const out = document.getElementById("simOut");
+      if (!out) return;
+      const map = {
+        flash: "<strong>路径：</strong>当前窗口发起 <code>exo_bus(op='borrow', capability='llm.chat', model='flash')</code> → 外骨骼核心查统一能力目录 → 命中已声明该模型的任意在线薄壳（如 DSH / Ollama / 手机端）→ 目标薄壳自行翻译成原生选模调用并回传结果。核心全程零软件硬编码。",
+        cua: "<strong>路径：</strong>当前窗口发起 <code>exo_bus(op='borrow', capability='desktop.cua')</code> → 外骨骼核心校验离桌值守/键鼠让路状态 → 命中支持桌面操控的在线薄壳 → 执行中遇人工碰键鼠毫秒让路、遇高危推双端确认。",
+        mobile: "<strong>路径：</strong>当前窗口发起 <code>exo_exec(op='mobile', mobileOp='bg_scroll_collect')</code> → 经 USB/局域网/热点/E2EE 直达 ShellMind → 手机后台隐身副屏连续翻页提取语义树与离线中文 OCR → 去重纯文本一次回传，不打断机主主屏。",
+        local: "<strong>路径：</strong>当前窗口通过 <code>workflow-loop</code> 发起 <code>exo_bus(op='borrow', capability='audio.measure')</code> → 命中本机 50 行纯回环 RPC 薄桥 → 自动先拍配置原样备份，测频调参后把前后指标差值推到桌面与手机等你试听拍板。"
+      };
+      document.querySelectorAll("[data-sim]").forEach((btn) => {
+        btn.onclick = () => { out.innerHTML = map[btn.getAttribute("data-sim")] || ""; };
+      });
+    }
+
+    function renderMain(showAll = false) {
+      if (showAll) {
+        content.innerHTML = `
+          <div class="hero">
+            <h2>外骨骼全景蓝图（全 8 大核心板块 · 自举真值版）</h2>
+            <p>汇总 245 轮共创拍板共识：独立核心 × 极薄外壳 × 外置皮层三轨记忆 × 大脑与手脚平等借力 × 4 大标杆器官 × 哥布林与成品黑盒验收。</p>
+            <div class="arch-flow">
+              <div class="arch-box"><strong>统一入口层</strong><span>Electron 桌面本体 / 反重力与 DSH 极薄侧栏 / 手机 ShellMind</span></div>
+              <div class="arch-box"><strong>OS 内核单实例脊柱</strong><span>4 颗正交原语 / 统一大脑+手脚能力目录 / 单真值前端源码</span></div>
+              <div class="arch-box"><strong>外置皮层 ~/.exoskeleton</strong><span>三轨无向量检索 / 三类本地资料库 / 洁净盲审</span></div>
+              <div class="arch-box"><strong>热插拔自生长器官</strong><span>作战室 A / 弹性蜂群 B / 随身快手 C / 循环工作流 D</span></div>
+            </div>
+          </div>
+          ${SECTIONS.map((s) => `<section style="margin-bottom:22px;"><h2 style="font-size:17px;margin:0 0 4px;">${s.title}</h2><p style="margin:0 0 8px;color:var(--muted);">${s.lead}</p>${renderCards(s)}</section>`).join("")}
+        `;
+        return;
+      }
+      const sec = SECTIONS.find((s) => s.id === currentId) || SECTIONS[0];
+      content.innerHTML = `
+        <div class="hero">
+          <h2>${sec.title}</h2>
+          <p>${sec.lead}</p>
+        </div>
+        ${renderCards(sec)}
+        ${sec.interactive === "borrow" ? renderBorrowSim() : ""}
+      `;
+      if (sec.interactive === "borrow") bindBorrowSim();
+    }
+
+    document.getElementById("btnTheme").onclick = () => {
+      const cur = document.documentElement.getAttribute("data-theme");
+      document.documentElement.setAttribute("data-theme", cur === "dark" ? "light" : "dark");
+    };
+    document.getElementById("btnAll").onclick = () => { currentId = ""; renderNav(filterInput.value); renderMain(true); };
+    filterInput.oninput = () => renderNav(filterInput.value);
+
+    renderNav();
+    renderMain(true);
+  </script>
+</body>
+</html>

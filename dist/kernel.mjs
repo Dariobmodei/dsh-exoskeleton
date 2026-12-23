@@ -3932,8 +3932,19 @@ function discardDraftInTimeline(timeline, draftId, actor = "human") {
 }
 
 // parts/blueprint-board/preview-gallery.ts
+import { createHash as createHash2 } from "node:crypto";
 import { existsSync as existsSync15, readdirSync as readdirSync6, readFileSync as readFileSync9, realpathSync as realpathSync2, statSync as statSync9 } from "node:fs";
 import { basename as basename4, extname as extname2, isAbsolute as isAbsolute4, relative as relative3, resolve as resolve9, sep } from "node:path";
+function buildDefaultPreviewVersionId(filePath) {
+  const clean2 = typeof filePath === "string" ? filePath.trim() : "";
+  const rawName = clean2 ? basename4(clean2.replace(/[\\/]+$/, "")) : "";
+  const ext = rawName ? extname2(rawName) : "";
+  const base = ext && rawName.length > ext.length ? rawName.slice(0, -ext.length) : rawName;
+  const stem = base.toLowerCase().replace(/[^a-z0-9_-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 28) || "preview";
+  const ts = Date.now().toString(36);
+  const hash = createHash2("sha1").update(`${clean2}|${Date.now()}|${Math.random()}`).digest("hex").slice(0, 6);
+  return `${stem}-${ts}-${hash}`;
+}
 var IMAGE_EXTS = /* @__PURE__ */ new Set([".png", ".jpg", ".jpeg", ".webp", ".gif", ".svg"]);
 var MARKDOWN_EXTS = /* @__PURE__ */ new Set([".md", ".markdown", ".txt"]);
 var TABLE_EXTS = /* @__PURE__ */ new Set([".csv", ".tsv", ".json"]);
@@ -4322,7 +4333,8 @@ var BlueprintStore = class {
   }
   /** Register, switch, or approve a prototype preview version. */
   managePreview(input) {
-    const versionId = typeof input?.versionId === "string" ? input.versionId.trim() : "";
+    const rawVersionId = typeof input?.versionId === "string" ? input.versionId.trim() : "";
+    const versionId = rawVersionId || (input?.op === "register" ? buildDefaultPreviewVersionId(input.filePath) : "");
     if (!versionId) throw new Error("managePreview \u9700\u8981\u975E\u7A7A\u7684 versionId");
     const state = this.loadPreview();
     const existing = state.versions.find((version) => version.versionId === versionId);
@@ -4363,6 +4375,38 @@ var BlueprintStore = class {
 };
 
 // parts/blueprint-board/plan-actions.ts
+var VALID_PLAN_ACTIONS = [
+  "overview",
+  "draft",
+  "commit",
+  "remove",
+  "annotate",
+  "adopt_draft",
+  "discard_draft",
+  "preview"
+];
+function buildPlanDirectUrls(workspaceDir, env, previewVersionId) {
+  const getApiBase = typeof env?.config?.getApiBase === "function" ? env.config.getApiBase : null;
+  const rawApiBase = typeof getApiBase === "function" ? String(getApiBase() || "").trim().replace(/\/+$/, "") : "";
+  let origin = "";
+  if (rawApiBase) {
+    try {
+      origin = new URL(rawApiBase).origin;
+    } catch {
+      origin = "";
+    }
+  }
+  const wsParam = `workspaceDir=${encodeURIComponent(workspaceDir)}`;
+  const workbenchUrl = origin ? `${origin}/?${wsParam}` : `/?${wsParam}`;
+  const cleanVid = typeof previewVersionId === "string" ? previewVersionId.trim() : "";
+  if (!cleanVid) return { workspaceDir, workbenchUrl };
+  const previewBase = rawApiBase ? `${rawApiBase}/preview` : "/api/workbench-v2/preview";
+  return {
+    workspaceDir,
+    workbenchUrl,
+    previewUrl: `${previewBase}?${wsParam}&versionId=${encodeURIComponent(cleanVid)}`
+  };
+}
 function text2(args, key) {
   const value = args[key];
   return typeof value === "string" ? value.trim() : "";
@@ -4396,7 +4440,7 @@ function nodeArg(args) {
   }
   return base;
 }
-async function executePlanAction(chassis, blueprint, args, callCtx) {
+async function executePlanAction(chassis, blueprint, args, callCtx, env) {
   const action = text2(args, "action");
   const actor = callCtx.actor?.trim() || text2(args, "actor") || "coordinator";
   if (action === "overview") {
@@ -4413,7 +4457,7 @@ async function executePlanAction(chassis, blueprint, args, callCtx) {
       actor,
       at: bp.updatedAt || (/* @__PURE__ */ new Date()).toISOString()
     });
-    return bp;
+    return { ...bp, ...buildPlanDirectUrls(blueprint.workspaceDir, env, bp.previewVersionId) };
   }
   if (action === "draft") {
     const summary = raw(args, "summary") || raw(args, "content") || raw(args, "text");
@@ -4447,7 +4491,7 @@ async function executePlanAction(chassis, blueprint, args, callCtx) {
       actor,
       at: event.recordedAt
     });
-    return { node: saved, event };
+    return { node: saved, event, ...buildPlanDirectUrls(blueprint.workspaceDir, env, saved?.previewVersionId) };
   }
   if (action === "remove") {
     const id = text2(args, "id") || text2(args, "nodeId");
@@ -4512,14 +4556,21 @@ async function executePlanAction(chassis, blueprint, args, callCtx) {
     return res;
   }
   if (action === "preview") {
-    const op = text2(args, "op") || text2(args, "previewOp") || "register";
-    const versionId = text2(args, "versionId");
+    const rawOp = (text2(args, "op") || text2(args, "previewOp") || "register").toLowerCase();
+    if (rawOp === "list") {
+      const state2 = blueprint.loadPreview();
+      const activeId = state2.currentVersionId || state2.approvedVersionId || state2.versions.at(-1)?.versionId;
+      return { ...state2, ...buildPlanDirectUrls(blueprint.workspaceDir, env, activeId) };
+    }
+    const op = rawOp;
+    const filePath = optional(args, "filePath") || optional(args, "entryFile");
+    const versionId = text2(args, "versionId") || (op === "register" ? buildDefaultPreviewVersionId(filePath) : "");
     const kind = optional(args, "kind");
     const items = Array.isArray(args.items) ? args.items : void 0;
     const state = blueprint.managePreview({
       op,
       versionId,
-      filePath: optional(args, "filePath") || optional(args, "entryFile"),
+      filePath,
       label: optional(args, "label"),
       ...kind ? { kind } : {},
       ...items ? { items } : {}
@@ -4543,9 +4594,14 @@ async function executePlanAction(chassis, blueprint, args, callCtx) {
         at: (/* @__PURE__ */ new Date()).toISOString()
       });
     }
-    return state;
+    const focusVersionId = versionId || state.currentVersionId || state.approvedVersionId || void 0;
+    return {
+      ...state,
+      versionId,
+      ...buildPlanDirectUrls(blueprint.workspaceDir, env, focusVersionId)
+    };
   }
-  throw new Error(`\u672A\u77E5\u7684 wb_plan \u64CD\u4F5C\uFF1A${action}`);
+  throw new Error(`\u672A\u77E5\u7684 wb_plan \u64CD\u4F5C\uFF1A${action || "(\u7A7A)"}\uFF08\u5408\u6CD5 action\uFF1A${VALID_PLAN_ACTIONS.join(" | ")}\uFF09`);
 }
 
 // parts/blueprint-board/preview-route.ts
@@ -5745,7 +5801,7 @@ var blueprintBoardMount = (chassis, env) => {
       items: { type: "array", description: "\u53EF\u9009\u591A\u56FE\u9884\u89C8\u5217\u8868\uFF08\u8DEF\u5F84\u5B57\u7B26\u4E32\u6216 { path, label } \u5BF9\u8C61\u6570\u7EC4\uFF09\u3002", items: { type: "object" } }
     },
     execute(args, callCtx) {
-      return executePlanAction(chassis, blueprint, args, callCtx);
+      return executePlanAction(chassis, blueprint, args, callCtx, env);
     }
   });
   const offSync = chassis.on("agent.sync", (payload) => {
@@ -5889,7 +5945,9 @@ var blueprintBoardMount = (chassis, env) => {
         });
       }
       if (action === "snapshot") return board.getSnapshot();
-      throw new Error(`\u672A\u77E5\u7684 wb_ticket \u64CD\u4F5C\uFF1A${action}`);
+      throw new Error(
+        `\u672A\u77E5\u7684 wb_ticket \u64CD\u4F5C\uFF1A${action || "(\u7A7A)"}\uFF08\u5408\u6CD5 action\uFF1Adispatch | quick | release | start | rework | intervene | batch_plan | batch_checkpoint | defer | open_question | resolve_question | snapshot\uFF09`
+      );
     }
   });
   chassis.registerTool({
@@ -12315,7 +12373,15 @@ var sendJson6 = (res, status, body) => {
   res.setHeader?.("cache-control", "no-store");
   res.end?.(safeJson(body));
 };
-var sendError = (res, status, error) => sendJson6(res, status, { error: error instanceof Error ? error.message : String(error) });
+var sendError = (res, status, error) => {
+  const rec = error && typeof error === "object" ? error : null;
+  const code = typeof rec?.status === "number" && rec.status >= 400 && rec.status < 600 ? rec.status : status;
+  sendJson6(res, code, {
+    ok: false,
+    error: error instanceof Error ? error.message : String(error),
+    ...typeof rec?.reason === "string" && rec.reason ? { reason: rec.reason } : {}
+  });
+};
 var allowMethod2 = (req, res, method) => {
   if ((req.method ?? "GET").toUpperCase() === method) return true;
   res.setHeader?.("allow", method);
@@ -14062,7 +14128,7 @@ function killAcpEntry(entry, reason = "ACP session stopped") {
 }
 
 // parts/external-router/protocol.ts
-import { createHash as createHash2 } from "node:crypto";
+import { createHash as createHash3 } from "node:crypto";
 var HUMAN_SOURCE_KINDS = /* @__PURE__ */ new Set(["user", "user-question-reply", "im", "qq", "schedule", "goal", "agent-message"]);
 var SYNTHETIC_TEXT_RE = /^(?:\s*Time sampled while preparing turn\b|\s*<(?:dsh-time-context|system-reminder)\b)/i;
 var DELEGATED_SUBAGENT_RE = /\b(?:you are a delegated subagent|delegated subagent)\b/i;
@@ -14139,7 +14205,7 @@ function extractConversationKey(messages = []) {
     return firstUser.id.trim();
   }
   const text3 = firstUser ? contentToText(firstUser.content) : "default";
-  return createHash2("sha1").update(text3.slice(0, 256)).digest("hex").slice(0, 16);
+  return createHash3("sha1").update(text3.slice(0, 256)).digest("hex").slice(0, 16);
 }
 function extractLatestUserText(messages = []) {
   const collected = [];
@@ -14812,7 +14878,7 @@ function assertSafeSkillDir(skillDir, opts) {
 }
 
 // parts/client-bridge/skill.ts
-import { createHash as createHash3 } from "node:crypto";
+import { createHash as createHash4 } from "node:crypto";
 import { existsSync as existsSync46, readdirSync as readdirSync13, readFileSync as readFileSync28, statSync as statSync21 } from "node:fs";
 import { join as join46 } from "node:path";
 var MANAGED_VERSION = 1;
@@ -14839,7 +14905,7 @@ var SKILL_BODY = [
   "\u4E0E\u672C\u5DE5\u7A0B\u65E0\u5173\u7684\u65E5\u5E38\u8BDD\u9898\u8BF7\u5FFD\u7565\u672C\u6280\u80FD\uFF08\u4F11\u7720\u6001 0 \u4E0A\u4E0B\u6587\u5360\u7528\uFF09\u3002"
 ];
 var normalise = (text3) => text3.replace(/^\uFEFF/, "").replace(/\r\n/g, "\n");
-var sha256 = (text3) => createHash3("sha256").update(text3, "utf8").digest("hex");
+var sha256 = (text3) => createHash4("sha256").update(text3, "utf8").digest("hex");
 function skillBody() {
   return [...SKILL_HEAD, ...SKILL_BODY].join("\n") + "\n";
 }
@@ -15595,12 +15661,12 @@ var clientBridgePart = {
 import { spawn as spawn6 } from "node:child_process";
 
 // core/client-bundle.ts
-import { createHash as createHash4 } from "node:crypto";
+import { createHash as createHash5 } from "node:crypto";
 import { existsSync as existsSync48, readdirSync as readdirSync14, readFileSync as readFileSync29 } from "node:fs";
 import { join as join48 } from "node:path";
 var HASH_PLACEHOLDER = 'var CLIENT_BUNDLE_HASH = "__CLIENT_BUNDLE_HASH__";';
 var HASH_LINE_RE = /var CLIENT_BUNDLE_HASH = "[^"]*";/;
-var shortHash = (text3) => createHash4("sha256").update(String(text3), "utf8").digest("hex").slice(0, 12);
+var shortHash = (text3) => createHash5("sha256").update(String(text3), "utf8").digest("hex").slice(0, 12);
 function normalizeBundleSource(source) {
   return String(source ?? "").replace(/\r\n/g, "\n").replace(HASH_LINE_RE, HASH_PLACEHOLDER);
 }

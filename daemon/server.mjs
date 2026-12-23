@@ -23,7 +23,12 @@ import {
   resolveWorkbenchHome,
 } from "../loader/host-config.js";
 import { createWebServerHandlers } from "../loader/web-handlers.js";
-import { createWorkspacePool } from "../loader/workspace-pool.js";
+import {
+  createWorkspacePool,
+  isPluginInstallDir,
+  normalizeWorkspaceKey,
+  resolveMainWorkspace,
+} from "../loader/workspace-pool.js";
 import { createExocortex } from "../cortex/store.mjs";
 import { mountAiDiscoveryRoutes } from "./ai-discovery-routes.mjs";
 import { mountBuiltinKitsRoutes } from "./builtin-kits-routes.mjs";
@@ -607,6 +612,8 @@ export function buildAdapterSpec(meta = {}) {
       desktopDirectBrain: "GET|POST /api/exoskeleton/desktop/direct-brain",
       desktopDirectChat: "POST /api/exoskeleton/desktop/direct-chat",
       state: `GET ${API_PREFIX}/state`,
+      workspaces: `GET ${API_PREFIX}/workspaces`,
+      workspacesActive: `POST ${API_PREFIX}/workspaces/active`,
       events: `GET ${API_PREFIX}/events`,
       parts: `GET ${API_PREFIX}/parts`,
       config: `GET|POST ${API_PREFIX}/config`,
@@ -657,6 +664,14 @@ export function buildAdapterSpec(meta = {}) {
         hostId: "antigravity",
         path: "shells/antigravity/",
         description: "Antigravity 原生薄壳教具（Plugin + MCP App aux_pane/global + 零绕道手机/预览/资料库工具）。",
+      },
+      coreBridge: {
+        path: "shells/core-bridge.mjs",
+        description: "宿主中立的通用薄壳连接桥（createExoskeletonShellBridge，默认空权限集，零 DSH 私有权限虚报）。",
+      },
+      blueprintKit: {
+        path: "shells/BLUEPRINT_KIT.md",
+        description: "跨宿主多工作区蓝图、沙盒预览、批注与工单端到端活教具。",
       },
       adapterKit: {
         path: "shells/ADAPTER_KIT.md",
@@ -777,13 +792,19 @@ export async function startExoskeletonDaemon(options = {}) {
       : join(PKG_ROOT, "dist");
 
   const userCfg = readUserConfig(configPath);
-  const initialWorkspaceDir = resolve(
+  const rawInitialWorkspaceDir = resolve(
     (typeof options.workspaceDir === "string" && options.workspaceDir.trim()) ||
       process.env.EXOSKELETON_WORKSPACE?.trim() ||
       process.env.DSH_WORKBENCH_WORKSPACE?.trim() ||
       userCfg.workspaceDir ||
       process.cwd(),
   );
+  let initialWorkspaceDir = rawInitialWorkspaceDir;
+  if (isPluginInstallDir(initialWorkspaceDir)) {
+    const safeDefaultWs = join(exoHome, "default-workspace");
+    mkdirSync(safeDefaultWs, { recursive: true });
+    initialWorkspaceDir = resolve(safeDefaultWs);
+  }
 
   const webServer = createHttpWebServerAdapter();
   const daemonEventListeners = new Set();
@@ -974,13 +995,116 @@ export async function startExoskeletonDaemon(options = {}) {
     },
   });
 
+  function makeWorkspaceError(message, status = 400, reason = "invalid_workspace") {
+    const err = new Error(message);
+    err.status = status;
+    err.reason = reason;
+    return err;
+  }
+
+  function validateExplicitWorkspacePath(rawWs) {
+    const targetWs = resolveMainWorkspace(rawWs);
+    let isDir = false;
+    try {
+      isDir = Boolean(targetWs) && existsSync(targetWs) && statSync(targetWs).isDirectory();
+    } catch {
+      isDir = false;
+    }
+    if (!isDir) {
+      throw makeWorkspaceError(`工作区目录不存在或不是有效目录：${rawWs}`, 400, "invalid_workspace");
+    }
+    if (isPluginInstallDir(targetWs)) {
+      throw makeWorkspaceError(`禁止将外骨骼插件安装目录作为业务工作区：${targetWs}`, 400, "plugin_install_dir_forbidden");
+    }
+    return targetWs;
+  }
+
+  function resolveWorkspaceEntrySync(hint = {}) {
+    const normalizedHint = typeof hint === "string"
+      ? { workspaceDir: hint }
+      : (hint && typeof hint === "object" ? hint : {});
+    const rawWs = typeof normalizedHint.workspaceDir === "string" ? normalizedHint.workspaceDir.trim() : "";
+    const rawSid = typeof normalizedHint.sessionId === "string" ? normalizedHint.sessionId.trim() : "";
+
+    if (rawWs) {
+      const targetWs = validateExplicitWorkspacePath(rawWs);
+      if (rawSid && pool?.hasSessionBinding?.(rawSid)) {
+        const boundWs = pool.workspaceForSession(rawSid);
+        if (boundWs && normalizeWorkspaceKey(boundWs) !== normalizeWorkspaceKey(targetWs)) {
+          throw makeWorkspaceError(
+            `工作区冲突：sessionId(${rawSid}) 已绑定 ${boundWs}，与显式传入的 workspaceDir(${targetWs}) 不一致，拒绝静默回退`,
+            409,
+            "workspace_session_conflict",
+          );
+        }
+      }
+      return pool.resolveEntry({ workspaceDir: targetWs });
+    }
+    if (rawSid && pool?.hasSessionBinding?.(rawSid)) {
+      return pool.resolveEntry({ sessionId: rawSid });
+    }
+    return pool.resolveEntry({});
+  }
+
+  async function resolveWorkspaceEntry(hint = {}) {
+    try {
+      const entry = resolveWorkspaceEntrySync(hint);
+      if (entry?.startPromise) await entry.startPromise;
+      const kernel = entry?.loader?.getKernel?.() ?? null;
+      return { ok: true, entry, kernel, workspaceDir: entry.workspaceDir };
+    } catch (err) {
+      return {
+        ok: false,
+        status: typeof err?.status === "number" ? err.status : 400,
+        reason: typeof err?.reason === "string" && err.reason ? err.reason : "invalid_workspace",
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
+  }
+
+  function buildWorkspacesPayload() {
+    const activeDir = pool?.getActiveWorkspaceDir?.() || initialWorkspaceDir;
+    const primaryDir = pool?.primary?.workspaceDir || initialWorkspaceDir;
+    const rawDirs = pool?.listWorkspaces?.() ?? [initialWorkspaceDir];
+    const items = rawDirs.map((dir) => {
+      const entry = pool.resolveEntry({ workspaceDir: dir });
+      const snap = entry?.loader?.getKernel?.()?.getState?.() ?? null;
+      const nodes = Array.isArray(snap?.blueprint?.nodes) ? snap.blueprint.nodes : [];
+      const previews = Array.isArray(snap?.previews?.versions) ? snap.previews.versions : [];
+      const cols = snap?.tickets?.columns && typeof snap.tickets.columns === "object" ? snap.tickets.columns : {};
+      let ticketCount = 0;
+      for (const list of Object.values(cols)) {
+        if (Array.isArray(list)) ticketCount += list.length;
+      }
+      return {
+        workspaceDir: dir,
+        name: dir.split(/[\\/]+/).filter(Boolean).pop() || dir,
+        isActive: isSameFsPath(dir, activeDir),
+        isPrimary: isSameFsPath(dir, primaryDir),
+        isGitRepo: existsSync(join(dir, ".git")),
+        blueprintNodeCount: nodes.length,
+        previewCount: previews.length,
+        ticketCount,
+      };
+    });
+    return {
+      ok: true,
+      activeWorkspaceDir: activeDir,
+      primaryWorkspaceDir: primaryDir,
+      workspaces: items,
+    };
+  }
+
   const baseHandlers = createWebServerHandlers({
     pool: {
       get primary() { return pool.primary; },
-      resolveEntry: (h) => pool.resolveEntry(h),
-      resolveEntryForUrl: (u) => pool.resolveEntryForUrl(u),
+      resolveEntry: (h) => resolveWorkspaceEntrySync(h),
+      resolveEntryForUrl: (u) => resolveWorkspaceEntrySync({
+        workspaceDir: u?.searchParams?.get?.("workspaceDir")?.trim() || undefined,
+        sessionId: u?.searchParams?.get?.("sessionId")?.trim() || undefined,
+      }),
       getActiveWorkspaceDir: () => pool.getActiveWorkspaceDir(),
-      setActiveWorkspaceDir: (d) => pool.setActiveWorkspaceDir(d),
+      setActiveWorkspaceDir: (d) => pool.setActiveWorkspaceDir(validateExplicitWorkspacePath(d)),
       ensureWorkspace: (d) => pool.ensureWorkspace(d),
       bindSessionWorkspace: (s, d) => pool.bindSessionWorkspace(s, d),
       listWorkspaces: () => pool.listWorkspaces(),
@@ -1076,10 +1200,15 @@ export async function startExoskeletonDaemon(options = {}) {
       sendJson(res, 405, { ok: false, error: `Method ${req.method} not allowed` });
       return;
     }
+    let uiWorkspaceDir = pool?.getActiveWorkspaceDir?.() || initialWorkspaceDir;
+    try {
+      const qWs = new URL(req.url || "/", "http://127.0.0.1").searchParams.get("workspaceDir")?.trim() || "";
+      if (qWs) uiWorkspaceDir = resolveWorkspaceEntrySync({ workspaceDir: qWs }).workspaceDir;
+    } catch { /* keep active workspace on invalid UI query */ }
     const html = renderStandaloneHtml({
       version,
       apiPrefix: API_PREFIX,
-      workspaceDir: pool?.getActiveWorkspaceDir?.() || initialWorkspaceDir,
+      workspaceDir: uiWorkspaceDir,
       port: actualPort,
     });
     sendHtml(res, 200, html);
@@ -1202,11 +1331,37 @@ export async function startExoskeletonDaemon(options = {}) {
           effectiveCapabilities: snap.effectiveCapabilities,
           at: now,
         });
+        const hasNativePane = capabilities.includes("ui.embedPane") || capabilities.includes("ui.sidePane");
+        const discovery = {
+          origin,
+          apiBase,
+          uiUrl,
+          workspaceUrlTemplate: `${origin}/?workspaceDir={workspaceDir}`,
+          endpoints: {
+            state: `${apiBase}/state?workspaceDir={workspaceDir}`,
+            tool: `${apiBase}/tool`,
+            workspaces: `${apiBase}/workspaces`,
+            mcpHttp: `${origin}/api/exoskeleton/mcp`,
+            organCall: `${origin}/api/exoskeleton/organ/call`,
+            adapterSpec: `${apiBase}/adapter-spec`,
+            capabilitiesDirectory: `${apiBase}/capabilities/directory`,
+          },
+          coreTools: ["wb_plan", "wb_ticket", "wb_sync", "wb_surface"],
+          hotOrgans: [...hotOrgans.keys()],
+          hints: {
+            blueprint: "读写蓝图与沙盒预览请传显式 workspaceDir 调用 POST /api/workbench-v2/tool (wb_plan) 或 exo_organ(op='call', organId='wb_plan')。",
+            uiFallback: hasNativePane
+              ? "宿主已申报原生侧栏能力，可直接内嵌 uiUrl。"
+              : "当前宿主未申报原生侧栏能力，可在浏览器直接打开带 ?workspaceDir=... 的 uiUrl 查看蓝图树、沙盒预览与工单。",
+            kit: "shells/BLUEPRINT_KIT.md",
+          },
+        };
         sendJson(res, 200, {
           ok: true,
           shell,
           connectedShells: snap.connectedShells,
           effectiveCapabilities: snap.effectiveCapabilities,
+          discovery,
         });
       },
     }),
@@ -1309,11 +1464,80 @@ export async function startExoskeletonDaemon(options = {}) {
   });
   daemonDisposers.push(() => borrow.dispose());
 
+  daemonDisposers.push(
+    webServer.register({
+      kind: "exact",
+      path: `${API_PREFIX}/workspaces`,
+      auth: "anonymous",
+      handler: (req, res) => {
+        const gate = checkLocalDaemonAccess(req);
+        if (!gate.ok) { sendJson(res, gate.status, { ok: false, error: gate.error }); return; }
+        if ((req.method || "GET").toUpperCase() !== "GET") {
+          res.setHeader("allow", "GET");
+          sendJson(res, 405, { ok: false, error: `Method ${req.method} not allowed` });
+          return;
+        }
+        sendJson(res, 200, buildWorkspacesPayload());
+      },
+    }),
+  );
+
+  daemonDisposers.push(
+    webServer.register({
+      kind: "exact",
+      path: `${API_PREFIX}/workspaces/active`,
+      auth: "anonymous",
+      handler: async (req, res) => {
+        const gate = checkLocalDaemonAccess(req);
+        if (!gate.ok) { sendJson(res, gate.status, { ok: false, error: gate.error }); return; }
+        if ((req.method || "GET").toUpperCase() !== "POST") {
+          res.setHeader("allow", "POST");
+          sendJson(res, 405, { ok: false, error: `Method ${req.method} not allowed` });
+          return;
+        }
+        let body;
+        try { body = await readJsonBody(req); } catch (err) {
+          sendJson(res, 400, { ok: false, error: err instanceof Error ? err.message : String(err) });
+          return;
+        }
+        const rawWs = typeof body.workspaceDir === "string" ? body.workspaceDir.trim() : "";
+        if (!rawWs) {
+          sendJson(res, 400, { ok: false, error: "workspaceDir is required" });
+          return;
+        }
+        let targetWs;
+        try {
+          targetWs = validateExplicitWorkspacePath(rawWs);
+        } catch (err) {
+          sendJson(res, err?.status || 400, { ok: false, reason: err?.reason || "invalid_workspace", error: err instanceof Error ? err.message : String(err) });
+          return;
+        }
+        pool.setActiveWorkspaceDir(targetWs);
+        const entry = pool.ensureWorkspace(targetWs);
+        if (entry?.startPromise) await entry.startPromise;
+        syncRuntimeFiles();
+        sendJson(res, 200, buildWorkspacesPayload());
+      },
+    }),
+  );
+
   const surface = mountSurfaceRoutes(webServer, {
     exoHome,
     emitEvent: emitDaemonEvent,
-    getStateSnapshot: () => pool?.primary?.loader?.getKernel?.()?.getState?.() ?? null,
-    getWorkspaceDir: () => pool?.getActiveWorkspaceDir?.() || initialWorkspaceDir,
+    getStateSnapshot: (wsDir) => {
+      try {
+        const entry = wsDir ? resolveWorkspaceEntrySync({ workspaceDir: wsDir }) : pool?.resolveEntry?.({});
+        return entry?.loader?.getKernel?.()?.getState?.() ?? null;
+      } catch {
+        return null;
+      }
+    },
+    getWorkspaceDir: (wsDir) => {
+      if (typeof wsDir === "string" && wsDir.trim()) {
+        return validateExplicitWorkspacePath(wsDir.trim());
+      }
+      return pool?.getActiveWorkspaceDir?.() || initialWorkspaceDir;
+    },
     checkAccess: checkLocalDaemonAccess,
   });
   daemonDisposers.push(() => surface.dispose());
@@ -1458,8 +1682,9 @@ export async function startExoskeletonDaemon(options = {}) {
       startedAtMs,
       getPort: () => actualPort,
       getConnectedShells: () => snapshotShells().connectedShells,
-      getStateSnapshot: () => pool?.primary?.loader?.getKernel?.()?.getState?.() ?? null,
+      getStateSnapshot: () => pool?.resolveEntry?.({})?.loader?.getKernel?.()?.getState?.() ?? null,
       workspaceDir: () => pool?.getActiveWorkspaceDir?.() || initialWorkspaceDir,
+      resolveExplicitWorkspace: (rawWs) => validateExplicitWorkspacePath(rawWs),
       checkAccess: checkLocalDaemonAccess,
       onTelemetry: ({ source, hookEvent, terminationReason, hasError, conversationId, modelName, cwd, agyChannel, event }) => {
         if (source === "antigravity" || agyChannel) {
@@ -1654,27 +1879,47 @@ export async function startExoskeletonDaemon(options = {}) {
   async function invokeOrganCall(input = {}) {
     const organId = typeof input.organId === "string" ? input.organId.trim() : "";
     const action = typeof input.action === "string" ? input.action.trim() : "";
-    const args = input.args && typeof input.args === "object" && !Array.isArray(input.args) ? { ...input.args } : {};
+    const rawArgs = input.args && typeof input.args === "object" && !Array.isArray(input.args)
+      ? input.args
+      : (input.payload && typeof input.payload === "object" && !Array.isArray(input.payload) ? input.payload : {});
+    const args = { ...rawArgs };
     if (!organId) return { ok: false, reason: "invalid_organ_id", error: "请提供非空的 organId（零件 ID、工具名或总线能力 ID）" };
+
+    const wsHint = {
+      ...(typeof input.workspaceDir === "string" && input.workspaceDir.trim() ? { workspaceDir: input.workspaceDir.trim() } : {}),
+      ...(typeof input.sessionId === "string" && input.sessionId.trim() ? { sessionId: input.sessionId.trim() } : {}),
+    };
+    const resolvedWs = await resolveWorkspaceEntry(wsHint);
+    if (!resolvedWs.ok) {
+      return {
+        ok: false,
+        status: resolvedWs.status,
+        reason: resolvedWs.reason,
+        organId,
+        error: resolvedWs.error,
+      };
+    }
 
     const effectiveAction = action || (hotOrgans.has(organId) ? "status" : "");
     const isReadOnly = input.idempotent === true || READ_ONLY_ORGAN_ACTIONS.has(effectiveAction.toLowerCase());
     if (safety) {
       const gate = safety.checkExecutionAllowed({ readOnly: isReadOnly });
       if (!gate.allowed) {
-        return { ok: false, blocked: true, reason: gate.reason, organId, action: effectiveAction || undefined, error: gate.message };
+        return { ok: false, blocked: true, reason: gate.reason, organId, action: effectiveAction || undefined, workspaceDir: resolvedWs.workspaceDir, error: gate.message };
       }
     }
 
-    // 0. Hot-pluggable first-class organs (`war-room`, `adaptive-swarm`)
+    // 0. Hot-pluggable first-class organs (`war-room`, `adaptive-swarm`, `workflow-loop`)
     const hotOrgan = hotOrgans.get(organId);
     if (hotOrgan) {
-      const data = await Promise.resolve(hotOrgan.invoke(effectiveAction, args));
+      const organArgs = wsHint.workspaceDir && args.workspaceDir === undefined ? { ...args, workspaceDir: resolvedWs.workspaceDir } : args;
+      const data = await Promise.resolve(hotOrgan.invoke(effectiveAction, organArgs));
       return {
         ok: data?.ok !== false,
         via: "hot_organ",
         organId,
         action: effectiveAction,
+        workspaceDir: resolvedWs.workspaceDir,
         data,
         ...(data?.blocked ? { blocked: true } : {}),
         ...(data?.reason ? { reason: data.reason } : {}),
@@ -1683,10 +1928,7 @@ export async function startExoskeletonDaemon(options = {}) {
     }
 
     // 1. Try mounted kernel tool directly or via mounted part -> provided tool
-    const wsEntry = typeof input.workspaceDir === "string" && input.workspaceDir.trim()
-      ? (pool?.resolveEntry?.(input.workspaceDir.trim()) || pool?.primary)
-      : pool?.primary;
-    const kernel = wsEntry?.loader?.getKernel?.();
+    const kernel = resolvedWs.kernel;
     if (kernel && typeof kernel.handleTool === "function") {
       const stateSnap = typeof kernel.getState === "function" ? kernel.getState() : null;
       const mountedTools = Array.isArray(stateSnap?.tools) ? stateSnap.tools : [];
@@ -1708,8 +1950,20 @@ export async function startExoskeletonDaemon(options = {}) {
           toolArgs.action = action;
           toolArgs.op = action;
         }
-        const data = await kernel.handleTool(targetToolName, toolArgs, { actor: "exo_organ", role: "coordinator" });
-        return { ok: data?.ok !== false, via: "kernel_organ", organId, toolName: targetToolName, action: action || undefined, data };
+        const data = await kernel.handleTool(targetToolName, toolArgs, {
+          actor: typeof input.actor === "string" && input.actor.trim() ? input.actor.trim() : "exo_organ",
+          role: "coordinator",
+          ...(wsHint.sessionId ? { sessionId: wsHint.sessionId } : {}),
+        });
+        return {
+          ok: data?.ok !== false,
+          via: "kernel_organ",
+          organId,
+          toolName: targetToolName,
+          action: action || undefined,
+          workspaceDir: resolvedWs.workspaceDir,
+          data,
+        };
       }
     }
 
@@ -1729,10 +1983,10 @@ export async function startExoskeletonDaemon(options = {}) {
       };
       const borrowed = await dispatchInternalPostJson(`${API_PREFIX}/bus/borrow`, borrowBody);
       const d = borrowed.data || {};
-      return { ...d, via: "borrow_bus", organId, action: action || undefined };
+      return { ...d, via: "borrow_bus", organId, action: action || undefined, workspaceDir: resolvedWs.workspaceDir };
     }
 
-    return { ok: false, reason: "organ_not_found", organId, error: `未找到已挂载的扩展器官或总线能力：${organId}` };
+    return { ok: false, reason: "organ_not_found", organId, workspaceDir: resolvedWs.workspaceDir, error: `未找到已挂载的扩展器官或总线能力：${organId}` };
   }
 
   daemonDisposers.push(
@@ -1755,7 +2009,10 @@ export async function startExoskeletonDaemon(options = {}) {
         }
         try {
           const result = await invokeOrganCall(body);
-          sendJson(res, result.reason === "invalid_organ_id" ? 400 : 200, result);
+          const status = result.reason === "invalid_organ_id"
+            ? 400
+            : (result.ok === false && typeof result.status === "number" ? result.status : 200);
+          sendJson(res, status, result);
         } catch (err) {
           sendJson(res, 500, { ok: false, error: err instanceof Error ? err.message : String(err) });
         }
@@ -1775,11 +2032,39 @@ export async function startExoskeletonDaemon(options = {}) {
   const mcpHttp = mountMcpHttpRoutes(webServer, {
     checkAccess: checkLocalDaemonAccess,
     cortex,
-    invokeKernelTool: (name, args, ctx) => pool?.primary?.loader?.getKernel?.()?.handleTool?.(name, args, ctx),
+    resolveWorkspace: resolveWorkspaceEntry,
+    invokeKernelTool: async (name, args, ctx = {}) => {
+      const resolved = await resolveWorkspaceEntry({ workspaceDir: ctx?.workspaceDir, sessionId: ctx?.sessionId });
+      if (!resolved.ok) throw makeWorkspaceError(resolved.error, resolved.status, resolved.reason);
+      return resolved.kernel?.handleTool?.(name, args, ctx);
+    },
+    managePreview: async (args = {}, ctx = {}) => {
+      const resolved = await resolveWorkspaceEntry({ workspaceDir: ctx?.workspaceDir ?? args?.workspaceDir, sessionId: ctx?.sessionId ?? args?.sessionId });
+      if (!resolved.ok) return { ok: false, status: resolved.status, reason: resolved.reason, error: resolved.error };
+      const previewOp = String(args.previewOp || args.op || "register").trim().toLowerCase();
+      return resolved.kernel?.handleTool?.(
+        "wb_plan",
+        {
+          action: "preview",
+          op: previewOp,
+          ...(args.filePath ? { filePath: args.filePath } : {}),
+          ...(args.versionId ? { versionId: args.versionId } : {}),
+          ...(args.label ? { label: args.label } : {}),
+          ...(args.kind ? { kind: args.kind } : {}),
+          ...(Array.isArray(args.items) ? { items: args.items } : {}),
+        },
+        { actor: ctx?.actor || "mcp-http", role: ctx?.role || "coordinator", ...(ctx?.sessionId ? { sessionId: ctx.sessionId } : {}) },
+      );
+    },
     callOrgan: invokeOrganCall,
     getCapabilities: getCapabilitiesPayload,
     getAdapterSpec: () => buildAdapterSpec({ version, origin, apiBase, uiUrl }),
-    getStateSnapshot: () => pool?.primary?.loader?.getKernel?.()?.getState?.() ?? null,
+    getStateSnapshot: async (ctx = {}) => {
+      const resolved = await resolveWorkspaceEntry({ workspaceDir: ctx?.workspaceDir, sessionId: ctx?.sessionId });
+      if (!resolved.ok) return { ok: false, status: resolved.status, reason: resolved.reason, error: resolved.error };
+      return resolved.kernel?.getState?.() ?? { workspaceDir: resolved.workspaceDir };
+    },
+    getHotOrganIds: () => [...hotOrgans.keys()],
     version,
     readJsonBody,
     sendJson,

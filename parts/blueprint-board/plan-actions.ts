@@ -1,6 +1,35 @@
-import type { WorkbenchChassis, WorkbenchToolDef } from "../../core/contracts.ts";
+import type { PartEnv, WorkbenchChassis, WorkbenchToolDef } from "../../core/contracts.ts";
 import type { BlueprintNode, BlueprintStore, PreviewOp } from "./blueprint.ts";
-import type { PreviewItem, PreviewKind } from "./preview-gallery.ts";
+import { buildDefaultPreviewVersionId, type PreviewItem, type PreviewKind } from "./preview-gallery.ts";
+
+const VALID_PLAN_ACTIONS = [
+  "overview", "draft", "commit", "remove", "annotate", "adopt_draft", "discard_draft", "preview",
+] as const;
+
+function buildPlanDirectUrls(
+  workspaceDir: string,
+  env?: PartEnv,
+  previewVersionId?: string,
+): { workspaceDir: string; workbenchUrl: string; previewUrl?: string } {
+  const getApiBase = typeof env?.config?.getApiBase === "function"
+    ? (env.config.getApiBase as () => string | null | undefined)
+    : null;
+  const rawApiBase = typeof getApiBase === "function" ? String(getApiBase() || "").trim().replace(/\/+$/, "") : "";
+  let origin = "";
+  if (rawApiBase) {
+    try { origin = new URL(rawApiBase).origin; } catch { origin = ""; }
+  }
+  const wsParam = `workspaceDir=${encodeURIComponent(workspaceDir)}`;
+  const workbenchUrl = origin ? `${origin}/?${wsParam}` : `/?${wsParam}`;
+  const cleanVid = typeof previewVersionId === "string" ? previewVersionId.trim() : "";
+  if (!cleanVid) return { workspaceDir, workbenchUrl };
+  const previewBase = rawApiBase ? `${rawApiBase}/preview` : "/api/workbench-v2/preview";
+  return {
+    workspaceDir,
+    workbenchUrl,
+    previewUrl: `${previewBase}?${wsParam}&versionId=${encodeURIComponent(cleanVid)}`,
+  };
+}
 
 export function text(args: Record<string, unknown>, key: string): string {
   const value = args[key];
@@ -49,6 +78,7 @@ export async function executePlanAction(
   blueprint: BlueprintStore,
   args: Record<string, unknown>,
   callCtx: Parameters<WorkbenchToolDef["execute"]>[1],
+  env?: PartEnv,
 ): Promise<unknown> {
   const action = text(args, "action");
   const actor = callCtx.actor?.trim() || text(args, "actor") || "coordinator";
@@ -69,7 +99,7 @@ export async function executePlanAction(
       actor,
       at: bp.updatedAt || new Date().toISOString(),
     });
-    return bp;
+    return { ...bp, ...buildPlanDirectUrls(blueprint.workspaceDir, env, bp.previewVersionId) };
   }
 
   if (action === "draft") {
@@ -105,7 +135,7 @@ export async function executePlanAction(
       actor,
       at: event.recordedAt,
     });
-    return { node: saved, event };
+    return { node: saved, event, ...buildPlanDirectUrls(blueprint.workspaceDir, env, saved?.previewVersionId) };
   }
 
   if (action === "remove") {
@@ -175,14 +205,21 @@ export async function executePlanAction(
   }
 
   if (action === "preview") {
-    const op = (text(args, "op") || text(args, "previewOp") || "register") as PreviewOp;
-    const versionId = text(args, "versionId");
+    const rawOp = (text(args, "op") || text(args, "previewOp") || "register").toLowerCase();
+    if (rawOp === "list") {
+      const state = blueprint.loadPreview();
+      const activeId = state.currentVersionId || state.approvedVersionId || state.versions.at(-1)?.versionId;
+      return { ...state, ...buildPlanDirectUrls(blueprint.workspaceDir, env, activeId) };
+    }
+    const op = rawOp as PreviewOp;
+    const filePath = optional(args, "filePath") || optional(args, "entryFile");
+    const versionId = text(args, "versionId") || (op === "register" ? buildDefaultPreviewVersionId(filePath) : "");
     const kind = optional(args, "kind") as PreviewKind | undefined;
     const items = Array.isArray(args.items) ? (args.items as Array<string | PreviewItem>) : undefined;
     const state = blueprint.managePreview({
       op,
       versionId,
-      filePath: optional(args, "filePath") || optional(args, "entryFile"),
+      filePath,
       label: optional(args, "label"),
       ...(kind ? { kind } : {}),
       ...(items ? { items } : {}),
@@ -206,8 +243,13 @@ export async function executePlanAction(
         at: new Date().toISOString(),
       });
     }
-    return state;
+    const focusVersionId = versionId || state.currentVersionId || state.approvedVersionId || undefined;
+    return {
+      ...state,
+      versionId,
+      ...buildPlanDirectUrls(blueprint.workspaceDir, env, focusVersionId),
+    };
   }
 
-  throw new Error(`未知的 wb_plan 操作：${action}`);
+  throw new Error(`未知的 wb_plan 操作：${action || "(空)"}（合法 action：${VALID_PLAN_ACTIONS.join(" | ")}）`);
 }
