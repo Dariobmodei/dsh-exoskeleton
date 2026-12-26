@@ -5,9 +5,45 @@
  * Pure Node ESM, zero external CDN/dependencies, zero colored emoji, <= 340 LOC.
  */
 
-const BASE_THEME_CSS = `
-:root{--bg:#FFFFFF;--surface:#F7F7F8;--glass:rgba(255,255,255,.88);--glass-sub:rgba(247,247,248,.82);--text:#111214;--sub:#666A73;--muted:#9398A2;--border:#E6E8EC;--strong:#D5D9E0;--pri:#111214;--pri-t:#FFFFFF;--green:#22A06B;--green-soft:rgba(34,160,107,.14);--red:#DC2626;--red-soft:rgba(220,38,38,.10);--font:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif}
-html[data-theme="dark"]{--bg:#111215;--surface:#181A1F;--glass:rgba(17,18,21,.88);--glass-sub:rgba(24,26,31,.82);--text:#F2F3F5;--sub:#8D93A0;--muted:#646A76;--border:#272B33;--strong:#363C47;--pri:#F2F3F5;--pri-t:#111215;--red-soft:rgba(220,38,38,.18)}
+import { renderCockpitTokenStyles } from "./cockpit-styles-tokens.mjs";
+import { installPeekComposer } from "./peek-attachments.mjs";
+
+const BASE_THEME_CSS = `${renderCockpitTokenStyles()}
+:root,html[data-theme="light"]{
+  --bg:var(--exo-bg-canvas,#F8F7F4);
+  --surface:var(--exo-bg-surface,#FFFFFF);
+  --glass:rgba(248,247,244,.92);
+  --glass-sub:rgba(242,240,235,.88);
+  --text:var(--exo-ink-primary,#1C1B18);
+  --sub:var(--exo-ink-secondary,#53514A);
+  --muted:var(--exo-ink-tertiary,#76736A);
+  --border:var(--exo-border-subtle,rgba(28,27,24,.12));
+  --strong:var(--exo-border-strong,rgba(28,27,24,.16));
+  --pri:var(--exo-action-primary-bg,#1E6B52);
+  --pri-t:var(--exo-action-primary-ink,#FFFFFF);
+  --green:var(--exo-ok,#1E6B52);
+  --green-soft:var(--exo-ok-soft,rgba(30,107,82,.10));
+  --red:var(--exo-alert,#C43E35);
+  --red-soft:var(--exo-alert-soft,rgba(196,62,53,.09));
+  --font:var(--exo-font-sans,-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif);
+}
+html[data-theme="dark"]{
+  --bg:var(--exo-bg-canvas,#141513);
+  --surface:var(--exo-bg-surface,#1C1E1B);
+  --glass:rgba(20,21,19,.92);
+  --glass-sub:rgba(24,26,23,.88);
+  --text:var(--exo-ink-primary,#ECEAE4);
+  --sub:var(--exo-ink-secondary,#A6A39B);
+  --muted:var(--exo-ink-tertiary,#7F7D76);
+  --border:var(--exo-border-subtle,rgba(240,239,234,.14));
+  --strong:var(--exo-border-strong,rgba(240,239,234,.18));
+  --pri:var(--exo-action-primary-bg,#2C8C6D);
+  --pri-t:var(--exo-action-primary-ink,#FFFFFF);
+  --green:var(--exo-ok,#59C496);
+  --green-soft:var(--exo-ok-soft,rgba(89,196,150,.14));
+  --red:var(--exo-alert,#EC7D72);
+  --red-soft:var(--exo-alert-soft,rgba(236,125,114,.14));
+}
 *{box-sizing:border-box;margin:0;padding:0}
 html,body{width:100%;height:100%;overflow:hidden;font-family:var(--font);font-size:13.5px;line-height:1.5;color:var(--text);background:var(--bg);-webkit-font-smoothing:antialiased}
 html[data-desktop-app="1"],html[data-desktop-app="1"] body{background:transparent}
@@ -57,6 +93,37 @@ html[data-desktop-app="1"] .foot{background:var(--glass-sub)}
 .chip,.att-chip{height:24px;padding:0 9px;border-radius:999px;border:1px solid var(--border);background:var(--surface);font-size:11.5px;color:var(--sub);display:inline-flex;align-items:center;gap:5px}
 .chip:hover{color:var(--text);border-color:var(--strong)}
 .att-chip{border-radius:7px;color:var(--text);max-width:100%}
+.foot{min-height:0;flex-shrink:1;max-height:76%;overflow:auto}
+.feed{min-height:58px}
+#attBar{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:4px;overflow:auto;max-height:min(35vh,176px);flex-shrink:0}
+#attBar>.att-chip{display:grid;grid-template-columns:minmax(0,1fr) auto;grid-template-rows:auto auto;gap:0 3px;height:36px;line-height:15px;padding:2px 4px 2px 7px}
+#attBar>.att-chip button{grid-column:2;grid-row:1/3;align-self:stretch;min-width:23px}
+#attBar>.att-chip small{color:var(--sub);font-size:10.5px}
+#attachmentSummary{font-size:11.5px;line-height:16px;color:var(--sub);overflow-wrap:anywhere}
+#attachmentSummary.invalid{color:var(--red)}
+#quickHints[hidden]{display:none}
+.empty.with-files{padding:0 4px;max-width:100%;width:100%;white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.55;color:var(--text)}
+.empty.with-files::first-line{color:var(--sub);font-size:12px}
+@media (max-height:400px){
+  .foot{gap:4px;padding:5px 8px}
+  #attBar{max-height:32vh}
+  #attBar>.att-chip{height:34px;line-height:14px}
+  #materialChoice small{font-size:11px}
+  .feed:has(.empty.with-files){padding:5px 8px}
+  .empty.with-files{font-size:12px;line-height:1.4}
+}
+.att-chip small{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#materialChoice:not([hidden]){display:grid;grid-template-columns:minmax(0,1fr) auto;gap:4px 7px;align-items:center}
+#materialChoice select{width:100%;min-width:0;border-radius:7px;border:1px solid var(--border);background:var(--surface);color:var(--text);font:inherit;font-size:12px;padding:5px}
+#materialChoice small{grid-column:1/-1;color:var(--sub);line-height:1.4;overflow-wrap:anywhere}
+#pickFiles,#reloadTargets{display:inline-flex;align-items:center;justify-content:center;border-radius:7px;min-height:28px;min-width:26px;color:var(--sub)}
+#pickFiles:hover,#reloadTargets:hover{color:var(--text);background:var(--surface)}
+#pickFiles{font-size:20px}
+#reloadTargets{font-size:12px;padding:0 6px;border:1px solid var(--border)}
+.foot :is(button,input,select):focus-visible{outline:2px solid var(--strong);outline-offset:1px}
+.foot button:disabled{opacity:.52;cursor:default}
+.att-chip small{font-size:11px}
+.att-chip button{min-width:19px;font-size:15px}
 .att-chip span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:160px}
 .row{display:flex;align-items:center;gap:7px;border:1px solid var(--strong);border-radius:10px;padding:4px 5px 4px 10px;background:var(--bg)}
 .row input{flex:1;min-width:0;height:30px;font-size:13px}
@@ -74,26 +141,33 @@ html[data-desktop-app="1"] .foot{background:var(--glass-sub)}
       <button type="button" class="btn-top btn-stop" id="stopBtn">停下</button>
     </div>
   </header>
-  <main class="feed" id="feed"><div class="empty" id="emptyHint">有什么事直接说，或者把文件、流程模板直接拖进这里。</div></main>
+  <main class="feed" id="feed"><div class="empty" id="emptyHint">说说想办的事。可拖入文本、图片、PDF 或流程配置文件。添加图片或 PDF 后，请指定接收会话。</div></main>
   <footer class="foot">
-    <div class="chips" id="attBar" style="display:none"></div>
-    <div class="chips">
+    <div id="attachmentSummary" hidden aria-live="polite"></div>
+    <div class="chips" id="attBar" style="display:none" aria-label="已添加的附件"></div>
+    <div id="materialChoice" hidden>
+      <select id="materialTarget" aria-label="收件会话或直连模型" aria-describedby="materialHelp"></select>
+      <button type="button" id="reloadTargets" title="刷新可用会话">刷新</button>
+      <small id="materialHelp" aria-live="polite"></small>
+    </div>
+    <input hidden type="file" id="filePicker" multiple accept="text/*,.json,.txt,.md,.csv,.js,.ts,.py,.yaml,.yml,.html,.css,.png,.jpg,.jpeg,.webp,.pdf" />
+    <div class="chips" id="quickHints">
       <button type="button" class="chip" id="hintHabitBtn">记住一条习惯</button>
       <button type="button" class="chip" id="hintPhoneBtn">连手机</button>
     </div>
     <div class="row">
+      <button id="pickFiles" type="button" aria-label="添加附件" title="添加文本、图片或 PDF，最多 8 件">＋</button>
       <input type="text" id="msgInput" placeholder="输入想办的事，或把文件拖进来..." autocomplete="off" />
       <button type="button" class="send" id="sendBtn" title="发送" aria-label="发送"><svg class="ic" viewBox="0 0 24 24"><path d="M12 19V5M5 12l7-7 7 7"/></svg></button>
     </div>
   </footer>
-  <div class="drop-mask" id="dropMask"><div style="font-weight:600;font-size:14px">松手放入这里</div><div style="font-size:12px;color:var(--sub)">支持拖入文件、文字或流程模板（JSON）</div></div>
+  <div class="drop-mask" id="dropMask"><div style="font-weight:600;font-size:14px">松手放入这里</div><div style="font-size:12px;color:var(--sub)">文本、PNG、JPEG、WebP、PDF 或流程模板 · 最多 8 件</div></div>
 </div>
 <script>
 (function(){
   "use strict";
   var API=${JSON.stringify(apiPrefix)},feed=document.getElementById("feed"),emptyHint=document.getElementById("emptyHint");
   var input=document.getElementById("msgInput"),sendBtn=document.getElementById("sendBtn"),attBar=document.getElementById("attBar"),dropMask=document.getElementById("dropMask");
-  var history=[],attachments=[],sending=false,dragDepth=0;
   function openMain(){if(window.__EXO_DESKTOP__&&typeof window.__EXO_DESKTOP__.openMainWindow==="function"){window.__EXO_DESKTOP__.openMainWindow();return;}window.open("/","_blank","noopener");}
   function esc(s){return String(s==null?"":s).replace(/[&<>"']/g,function(c){return{"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]});}
   function reqJson(url,opts){return fetch(url,opts||{}).then(function(r){return r.text().then(function(t){var d={};try{d=t?JSON.parse(t):{}}catch(e){}return{ok:r.ok,status:r.status,data:d};});}).catch(function(e){return{ok:false,status:0,data:{error:String(e&&e.message||e)}};});}
@@ -103,10 +177,6 @@ html[data-desktop-app="1"] .foot{background:var(--glass-sub)}
     var el=document.createElement("div");el.className="msg "+(role==="user"?"u":"a");el.textContent=text;
     if(extra){el.appendChild(document.createElement("br"));el.appendChild(extra);}
     feed.appendChild(el);feed.scrollTop=feed.scrollHeight;
-  }
-  function renderAtts(){
-    attBar.innerHTML="";attBar.style.display=attachments.length?"flex":"none";
-    attachments.forEach(function(a,i){var d=document.createElement("span");d.className="att-chip";d.innerHTML='<span>'+esc(a.name)+'</span><button type="button" data-rm="'+i+'" title="移除">×</button>';attBar.appendChild(d);});
   }
   function showWorkflowCard(fileName,def){
     if(emptyHint)emptyHint.style.display="none";
@@ -132,66 +202,10 @@ html[data-desktop-app="1"] .foot{background:var(--glass-sub)}
     });
     card.appendChild(btn);feed.appendChild(card);feed.scrollTop=feed.scrollHeight;
   }
-  function send(){
-    if(sending)return;
-    var text=input.value.trim();if(!text&&!attachments.length)return;
-    if(!text)text="请帮我看看附带的内容";
-    var curAtts=attachments.slice();input.value="";attachments=[];renderAtts();
-    addMsg("user",curAtts.length?(text+"（附 "+curAtts.map(function(a){return a.name;}).join("、")+"）"):text);
-    sending=true;sendBtn.disabled=true;
-    var packedText=curAtts.length?(text+"\\n\\n"+curAtts.map(function(a){return "[文件："+a.name+"]"+(a.content?"\\n"+a.content:"");}).join("\\n")):text;
-    reqJson("/api/exoskeleton/mobile/hosts").then(function(hRes){
-      var hosts=(hRes.ok&&hRes.data&&Array.isArray(hRes.data.hosts))?hRes.data.hosts:[];
-      if(!hosts.some(function(h){return h&&h.callable;}))return false;
-      return postJson("/api/exoskeleton/mobile/chat",{text:packedText,targetHostId:"auto"}).then(function(cRes){
-        if(cRes.ok&&cRes.data&&cRes.data.ok&&!cRes.data.queued){addMsg("assistant",cRes.data.reply||"已经发给桌面 AI 处理了。");return true;}
-        return false;
-      });
-    }).then(function(handled){
-      if(handled)return;
-      return reqJson("/api/exoskeleton/desktop/direct-brain").then(function(bRes){
-        if(bRes.ok&&bRes.data&&bRes.data.configured){
-          return postJson("/api/exoskeleton/desktop/direct-chat",{message:text,history:history.slice(-8),attachments:curAtts}).then(function(dRes){
-            if(dRes.ok&&dRes.data&&dRes.data.ok){var rep=dRes.data.reply||"收到了。";history.push({role:"user",content:text},{role:"assistant",content:rep});addMsg("assistant",rep+(dRes.data.savedMemory?"\\n（已帮你记下这条习惯）":""));}
-            else addMsg("assistant",(dRes.data&&dRes.data.error)||"暂时没连上模型接口，请稍后再试。");
-          });
-        }
-        var goBtn=document.createElement("button");goBtn.type="button";goBtn.className="btn-pri";goBtn.style.marginTop="8px";goBtn.textContent="打开完整窗口去连接";goBtn.addEventListener("click",openMain);
-        addMsg("assistant","现在还没有连上本机 AI 软件，也没填接入密码。打开完整窗口点一下就能连上。",goBtn);
-      });
-    }).finally(function(){sending=false;sendBtn.disabled=false;input.focus();});
-  }
+  (${installPeekComposer.toString()})({input,sendBtn,attBar,dropMask,showWorkflowCard,addMsg,reqJson,postJson,openMain});
   document.getElementById("openMainBtn").addEventListener("click",openMain);
-  document.getElementById("stopBtn").addEventListener("click",function(){postJson("/api/exoskeleton/safety/stop",{reason:"侧边窗口一键停下",actor:"human:peek"}).then(function(r){addMsg("assistant",r.ok?"已经全部停下了，随时可以在完整窗口恢复。":"未能触发停下，请检查连接。");});});
-  document.getElementById("hintHabitBtn").addEventListener("click",function(){input.value="帮我记住一条习惯：";input.focus();});
+  document.getElementById("stopBtn").addEventListener("click",function(){postJson("/api/exoskeleton/safety/stop",{reason:"侧边窗口一键停下",actor:"human:peek"}).then(function(r){addMsg("assistant",r.ok&&r.data&&r.data.ok===true&&r.data.halted===true?"已暂停自动执行，随时可以在完整窗口恢复。":"未确认急停，请立即核对运行状态。");});});
   document.getElementById("hintPhoneBtn").addEventListener("click",function(){reqJson(API+"/mobile/pair-uri").then(function(r){var code=r.data&&(r.data.pairCode||r.data.code);if(r.ok&&code)addMsg("assistant","手机打开 ShellMind 输入连接码 "+code+" 就能连上电脑，也可以点右上角「打开完整窗口」查看完整链接。");else openMain();});});
-  attBar.addEventListener("click",function(ev){var rm=ev.target&&ev.target.getAttribute&&ev.target.getAttribute("data-rm");if(rm!=null){attachments.splice(Number(rm),1);renderAtts();}});
-  sendBtn.addEventListener("click",send);
-  input.addEventListener("keydown",function(ev){if(ev.key==="Enter"&&!ev.isComposing){ev.preventDefault();send();}});
-  window.addEventListener("dragenter",function(ev){ev.preventDefault();dragDepth++;dropMask.classList.add("on");});
-  window.addEventListener("dragover",function(ev){ev.preventDefault();});
-  window.addEventListener("dragleave",function(){dragDepth=Math.max(0,dragDepth-1);if(!dragDepth)dropMask.classList.remove("on");});
-  window.addEventListener("drop",function(ev){
-    ev.preventDefault();dragDepth=0;dropMask.classList.remove("on");
-    var dt=ev.dataTransfer;if(!dt)return;
-    var files=Array.from(dt.files||[]);
-    if(files.length){
-      files.slice(0,5).forEach(function(file){
-        if(/\\.(json|txt|md|csv|js|ts|py|yml|yaml|html|css)$/i.test(file.name)||/^text\\//.test(file.type||"")){
-          var rd=new FileReader();
-          rd.onload=function(){
-            var txt=String(rd.result||"");
-            if(/\\.json$/i.test(file.name)){try{var p=JSON.parse(txt);if(p&&typeof p==="object"&&Array.isArray(p.steps)&&p.steps.length>0){showWorkflowCard(file.name,p);return;}}catch(e){}}
-            attachments.push({name:file.name,content:txt.slice(0,1200)});renderAtts();
-          };
-          rd.readAsText(file);
-        }else{attachments.push({name:file.name,content:"文件大小 "+Math.max(1,Math.round(file.size/1024))+" KB"});renderAtts();}
-      });
-      return;
-    }
-    var txt=dt.getData("text/plain");
-    if(txt&&txt.trim()){try{var p=JSON.parse(txt);if(p&&typeof p==="object"&&Array.isArray(p.steps)&&p.steps.length>0){showWorkflowCard("拖入的流程模板",p);return;}}catch(e){}attachments.push({name:"拖入文字",content:txt.trim().slice(0,1200)});renderAtts();}
-  });
 })();
 </script>
 </body>
@@ -215,9 +229,9 @@ html[data-desktop-app="1"] .wrap{background:var(--glass);backdrop-filter:blur(20
 .ttl span:last-child{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .xbtn{width:26px;height:26px;border-radius:7px;color:var(--sub);display:inline-flex;align-items:center;justify-content:center}
 .xbtn:hover{background:var(--surface);color:var(--text)}
-.body{flex:1;overflow:hidden;font-size:13px;color:var(--sub);display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical}
-.acts{display:flex;flex-wrap:wrap;gap:7px}
-.opt{flex:1;min-width:86px;height:34px;padding:0 10px;border-radius:9px;border:1px solid var(--strong);background:var(--surface);color:var(--text);font-size:12.5px;font-weight:500;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.body{flex:1;min-height:36px;overflow:auto;font-size:13px;color:var(--sub);overflow-wrap:anywhere}
+.acts{display:flex;flex-wrap:wrap;gap:7px;overflow:auto;max-height:94px}
+.opt{flex:1;min-width:86px;height:34px;padding:0 10px;border-radius:9px;border:1px solid var(--strong);background:var(--surface);color:var(--text);font-size:12.5px;font-weight:500;white-space:normal;overflow-wrap:anywhere;min-height:34px;height:auto}
 .opt:first-child{background:var(--pri);color:var(--pri-t);border-color:var(--pri)}
 .opt:hover:not(:disabled){opacity:.88}
 </style>
@@ -240,25 +254,38 @@ html[data-desktop-app="1"] .wrap{background:var(--glass);backdrop-filter:blur(20
   function reqJson(url,opts){return fetch(url,opts||{}).then(function(r){return r.text().then(function(t){var d={};try{d=t?JSON.parse(t):{}}catch(e){}return{ok:r.ok,data:d};});}).catch(function(){return{ok:false,data:{}};});}
   function collect(mobileData,wbData){
     var out=[],seen={};
-    function push(id,topic,question,options){
+    function push(id,topic,question,options,workspaceDir,projectName){
       if(!id||seen[id])return;seen[id]=true;
-      var opts=Array.isArray(options)?options.filter(function(x){return typeof x==="string"&&x.trim();}).slice(0,3):[];
-      out.push({questionId:id,topic:topic||"需要你确认一下",question:question||topic||"请确认是否继续。",options:opts.length?opts:["同意","拒绝"]});
+      var opts=Array.isArray(options)?options.filter(function(x){return typeof x==="string"&&x.trim();}):[];
+      out.push({questionId:id,workspaceDir:workspaceDir,projectName:projectName,topic:topic||"需要你确认一下",question:question||topic||"请确认是否继续。",options:opts.length?opts:["同意","拒绝"]});
     }
-    ((mobileData&&Array.isArray(mobileData.questions))?mobileData.questions:[]).forEach(function(q){push(q.questionId||q.id,q.topic,q.question,q.options);});
-    ((wbData&&Array.isArray(wbData.questions))?wbData.questions:[]).forEach(function(q){push(q.questionId||q.id||q.eventId,q.topic,q.question||q.summary,q.options);});
-    ((wbData&&Array.isArray(wbData.pendingApprovals))?wbData.pendingApprovals:[]).forEach(function(a){push(a.approvalId||a.id,a.toolName||"操作确认",a.reason||("允许执行 "+(a.toolName||"这项操作")+"？"),["同意","拒绝"]);});
+    ((mobileData&&Array.isArray(mobileData.questions))?mobileData.questions:[]).forEach(function(q){push(q.questionId||q.id,q.topic,q.question,q.options,q.workspaceDir,q.projectName);});
+    ((wbData&&Array.isArray(wbData.questions))?wbData.questions:[]).forEach(function(q){push(q.questionId||q.id||q.eventId,q.topic,q.question||q.summary,q.options,q.workspaceDir||wbData.workspaceDir,q.projectName);});
+    ((wbData&&Array.isArray(wbData.pendingApprovals))?wbData.pendingApprovals:[]).forEach(function(a){push(a.approvalId||a.id,a.toolName||"操作确认",a.reason||("允许执行 "+(a.toolName||"这项操作")+"？"),["同意","拒绝"],a.workspaceDir||wbData.workspaceDir,a.projectName);});
     return out;
   }
   function renderItem(item){
-    currentId=item.questionId;seenOnce=true;qTitle.textContent=item.topic;qBody.textContent=item.question;qActs.innerHTML="";
+    currentId=item.questionId;seenOnce=true;qTitle.textContent=(item.projectName?item.projectName+" · ":"")+item.topic;qBody.textContent=item.question;qActs.innerHTML="";
     item.options.forEach(function(choice){
       var b=document.createElement("button");b.type="button";b.className="opt";b.textContent=choice;
       b.addEventListener("click",function(){
         if(submitting)return;submitting=true;
         Array.from(qActs.querySelectorAll("button")).forEach(function(x){x.disabled=true;});
-        qBody.textContent="已提交你的选择："+choice;
-        reqJson("/api/exoskeleton/mobile/approve",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({questionId:item.questionId,choice:choice,actor:"human:desktop-corner"})}).finally(function(){setTimeout(function(){submitting=false;dismiss();},260);});
+        qBody.textContent="正在提交你的选择："+choice;
+        reqJson("/api/exoskeleton/mobile/approve",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({questionId:item.questionId,choice:choice,workspaceDir:item.workspaceDir,actor:"human:desktop-corner"})}).then(function(r){
+          if(r&&r.ok&&r.data&&r.data.ok===true&&r.data.resolved===true&&r.data.questionId===item.questionId){
+            qBody.textContent="已生效："+choice;
+            setTimeout(function(){submitting=false;dismiss();},260);
+          }else{
+            submitting=false;
+            qBody.textContent=(r&&r.data&&(r.data.message||r.data.error))||"提交未能生效，请确认后再试。";
+            Array.from(qActs.querySelectorAll("button")).forEach(function(x){x.disabled=false;});
+          }
+        }).catch(function(){
+          submitting=false;
+          qBody.textContent="提交时未能连上本地中枢，请稍后重试。";
+          Array.from(qActs.querySelectorAll("button")).forEach(function(x){x.disabled=false;});
+        });
       });
       qActs.appendChild(b);
     });
@@ -266,6 +293,8 @@ html[data-desktop-app="1"] .wrap{background:var(--glass);backdrop-filter:blur(20
   function poll(){
     if(submitting)return;
     Promise.all([reqJson("/api/exoskeleton/mobile/status"),reqJson(API+"/state")]).then(function(arr){
+      if(submitting)return;
+      if(!arr[0].ok&&!arr[1].ok){currentId="";qTitle.textContent="未能同步";qBody.textContent="正在重试，尚未确认问题状态。";qActs.innerHTML="";return;}
       var items=collect(arr[0].data,arr[1].data);
       if(!items.length){if(seenOnce){dismiss();return;}qTitle.textContent="暂时没有待确认事项";qBody.textContent="手机端或主窗口处理后这里会自动收起。";qActs.innerHTML="";return;}
       if(items[0].questionId!==currentId)renderItem(items[0]);

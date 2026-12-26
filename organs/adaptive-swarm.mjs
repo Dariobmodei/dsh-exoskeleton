@@ -15,6 +15,7 @@ import { copyFileSync, existsSync, mkdirSync, readdirSync, rmSync, statSync } fr
 import net from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { cleanStr as cleanStrShared } from "../core/shared-text-ws.mjs";
 
 const PORT_MIN = 20000;
 const PORT_SPAN = 29000;
@@ -31,7 +32,7 @@ export const ADAPTIVE_SWARM_META = Object.freeze({
   actions: ["plan_tier", "warmup_pool", "acquire_slot", "release_slot", "acquire_lease", "release_lease", "preview_merge", "best_of_n", "status", "stop_all"],
 });
 
-const cleanStr = (v, max = 140) => { const s = typeof v === "string" ? v.trim() : ""; return s.length > max ? s.slice(0, max) : s; };
+const cleanStr = (v, max = 140) => cleanStrShared(v, max);
 const shortHash = (input) => createHash("sha256").update(String(input || ""), "utf8").digest("hex").slice(0, 12);
 
 function runGit(cwd, args, timeoutMs = 12000) {
@@ -152,7 +153,7 @@ export function createAdaptiveSwarmOrgan(opts = {}) {
   }
 
   async function runPreviewMerge(args = {}) {
-    const repoDir = resolve(cleanStr(args.repoDir, 400));
+    const repoDir = resolve(cleanStr(args.repoDir, 400) || args.workspaceDir || ".");
     const targetRef = cleanStr(args.targetRef || args.branch || args.ref, 120);
     if (!repoDir || !isRealGitRepo(repoDir)) return { ok: false, reason: "not_git_repo", error: "预演合并需要有效的 Git 仓库路径 repoDir" };
     if (!targetRef) return { ok: false, reason: "invalid_ref", error: "预演合并需要提供待合入分支或提交 targetRef" };
@@ -214,13 +215,17 @@ export function createAdaptiveSwarmOrgan(opts = {}) {
   async function handleAction(actionRaw, args = {}) {
     const action = cleanStr(actionRaw, 48).toLowerCase();
     const now = nowFn();
+    const workspaceDir = resolve(args.workspaceDir || ".");
+    const scope = process.platform === "win32" ? workspaceDir.toLowerCase() : workspaceDir;
+    const inProject = entry => entry.scope === scope;
+    const slotKey = id => scope + "\0" + id;
     pruneExpiredLeases(now);
 
     if (action === "status") {
       return {
         ok: true, organId: ADAPTIVE_SWARM_META.id, concurrencyCap: getConcurrencyCap(), poolCount: pools.size, mergeQueueDepth,
-        activeSlots: [...activeSlots.values()].map((s) => ({ slotId: s.slotId, mode: s.mode, port: s.port, workDir: s.workDir, tmpDir: s.tmpDir })),
-        activeLeases: [...leases.values()].map((l) => ({ leaseId: l.leaseId, holder: l.holder, paths: l.paths, expiresAt: l.expiresAt })),
+        activeSlots: [...activeSlots.values()].filter(inProject).map((s) => ({ slotId: s.slotId, mode: s.mode, port: s.port, workDir: s.workDir, tmpDir: s.tmpDir })),
+        activeLeases: [...leases.values()].filter(inProject).map((l) => ({ leaseId: l.leaseId, holder: l.holder, paths: l.paths, expiresAt: l.expiresAt })),
       };
     }
     if (action === "plan_tier") return planTier(args);
@@ -239,7 +244,7 @@ export function createAdaptiveSwarmOrgan(opts = {}) {
     if (!gate.allowed) return { ok: false, blocked: true, reason: gate.reason, error: gate.message };
 
     if (action === "warmup_pool") {
-      const repoDir = resolve(cleanStr(args.repoDir, 400) || process.cwd());
+      const repoDir = resolve(cleanStr(args.repoDir, 400) || workspaceDir);
       const targetSize = Math.max(1, Math.min(Math.max(1, getConcurrencyCap().recommended || 4), Math.floor(Number(args.size) || 2)));
       const poolRoot = resolvePoolRoot(repoDir, args.poolRoot);
       let pool = pools.get(repoDir);
@@ -253,8 +258,9 @@ export function createAdaptiveSwarmOrgan(opts = {}) {
       if (activeSlots.size >= Math.max(1, cap.recommended || 1)) {
         return { ok: false, reason: "concurrency_limit_reached", activeCount: activeSlots.size, limit: cap.recommended, error: "当前已达本机安全并发上限，请等待空闲槽位释放。" };
       }
-      const repoDir = resolve(cleanStr(args.repoDir, 400) || process.cwd());
+      const repoDir = resolve(cleanStr(args.repoDir, 400) || workspaceDir);
       const slotId = cleanStr(args.slotId, 80) || `slot-${now}-${activeSlots.size + 1}`;
+      if (activeSlots.has(slotKey(slotId))) return { ok: false, reason: "slot_busy", error: "此槽位已在使用，请更换编号或先释放。" };
       const poolRoot = resolvePoolRoot(repoDir, args.poolRoot);
       let pool = pools.get(repoDir);
       if (!pool) { pool = { repoDir, poolRoot, entries: [] }; pools.set(repoDir, pool); }
@@ -263,18 +269,18 @@ export function createAdaptiveSwarmOrgan(opts = {}) {
       if (!entry) { entry = createWarmEntry(repoDir, poolRoot, pool.entries.length); pool.entries.push(entry); reused = false; }
       entry.busy = true;
       const port = await allocateSlotPort(slotId, reservedPorts);
-      const tmpDir = join(poolRoot, "tmp", shortHash(slotId));
+      const tmpDir = join(poolRoot, "tmp", shortHash(slotKey(slotId)));
       mkdirSync(tmpDir, { recursive: true });
       const slot = { slotId, mode: entry.mode, repoDir, workDir: entry.workDir, tmpDir, port, reused, poolEntry: entry, acquiredAt: new Date(now).toISOString() };
-      activeSlots.set(slotId, slot);
+      activeSlots.set(slotKey(slotId), { ...slot, scope });
       return { ok: true, slot: { slotId, mode: slot.mode, workDir: slot.workDir, tmpDir, port, reused, acquiredAt: slot.acquiredAt } };
     }
 
     if (action === "release_slot") {
       const slotId = cleanStr(args.slotId, 80);
-      const slot = activeSlots.get(slotId);
+      const slot = activeSlots.get(slotKey(slotId));
       if (!slot) return { ok: false, reason: "slot_not_found", error: `未找到活跃槽位：${slotId}` };
-      activeSlots.delete(slotId); reservedPorts.delete(slot.port);
+      activeSlots.delete(slotKey(slotId)); reservedPorts.delete(slot.port);
       if (args.destroy === true) {
         const pool = pools.get(slot.repoDir);
         if (pool) pool.entries = pool.entries.filter((e) => e !== slot.poolEntry);
@@ -291,7 +297,7 @@ export function createAdaptiveSwarmOrgan(opts = {}) {
       const ttlMs = Math.max(1000, Math.min(3_600_000, Math.floor(Number(args.ttlMs) || DEFAULT_LEASE_TTL_MS)));
       const conflicts = [];
       for (const ex of leases.values()) {
-        if (ex.holder === holder) continue;
+        if (!inProject(ex) || ex.holder === holder) continue;
         for (const p of paths) for (const ep of ex.paths) {
           if (pathsOverlap(p, ep)) conflicts.push({ path: p, conflictingPath: ep, heldBy: ex.holder, leaseId: ex.leaseId, expiresAt: ex.expiresAt });
         }
@@ -299,10 +305,10 @@ export function createAdaptiveSwarmOrgan(opts = {}) {
       if (conflicts.length > 0 && args.force !== true) {
         return { ok: true, granted: false, warning: true, deadlockFree: true, conflicts, message: `路径正由其他任务声明编辑（${conflicts.map((c) => `${c.path} <- ${c.heldBy}`).join("；")}），已发出冲突预警。` };
       }
-      const leaseId = `lease-${now}-${shortHash(`${holder}:${paths.join(",")}`)}`;
+      const leaseId = `lease-${now}-${shortHash(`${scope}:${holder}:${paths.join(",")}`)}`;
       const expiresAtMs = now + ttlMs;
       const lease = { leaseId, holder, paths, ttlMs, expiresAtMs, expiresAt: new Date(expiresAtMs).toISOString() };
-      leases.set(leaseId, lease);
+      leases.set(leaseId, { ...lease, scope });
       return { ok: true, granted: true, warning: conflicts.length > 0, conflicts, leaseId, holder, paths, expiresAt: lease.expiresAt };
     }
 
@@ -310,8 +316,8 @@ export function createAdaptiveSwarmOrgan(opts = {}) {
       const leaseId = cleanStr(args.leaseId, 100);
       const holder = cleanStr(args.holder, 80);
       let removed = 0;
-      if (leaseId && leases.delete(leaseId)) removed += 1;
-      if (holder) for (const [id, l] of leases.entries()) if (l.holder === holder) { leases.delete(id); removed += 1; }
+      for (const [id, l] of leases.entries()) if (inProject(l) && (leaseId || holder) &&
+        (!leaseId || leaseId === id) && (!holder || l.holder === holder)) { leases.delete(id); removed += 1; }
       return { ok: true, removed };
     }
 

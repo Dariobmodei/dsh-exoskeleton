@@ -1,15 +1,14 @@
 import fs from "node:fs";
 import path from "node:path";
 import { createRequire } from "node:module";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { fileURLToPath } from "node:url";
 
 const SRC_DIR = path.dirname(fileURLToPath(import.meta.url));
 const SHELL_ROOT = path.resolve(SRC_DIR, "..");
 const REPO_ROOT = path.resolve(SHELL_ROOT, "..", "..");
 const ENTRY_JS = path.join(SRC_DIR, "bridge.js");
-const OUT_HTML = path.join(SHELL_ROOT, "ui", "app.html");
-const STANDALONE_UI_PATH = path.join(REPO_ROOT, "daemon", "standalone-ui.mjs");
-const PKG_PATH = path.join(REPO_ROOT, "package.json");
+const OUT_BRIDGE_BUNDLE = path.join(SHELL_ROOT, "ui", "bridge.bundle.js");
+const LEGACY_APP_HTML = path.join(SHELL_ROOT, "ui", "app.html");
 
 const nodeModuleDirs = [
   path.join(SRC_DIR, "node_modules"),
@@ -28,8 +27,6 @@ function loadEsbuild() {
 }
 
 const esbuild = loadEsbuild();
-const pkg = JSON.parse(fs.readFileSync(PKG_PATH, "utf8"));
-const { renderStandaloneHtml } = await import(pathToFileURL(STANDALONE_UI_PATH).href);
 
 const result = await esbuild.build({
   entryPoints: [ENTRY_JS],
@@ -43,18 +40,16 @@ const result = await esbuild.build({
 });
 
 const bridgeScriptCode = result.outputFiles[0].text;
-const finalHtml = renderStandaloneHtml({
-  version: String(pkg.version || "0.7.0"),
-  apiPrefix: "/api/workbench-v2",
-  embeddedHost: "antigravity",
-  bridgeScriptCode,
-});
-
-const bytes = Buffer.byteLength(finalHtml, "utf8");
-if (bytes >= 10 * 1024 * 1024) {
-  throw new Error(`产物超过 10 MiB 限制（${bytes} bytes）`);
+const bridgeBytes = Buffer.byteLength(bridgeScriptCode, "utf8");
+if (!bridgeScriptCode.trim() || bridgeBytes >= 2 * 1024 * 1024) {
+  throw new Error(`bridge.bundle.js 体积异常（${bridgeBytes} bytes）`);
 }
 
-fs.mkdirSync(path.dirname(OUT_HTML), { recursive: true });
-fs.writeFileSync(OUT_HTML, finalHtml, "utf8");
-console.log(`Built ${OUT_HTML} (${(bytes / 1024).toFixed(1)} KB) from single-source daemon/standalone-ui.mjs + bridge.js`);
+fs.mkdirSync(path.dirname(OUT_BRIDGE_BUNDLE), { recursive: true });
+fs.writeFileSync(OUT_BRIDGE_BUNDLE, bridgeScriptCode, "utf8");
+if (fs.existsSync(LEGACY_APP_HTML)) {
+  fs.rmSync(LEGACY_APP_HTML, { force: true });
+}
+console.log(
+  `Built ${OUT_BRIDGE_BUNDLE} (${(bridgeBytes / 1024).toFixed(1)} KB) — live thin-shell mode (static ui/app.html retired)`,
+);

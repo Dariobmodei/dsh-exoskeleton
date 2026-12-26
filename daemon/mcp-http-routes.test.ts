@@ -1,5 +1,6 @@
+import { testHostEnv } from "../scripts/test-support/host-env.mjs";
 import { execFile, spawn } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -20,12 +21,12 @@ function makeTempDir(prefix: string): string {
   return dir;
 }
 
-function runExoCli(args: string[], env: Record<string, string> = {}): Promise<{ code: number; stdout: string; stderr: string }> {
+function runExoCli(home: string, args: string[]): Promise<{ code: number; stdout: string; stderr: string }> {
   return new Promise((done) => {
     execFile(
       process.execPath,
       [EXO_CLI, ...args],
-      { cwd: REPO_ROOT, timeout: 10_000, windowsHide: true, env: { ...process.env, ...env } },
+      { cwd: REPO_ROOT, timeout: 10_000, windowsHide: true, env: testHostEnv(home) },
       (err, stdout, stderr) => {
         done({ code: err ? Number((err as { code?: number }).code || 1) : 0, stdout: String(stdout || ""), stderr: String(stderr || "") });
       },
@@ -374,27 +375,214 @@ describe("Wave 1 closure: F4 dead PID pruning, B1 4-stage hygiene, B3 auto-git, 
     expect(idempotentBorrow.retrySafe).toBe(true);
 
     // 4. L3 bin/exo.mjs CLI roundtrip against isolated runtime.json
-    const cliStatus = await runExoCli(["status", "--json", "--runtime-file", daemon.runtimeFilePath]);
+    const cliStatus = await runExoCli(exoHome, ["status", "--json", "--runtime-file", daemon.runtimeFilePath]);
     expect(cliStatus.code).toBe(0);
     expect((JSON.parse(cliStatus.stdout) as { ok: boolean; health: { port: number } }).health.port).toBe(daemon.port);
 
-    const cliSearch = await runExoCli(["memory", "search", "一行 URL 直连", "--json", "--runtime-file", daemon.runtimeFilePath]);
+    const cliSearch = await runExoCli(exoHome, ["memory", "search", "一行 URL 直连", "--json", "--runtime-file", daemon.runtimeFilePath]);
     expect(cliSearch.code).toBe(0);
     expect((JSON.parse(cliSearch.stdout) as { count: number }).count).toBeGreaterThanOrEqual(1);
 
-    const cliDir = await runExoCli(["bus", "directory", "--json", "--runtime-file", daemon.runtimeFilePath]);
+    const cliDir = await runExoCli(exoHome, ["bus", "directory", "--json", "--runtime-file", daemon.runtimeFilePath]);
     expect(cliDir.code).toBe(0);
     expect((JSON.parse(cliDir.stdout) as { borrowable: Array<{ capability: string }> }).borrowable.some((b) => b.capability === "organ.echo")).toBe(true);
 
-    const cliBorrow = await runExoCli(["bus", "borrow", "organ.echo", "--dry-run", "--json", "--runtime-file", daemon.runtimeFilePath]);
+    const cliBorrow = await runExoCli(exoHome, ["bus", "borrow", "organ.echo", "--dry-run", "--json", "--runtime-file", daemon.runtimeFilePath]);
     expect(cliBorrow.code).toBe(0);
     expect((JSON.parse(cliBorrow.stdout) as { ok: boolean; dryRun: boolean }).dryRun).toBe(true);
 
-    const cliPair = await runExoCli(["pair", "--json", "--runtime-file", daemon.runtimeFilePath]);
+    const cliPair = await runExoCli(exoHome, ["pair", "--json", "--runtime-file", daemon.runtimeFilePath]);
     expect(cliPair.code).toBe(0);
     const pairOut = JSON.parse(cliPair.stdout) as { ok: boolean; pairUri: string; usbUrl: string };
     expect(pairOut.ok).toBe(true);
     expect(pairOut.pairUri.startsWith("exo://pair?")).toBe(true);
     expect(pairOut.usbUrl).toBe(`http://127.0.0.1:${daemon.port}`);
   }, 20_000);
+
+  it("wires exo_exec(undo), exo_bus(assets & compact sessions), 1-field save_preference visibility, and project-team trusted root session resolution", async () => {
+    const root = makeTempDir("exo-p04-p15-");
+    const exoHome = join(root, "exo-home");
+    const wsDir = join(root, "ws-ergo");
+    mkdirSync(wsDir, { recursive: true });
+    writeFileSync(join(wsDir, "notes.txt"), "version-one\n", "utf8");
+
+    const daemon = await startExoskeletonDaemon({
+      host: "127.0.0.1",
+      port: 0,
+      homeDir: exoHome,
+      workspaceDir: wsDir,
+      runtimeFilePath: join(exoHome, "runtime.json"),
+      legacyEndpointPath: null,
+      disableHostProcessDiscovery: true,
+    });
+    liveDaemons.push(daemon);
+
+    const mcpCall = async (name: string, args: Record<string, unknown>) => {
+      const res = await fetch(`${daemon.origin}/api/exoskeleton/mcp`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: Math.floor(Math.random() * 100000), method: "tools/call", params: { name, arguments: args } }),
+      });
+      return ((await res.json()) as { result: { isError?: boolean; content?: Array<{ text?: string }>; structuredContent: any } }).result;
+    };
+
+    // 1. exo_exec(op="undo") non-Git snapshot -> mutate -> list -> revert roundtrip
+    const snap = await mcpCall("exo_exec", {
+      op: "undo",
+      undoOp: "snapshot",
+      workspaceDir: wsDir,
+      filePath: "notes.txt",
+      note: "修改前留底",
+    });
+    expect(snap.isError).not.toBe(true);
+    expect(snap.structuredContent.ok).toBe(true);
+    const snapId = snap.structuredContent.snapshot?.snapshotId;
+    expect(snapId).toBeTruthy();
+
+    writeFileSync(join(wsDir, "notes.txt"), "version-two-corrupted\n", "utf8");
+    const undoList = await mcpCall("exo_exec", { op: "undo", undoOp: "list", workspaceDir: wsDir });
+    expect(undoList.isError).not.toBe(true);
+    expect(undoList.structuredContent.canUndo).toBe(true);
+    expect(undoList.structuredContent.snapshots.some((s: any) => s.snapshotId === snapId)).toBe(true);
+
+    const reverted = await mcpCall("exo_exec", { op: "undo", undoOp: "revert", workspaceDir: wsDir, snapshotId: snapId });
+    expect(reverted.isError).not.toBe(true);
+    expect(reverted.structuredContent.ok).toBe(true);
+    expect(readFileSync(join(wsDir, "notes.txt"), "utf8")).toBe("version-one\n");
+
+    // 2. exo_bus(op="assets") compact default + refresh=true
+    const assetsCompact = await mcpCall("exo_bus", { op: "assets" });
+    expect(assetsCompact.isError).not.toBe(true);
+    expect(assetsCompact.structuredContent.ok).toBe(true);
+    expect(assetsCompact.structuredContent.compact).toBe(true);
+
+    const assetsRefreshed = await mcpCall("exo_bus", { op: "assets", refresh: true });
+    expect(assetsRefreshed.isError).not.toBe(true);
+    expect(assetsRefreshed.structuredContent.ok).toBe(true);
+    expect(assetsRefreshed.structuredContent.refreshed).toBe(true);
+
+    // 3. exo_bus(op="sessions") compact default (< 4 KB) vs full=true
+    const sessionsCompact = await mcpCall("exo_bus", { op: "sessions" });
+    expect(sessionsCompact.isError).not.toBe(true);
+    expect(sessionsCompact.structuredContent.compact).toBe(true);
+    expect(Buffer.byteLength(JSON.stringify(sessionsCompact.structuredContent), "utf8")).toBeLessThan(4096);
+    const sessionsFull = await mcpCall("exo_bus", { op: "sessions", full: true });
+    expect(sessionsFull.isError).not.toBe(true);
+    expect(sessionsFull.structuredContent.compact).toBeUndefined();
+
+    // 4. P1-5: 1-field save_preference (auto title + dedup) visible in project_resume & manifest?compact=1
+    const pref1 = await mcpCall("exo_memory", {
+      op: "save_preference",
+      rule: "中文沟通一律平实直接，不用感叹号，也不要堆砌工程黑话术语",
+    });
+    expect(pref1.isError).not.toBe(true);
+    expect(pref1.structuredContent.ok).toBe(true);
+    expect(pref1.structuredContent.preference.title).toBe("中文沟通一律平实直接，不用感叹号，也不要堆砌工程");
+    const prefId1 = pref1.structuredContent.id;
+
+    const prefDup = await mcpCall("exo_memory", {
+      op: "save_preference",
+      rule: "中文沟通一律平实直接，不用感叹号，也不要堆砌工程黑话术语",
+    });
+    expect(prefDup.isError).not.toBe(true);
+    expect(prefDup.structuredContent.id).toBe(prefId1);
+    expect(prefDup.structuredContent.deduplicated).toBe(true);
+
+    const resumeRes = await mcpCall("exo_exec", { op: "project_resume", workspaceDir: wsDir });
+    expect(resumeRes.isError).not.toBe(true);
+    expect(resumeRes.structuredContent.activePreferences.some((p: any) => p.id === prefId1)).toBe(true);
+
+    const compactManifest = await (await fetch(`${daemon.origin}/api/exoskeleton/agent/manifest?compact=1&workspaceDir=${encodeURIComponent(wsDir)}`)).json() as any;
+    expect(compactManifest.ok).toBe(true);
+    expect(compactManifest.compact).toBe(true);
+    expect(compactManifest.liveSnapshot.activePreferences.some((p: any) => p.id === prefId1)).toBe(true);
+
+    // 5. P0-1: report_devices allowed read-only without sessionId, duplicate matching action stripped,
+    // and unique active Antigravity root session auto-resolved (while >1 active sessions cleanly rejected 409)
+    const devRead = await fetch(`${daemon.origin}/api/exoskeleton/organ/call`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        organId: "project-team",
+        action: "report_devices",
+        workspaceDir: wsDir,
+        actor: "antigravity",
+        args: { action: "report_devices" },
+      }),
+    });
+    expect(devRead.status).toBe(200);
+    const devBody = (await devRead.json()) as any;
+    expect(devBody.ok).toBe(true);
+    expect(Array.isArray(devBody.data?.report?.devices)).toBe(true);
+
+    // Register 1 active Antigravity root session via telemetry -> room_history succeeds without explicit sessionId
+    await fetch(`${daemon.origin}/api/exoskeleton/vitals/telemetry`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        source: "antigravity",
+        hookEvent: "PreInvocation",
+        conversationId: "11111111-1111-4111-8111-111111111111",
+        cwd: wsDir,
+      }),
+    });
+    const statusRes = await fetch(`${daemon.origin}/api/exoskeleton/organ/call`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        organId: "project-team",
+        action: "status",
+        workspaceDir: wsDir,
+        actor: "antigravity",
+        args: { action: "status" },
+      }),
+    });
+    const statusJson = (await statusRes.json()) as any;
+    expect(statusJson.ok).toBe(true);
+    const dirRef = statusJson.data.directionRef;
+
+    const alignAuto = await fetch(`${daemon.origin}/api/exoskeleton/organ/call`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        organId: "project-team",
+        action: "align",
+        workspaceDir: wsDir,
+        actor: "antigravity",
+        args: { directionRef: dirRef, requestId: "req-auto-sid-1", note: "唯一活跃会话自动归属" },
+      }),
+    });
+    expect(alignAuto.status).toBe(200);
+    expect((await alignAuto.json() as any).ok).toBe(true);
+
+    // Register a 2nd competing active Antigravity root session on the same workspace -> MUST reject 409 with candidateSessionIds!
+    await fetch(`${daemon.origin}/api/exoskeleton/vitals/telemetry`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        source: "antigravity",
+        hookEvent: "PreInvocation",
+        conversationId: "22222222-2222-4222-8222-222222222222",
+        cwd: wsDir,
+      }),
+    });
+    const ambiguousRoom = await fetch(`${daemon.origin}/api/exoskeleton/organ/call`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        organId: "project-team",
+        action: "room_history",
+        workspaceDir: wsDir,
+        actor: "antigravity",
+        args: {},
+      }),
+    });
+    expect(ambiguousRoom.status).toBe(409);
+    const ambBody = (await ambiguousRoom.json()) as any;
+    expect(ambBody.ok).toBe(false);
+    expect(ambBody.reason).toBe("ambiguous_active_session");
+    expect(ambBody.candidateSessionIds).toEqual(
+      expect.arrayContaining(["11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222"]),
+    );
+  }, 25_000);
 });

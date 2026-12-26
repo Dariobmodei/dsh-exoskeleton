@@ -2,6 +2,10 @@
  * Cross-host capability borrow bus (`daemon/borrow-routes.mjs`).
  * Pure Node ESM, zero external dependencies, strictly <= 320 LOC.
  */
+import { hasSelection, explicitHostReply } from "./host-execution.mjs";
+import { normalizeLoopbackUrl } from "../core/shared-http.mjs";
+import { cleanStr as cleanStrShared } from "../core/shared-text-ws.mjs";
+export { normalizeLoopbackUrl };
 const API_PREFIX = "/api/workbench-v2", DEFAULT_TIMEOUT_MS = 15_000, MIN_TIMEOUT_MS = 500, MAX_TIMEOUT_MS = 45_000;
 const TEMPLATE_PATH = "shells/examples/borrow-bridge-template.mjs", GUIDE_PATH = "shells/ECOSYSTEM_REUSE_KIT.md";
 const BACKBONE_CAPABILITIES = Object.freeze([
@@ -10,19 +14,7 @@ const BACKBONE_CAPABILITIES = Object.freeze([
   { id: "workspace.sandboxUndo", label: "工作区沙盒与撤销修改", description: "独立隔离工作区、多类型成品预览验收，以及无损一键撤销改动。" },
   { id: "surface.taskGlass", label: "实时任务进度面板", description: "按需展开任务阶段、并行进度、真实心跳与刚产出的半成品痕迹。" },
 ]);
-const cleanStr = (v, max = 180) => { const s = typeof v === "string" ? v.trim() : ""; return s.length > max ? s.slice(0, max) : s; };
-
-/** Strictly accept only `http://` loopback URLs (`127.0.0.1`, `localhost`, `::1`). */
-export function normalizeLoopbackUrl(rawUrl) {
-  const clean = typeof rawUrl === "string" ? rawUrl.trim() : "";
-  if (!clean) return "";
-  let parsed;
-  try { parsed = new URL(clean); } catch { return ""; }
-  if (parsed.protocol !== "http:" || parsed.username || parsed.password) return "";
-  const host = parsed.hostname.replace(/^\[|\]$/g, "").toLowerCase();
-  if (host !== "127.0.0.1" && host !== "localhost" && host !== "::1") return "";
-  return parsed.toString().replace(/\/+$/, parsed.pathname === "/" ? "/" : "");
-}
+const cleanStr = (v, max = 180) => cleanStrShared(v, max);
 
 /** Normalize explicit `provides` or conservatively derive from capabilities + valid loopback callbackUrl. */
 export function normalizeProvides(rawProvides, { capabilities = [], callbackUrl = "" } = {}) {
@@ -88,12 +80,14 @@ function findEcosystemGuide(guides, capability) {
   return guides.find((g) => g.capability === key) || guides.find((g) => g.capability === "custom.cli") || guides[0];
 }
 
-export function buildBorrowDirectory(connectedShells = []) {
+export function buildBorrowDirectory(connectedShells = [], opts = {}) {
+  const hostCallableOverride = typeof opts?.isHostCallable === "function" ? opts.isHostCallable : null;
   const hosts = [];
   const borrowableMap = new Map();
   for (const shell of Array.isArray(connectedShells) ? connectedShells : []) {
     if (!shell || shell.connected === false) continue;
-    const callable = isShellCallable(shell);
+    const baseCallable = isShellCallable(shell);
+    const callable = Boolean(baseCallable || (hostCallableOverride ? hostCallableOverride(shell) : false));
     const provides = Array.isArray(shell.provides) ? shell.provides.map((p) => ({ ...p })) : [];
     hosts.push({
       hostId: shell.hostId,
@@ -103,7 +97,7 @@ export function buildBorrowDirectory(connectedShells = []) {
       provides,
       updatedAt: shell.updatedAt || "",
     });
-    if (!callable) continue;
+    if (!baseCallable) continue;
     for (const p of provides) {
       if (!p?.id) continue;
       let entry = borrowableMap.get(p.id);
@@ -172,14 +166,31 @@ export function mountBorrowRoutes(webServer, opts = {}) {
   const getRemoteToken = typeof opts.getRemoteToken === "function" ? opts.getRemoteToken : () => "";
   const emitEvent = typeof opts.emitEvent === "function" ? opts.emitEvent : () => {};
   const checkExecutionAllowed = typeof opts.checkExecutionAllowed === "function" ? opts.checkExecutionAllowed : () => ({ allowed: true, reason: "", message: "" });
+  const evaluatePolicy = typeof opts.evaluatePolicy === "function" ? opts.evaluatePolicy : null;
+  const resolveHostCallable = typeof opts.resolveHostCallable === "function" ? opts.resolveHostCallable : null;
   const { readJsonBody, sendJson } = opts;
+
+  async function buildDirectoryWithLiveCallable(shells) {
+    if (!resolveHostCallable) return buildBorrowDirectory(shells);
+    const overrides = new Map();
+    for (const s of Array.isArray(shells) ? shells : []) {
+      if (!s || s.connected === false || isShellCallable(s)) continue;
+      try {
+        const live = await Promise.resolve(resolveHostCallable(s));
+        if (live === true) overrides.set(s.hostId, true);
+      } catch { /* ignore */ }
+    }
+    return buildBorrowDirectory(shells, {
+      isHostCallable: (s) => overrides.get(s.hostId) === true,
+    });
+  }
 
   const disposers = [
     webServer.register({
       kind: "exact",
       path: `${API_PREFIX}/capabilities/directory`,
       auth: "anonymous",
-      handler: (req, res) => {
+      handler: async (req, res) => {
         const gate = checkAccess(req);
         if (!gate.ok) { sendJson(res, gate.status, { ok: false, error: gate.error }); return; }
         if ((req.method || "GET").toUpperCase() !== "GET") {
@@ -187,7 +198,7 @@ export function mountBorrowRoutes(webServer, opts = {}) {
           sendJson(res, 405, { ok: false, error: `Method ${req.method} not allowed` });
           return;
         }
-        sendJson(res, 200, buildBorrowDirectory(getConnectedShells()));
+        sendJson(res, 200, await buildDirectoryWithLiveCallable(getConnectedShells()));
       },
     }),
     webServer.register({
@@ -238,6 +249,11 @@ export function mountBorrowRoutes(webServer, opts = {}) {
           sendJson(res, 200, { ok: false, borrowed: false, reason: "not_callable", capability: match.capability, targetHostId: provider.hostId, onlineHosts: directory.hosts, ecosystemGuide: findEcosystemGuide(directory.ecosystemGuides, match.capability), message: "目标回环地址无效，已拒绝转发。" });
           return;
         }
+        if (hasSelection(body) || (match.mode!=="rpc" && hasSelection(args))) {
+          sendJson(res,422,{ok:false,borrowed:false,reason:"selection_unsupported",retrySafe:false,
+            error:"这项借用能力未声明顶层模型或思考档位选择，未调用接收端。"});
+          return;
+        }
         if (dryRun) {
           sendJson(res, 200, { ok: true, borrowed: false, dryRun: true, capability: match.capability, provider, mode: match.mode, targetUrl: safeTargetUrl, idempotent, retrySafe: idempotent });
           return;
@@ -247,6 +263,14 @@ export function mountBorrowRoutes(webServer, opts = {}) {
           emitEvent("bus.borrow", { ok: false, borrowed: false, blocked: true, reason: safetyGate.reason, capability: match.capability, providerHostId: provider.hostId, fromHost: fromHost || "exoskeleton", at: new Date().toISOString() });
           sendJson(res, 200, { ok: false, borrowed: false, blocked: true, reason: safetyGate.reason, retrySafe: false, capability: match.capability, provider, mode: match.mode, error: safetyGate.message, message: safetyGate.message });
           return;
+        }
+        if (evaluatePolicy && body.bypassPolicy !== true) {
+          const polGate = evaluatePolicy({ project: cleanStr(body.project, 120), provider: provider.hostId, capability: match.capability, extraCost: body.extraCost === true, estimatedCost: typeof body.estimatedCost === "number" ? body.estimatedCost : undefined, priceUnknown: body.priceUnknown === true, isExternalShare: body.isExternalShare === true, model: cleanStr(args.model, 100) });
+          if (polGate && polGate.allowed === false) {
+            emitEvent("policy.blocked", { channel: "bus_borrow", capability: match.capability, providerHostId: provider.hostId, reason: polGate.reason, at: new Date().toISOString() });
+            sendJson(res, 403, { ok: false, borrowed: false, blocked: true, blockedByPolicy: true, reason: polGate.reason, retrySafe: false, capability: match.capability, provider, mode: match.mode, error: polGate.message, message: polGate.message });
+            return;
+          }
         }
         if (match.mode === "command" && !task) {
           sendJson(res, 400, { ok: false, error: "command 模式委托任务需要提供非空的 task。" });
@@ -261,15 +285,20 @@ export function mountBorrowRoutes(webServer, opts = {}) {
           const forwarded = match.mode === "rpc"
             ? await postLocalCommand(safeTargetUrl, { capability: match.capability, action: action || "run", args, task, idempotent, fromHost: fromHost || "exoskeleton" }, "", timeoutMs)
             : await postLocalCommand(safeTargetUrl, { channel: "exo-borrow", senderId: fromHost || "exoskeleton", capability: match.capability, text: task, idempotent, waitMs: Math.max(MIN_TIMEOUT_MS, timeoutMs - 1000) }, getRemoteToken(), timeoutMs);
-          const payload = forwarded.data && typeof forwarded.data === "object" ? forwarded.data : {};
-          const reply = [payload.reply, payload.message, payload.summary].find((x) => typeof x === "string" && x.trim())?.trim() || "";
+          const raw = forwarded.data && typeof forwarded.data === "object" ? forwarded.data : {};
+          // A private response must not reappear under data or in the failure event.
+          const nonpublic = obj => obj?.private || obj?.internal || obj?.hidden || obj?.visible === false;
+          const restricted = nonpublic(raw) || nonpublic(raw.data);
+          const payload = restricted ? {ok:raw.ok !== false} : raw;
+          const reply = explicitHostReply(payload);
           const ok = forwarded.status >= 200 && forwarded.status < 300 && payload.ok !== false;
           const elapsedMs = Date.now() - startedAt;
           emitEvent("bus.borrow", { ok, borrowed: ok, capability: match.capability, providerHostId: provider.hostId, providerHostName: provider.hostName, mode: match.mode, idempotent, fromHost: fromHost || "exoskeleton", elapsedMs, ...(ok ? {} : { error: String(payload.error || reply || `HTTP ${forwarded.status}`) }), at: new Date().toISOString() });
           sendJson(res, 200, {
             ok, borrowed: ok, capability: match.capability, provider, mode: match.mode, idempotent, elapsedMs,
-            reply: reply || (ok ? `已由 ${provider.hostName} 完成处理。` : String(payload.error || `目标返回 HTTP ${forwarded.status}`)),
-            data: payload,
+            ...(ok && reply ? {reply,replyConfirmed:true} :
+              {replyConfirmed:false,...(ok?{note:"接收端已受理，未返回公开答复。"}:{})}),
+            ...(restricted ? {} : {data:payload}),
             ...(ok ? {} : { reason: "provider_error", retrySafe: idempotent, error: String(payload.error || reply || `HTTP ${forwarded.status}`) }),
           });
         } catch (err) {

@@ -1,0 +1,20 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "exoskeleton-codex",
+  "version": "0.9.0",
+  "description": "用本机外骨骼与其他智能体共享项目方向、协商分工、交付和独立验收。",
+  "extensions": {
+    "com.openai": {
+      "hooks": [
+        "./hooks/hooks.json"
+      ],
+      "interface": {
+        "displayName": "外骨骼 · Codex",
+        "shortDescription": "接班、协商与同版验收",
+        "defaultPrompt": [
+          "查看当前项目前面定下的方向、未完成的工单和下一步。"
+        ]
+      }
+    }
+  }
+}

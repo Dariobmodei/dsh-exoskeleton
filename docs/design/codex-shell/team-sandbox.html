@@ -1,0 +1,158 @@
+<!doctype html>
+<html lang="zh-CN"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>两端协作演练 · 外骨骼</title>
+<style>
+:root{--ink:#142f2a;--muted:#526960;--pine:#115444;--line:#d5ded6;--bg:#f5f6f0;--saffron:#efbf60;--warn:#874013;--white:#fff}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.62 system-ui,"Microsoft YaHei UI",sans-serif}
+main{width:min(1110px,92%);margin:0 auto;padding-bottom:25px}h1,h2,h3,p,ol{margin:0}p{color:var(--muted)}h1{font-size:clamp(25px,3.6vw,38px);line-height:1.28;letter-spacing:-.04em;margin:22px 0 8px}h2{font-size:20px;line-height:1.55}h3{font-size:15px}
+header,.flex,nav,.roles,footer{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}header{padding:18px 0 15px;border-bottom:1px solid var(--line)}
+.logo{display:inline-flex;gap:10px;align-items:center;font-size:16px;font-weight:700}.logo svg{width:30px;height:30px;color:var(--pine)}
+.meta,small,.faint,footer{font-size:13px;color:var(--muted)}.mono{font:600 13px/1.4 Consolas,monospace;letter-spacing:.035em}
+button{font:inherit;font-size:14px;background:white;color:var(--ink);cursor:pointer;border:1px solid #bfcec5;border-radius:8px;padding:8px 13px;transition:background-color .15s,border-color .15s}
+button:hover{background:#eff6f1;border-color:var(--pine)}button:focus-visible{outline:3px solid #d08e22;outline-offset:3px}button.strong{background:var(--pine);color:white;border-color:var(--pine);font-weight:600}button.strong:hover{background:#073d32}button.slim{padding:5px 11px;font-size:13px}
+nav{margin:21px 0 17px;gap:5px}nav button{flex:1;min-width:108px;border:0;background:transparent;border-bottom:3px solid #d9e0d8;border-radius:0;display:flex;align-items:center;gap:9px;padding:9px 6px;text-align:left;color:#55695f}nav button[aria-current=true]{border-color:var(--pine);color:var(--pine);font-weight:700}nav button .mono{color:#798a80}nav button[aria-current=true] .mono{color:var(--pine)}
+.layout{display:grid;grid-template-columns:1fr 306px;gap:16px;align-items:start}.lab,.ledger{min-width:0}
+.intent{background:#123e34;color:white;padding:19px 23px;border-radius:15px;display:grid;gap:8px}
+.intent p,.intent small{color:#c6ddd1}.intent .mono{color:#ffe7a6}.intent h2{font-size:clamp(18px,2vw,23px);letter-spacing:.01em}.intent .flex{margin-top:3px}
+.intent button{border:1px solid #5e8273;background:transparent;color:white}.intent button:hover{color:var(--ink);background:#e0f0db}
+.row{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-top:13px}
+.card,.stage,.ledger{border-radius:14px;background:white;border:1px solid var(--line)}.card{padding:18px;min-width:0;display:grid;gap:10px;align-content:start}.card p{font-size:14px;min-height:3.2em}
+.tag{padding:3px 9px;border-radius:6px;font-size:12px;font-weight:600;background:#e0f0e7;color:#18583e;white-space:nowrap}.tag.wait{background:#fff0d7;color:var(--warn)}
+.host{display:flex;align-items:center;gap:9px;font-size:18px;line-height:1.2;font-weight:700}.mark{display:grid;place-items:center;border-radius:10px;width:34px;height:34px;background:#e0efe8;color:#115444}.ag .mark{background:#e8ecff;color:#364b99}.mark svg{width:24px;height:24px}
+.role{border-top:1px solid #e9ede8;padding-top:12px;display:flex;justify-content:space-between;gap:8px;align-items:center}
+.stage{margin-top:13px;padding:18px 20px}.stage p{margin:5px 0 13px}.controls{display:flex;gap:8px;align-items:center;flex-wrap:wrap}.hint{border-radius:8px;padding:9px 12px;margin-top:14px;color:#174c3f;font-size:14px;background:#edf5ef}.hint[data-kind=stop]{color:var(--warn);background:#fff1d8}
+.ledger{padding:19px 20px}.ledger h2{font-size:18px}.ledger ol{padding:0;list-style:none;margin:18px 0 15px}.ledger li{position:relative;padding:0 0 16px 22px;border-left:1px solid var(--line);margin-left:5px}.ledger li:last-child{padding-bottom:0;border-left-color:transparent}.ledger li:before{content:"";position:absolute;border:2px solid white;box-shadow:0 0 0 1px #adc6b6;border-radius:50%;width:6px;height:6px;background:#a0b7a6;top:6px;left:-5px}.ledger li:first-child:before{background:#156452;box-shadow:0 0 0 1px #156452}.ledger li.block:first-child:before{background:#b56523;box-shadow:0 0 0 1px #bd742f}
+.ledger li p{font-size:13px;margin-top:3px}.ledger li strong{font-size:14px}.ledger .faint{padding-top:15px;border-top:1px solid var(--line)}footer{margin-top:18px;padding-top:14px;border-top:1px solid var(--line)}
+@media(max-width:900px){.layout{grid-template-columns:1fr}.ledger{margin-top:0}.ledger ol{display:grid;grid-template-columns:repeat(2,1fr);gap:14px}.ledger li{padding-bottom:4px}nav button{min-width:auto}}
+@media(max-width:590px){body{font-size:14px}main{width:calc(100% - 28px)}.flex{gap:7px}.logo{font-size:15px}.meta{font-size:12px}header{gap:6px}.row{gap:8px}.card{padding:12px 11px;gap:9px}.host{font-size:15px;gap:5px}.mark{width:26px;height:26px;border-radius:7px}.mark svg{width:19px;height:19px}.card p{font-size:13px;min-height:5em}.card .flex{align-items:flex-start;flex-direction:column}.role{flex-wrap:wrap;gap:2px}.role small{width:100%}.stage,.intent,.ledger{padding:14px}.ledger ol{display:block}.ledger li{padding-bottom:14px}.intent .flex button{flex:1;font-size:13px;padding:8px 5px}nav{gap:3px;margin:15px 0}nav button{display:grid;justify-items:center;font-size:13px;gap:0;padding:6px 3px;white-space:nowrap}nav button .mono{font-size:12px}.controls button{flex:auto}footer{gap:3px}.intent h2{font-size:18px}}
+</style>
+</head>
+<body>
+<main>
+<header>
+<div class="logo"><svg viewBox="0 0 32 32" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linejoin="round"><path d="M14 3 4 9v14l10 6V19L8 16l6-3zM18 3l10 6v14l-10 6V19l6-3-6-3z"/></svg>外骨骼 <span class="meta">/　协作沙盘</span></div>
+<div class="flex"><span class="meta">离线演练 · 示例项目</span><button id="reset" class="slim">从头演练</button></div>
+</header>
+<h1>在一端说一次，两端按同一版做</h1>
+<p>从任意一步开始。试着换个入口改方向，观察另一端提交时会发生什么。</p>
+<nav id="steps" aria-label="演练步骤"></nav>
+<div class="layout">
+<div class="lab">
+<section class="intent" aria-label="机主方向">
+<div class="flex"><small>机主决定　/　项目接班页</small><span class="mono" id="rev"></span></div>
+<h2 id="wish"></h2><p id="source"></p>
+<div class="flex"><button id="change-c">从 Codex 改方向</button><button id="change-g">从基米改方向</button></div>
+</section>
+<div class="row">
+<article class="card"><div class="flex"><div class="host"><span class="mark"><svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-linejoin="round" stroke-width="2"><path d="m9 6-6 6 6 6m6-12 6 6-6 6"/></svg></span>Codex</div><span class="tag" id="state0"></span></div>
+<p id="view0"></p><div class="role"><small>本轮分工</small><b id="role0"></b></div></article>
+<article class="card ag"><div class="flex"><div class="host"><span class="mark"><svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 2Q13 11 22 12 13 13 12 22 11 13 2 12 11 11 12 2Z"/></svg></span>基米</div><span class="tag" id="state1"></span></div>
+<p id="view1"></p><div class="role"><small>本轮分工</small><b id="role1"></b></div></article>
+</div>
+<section class="stage"><h2 id="phase"></h2><p id="why"></p><div class="controls" id="actions"></div><div role="status" aria-live="polite" class="hint" id="notice"></div></section>
+</div>
+<aside class="ledger"><div class="flex"><h2>协作记录</h2><small id="total"></small></div><ol id="log"></ol>
+<div class="faint" id="evidence"></div></aside></div>
+<footer><span>所有操作只改变当前页面的示例数据，刷新即可重置。</span><span>外骨骼 0.5　/　共享方向与交叉验收</span></footer>
+</main>
+<script>
+const $=id=>document.getElementById(id), names=['Codex','基米'], labels=['定方向','商量分工','交接范围','提交成品','交叉验收'];
+const ideas=['交接页优先展示未决问题，让接手者先看阻碍。','交接页先给出可操作的沙盘，再列未决问题。','先标明当前有效的交付版本，保留旧版证据。'];
+let rev,by,seen,phase,author,maker,shared,version,won,events,note,stop,counter;
+function add(title,body,blocked=false){
+ events.unshift({title,body,blocked});note=body;stop=blocked;
+}
+function reset(index=0){
+ rev=1;by=0;seen=[1,0];phase=0;maker=0;author=0;shared=false;version=0;won=false;counter=false;events=[];
+ add('机主在 Codex 定方向','记录 D1。基米下次接班可直接读取，机主无需再说一次。');
+ if(index>=1)sync();if(index>=2){propose();agree()}if(index>=3)handoff();
+ if(index>=4)submit();render();
+}
+function change(who){
+ const prev=rev;by=who;rev++;seen[who]=rev;phase=0;shared=false;won=false;counter=false;
+ add(names[who]+' 记录机主新方向','D'+rev+' 生效。'+(version?'交付 v'+version+' 作为旧证据保留。':'')+'另一端仍停在 D'+prev+' 或更早版本。');
+ render();
+}
+function sync(){
+ seen=[rev,rev];phase=1;shared=false;counter=false;author=by;maker=by;
+ add(names[1-by]+' 接班','两端已读到 D'+rev+'。接下来由参与者商量怎么做。');
+}
+function propose(){
+ shared=true;add(names[author]+' 提议',names[maker]+' 做这一版，'+names[1-maker]+' 独立复验。提议尚未生效。');
+}
+function oppose(){
+ author=1-author;maker=1-maker;counter=true;
+ add(names[author]+' 提出替代方案','希望换一下。由 '+names[maker]+' 开发，'+names[1-maker]+' 验收。机主方向仍是 D'+rev+'。');
+}
+function agree(){
+ phase=2;add(names[1-author]+' 接受提议',names[maker]+' 认领接班页，另一端可以并行检查未重叠的范围。');
+}
+function handoff(){
+ const old=maker;maker=1-maker;phase=3;
+ add('交还后重新认领',names[old]+' 交还接班页，'+names[maker]+' 接手。本轮分工随之调整。');
+}
+function submit(){phase=4;version++;add(names[maker]+' 提交 v'+version,'成品与 D'+rev+'、蓝图和文件内容关联，等待 '+names[1-maker]+' 实测。')}
+function review(){won=true;add(names[1-maker]+' 实测通过','核对接班页的首项与 D'+rev+' 一致，签收 v'+version+'。后续改方向时会重新核对。')}
+function fail(){phase=3;won=false;add(names[1-maker]+' 退回 v'+version,'示例中首项与蓝图不一致。保留失败记录，修复后必须递交新版本。')}
+function button(id,text,fn,primary=false){
+ const el=document.createElement('button');el.id=id;el.textContent=text;if(primary)el.className='strong';
+ el.onclick=()=>{fn();render();const next=$(id)||$('actions').querySelector('button');if(next)next.focus({preventScroll:true})};
+ $('actions').append(el);
+}
+function render(){
+ $('steps').querySelectorAll('button').forEach((b,i)=>b.setAttribute('aria-current',String(i===phase)));
+ $('rev').textContent='D'+rev+'  /  '+(won?'已核对':'当前有效');$('wish').textContent='“'+ideas[(rev-1)%ideas.length]+'”';
+ $('source').textContent='本次由 '+names[by]+' 转录机主原话。两端共用一份项目记录。';
+ for(let i=0;i<2;i++){
+  const ok=seen[i]===rev;
+  $('state'+i).textContent=ok?'已读 D'+rev:seen[i]?'仍在 D'+seen[i]:'待接班';
+  $('state'+i).className='tag'+(ok?'':' wait');
+  $('view'+i).textContent=!ok?'尚未读到新方向。旧依据无法继续写入。':phase===0?'已转录本次方向，等待另一端接班。':
+   phase===1?(shared?(i===author?'已经提议，等待对端答复。':'可接受，也可提出替代方案。'):'只确定了目标，分工仍可讨论。'):
+   phase===4?(won?'同一版交付与实测记录均可查。':i===maker?'成品已提交，不能签自己的交付。':'核对当前版本，实测后决定是否通过。'):
+   i===maker?'已认领接班页，可以继续实现。':'可并行准备验收，避免同时改同一个文件。';
+  $('role'+i).textContent=phase<2&&!shared?'未约定':(phase<2?'拟':'')+(i===maker?'开发':'独立验收');
+ }
+ $('actions').replaceChildren();
+ const set=(title,why)=>{$('phase').textContent=title;$('why').textContent=why};
+ if(phase===0){
+  set('新方向已经生效','试试让未对齐的一端先写入，再从项目接班。');
+  button('sync',names[1-by]+' 读取最新方向',sync,true);
+  button('stale','试用旧依据提交',()=>add('拦截旧方向','写入被拦截。先重新读取 D'+rev+'，再决定是否继续。',true));
+ }else if(phase===1){
+  set('谁动手，谁复验？','两端可以直接协商，也可以反提议。机主不用为它们排班。');
+  if(!shared)button('offer',names[author]+' 发出提议',propose,true);
+  else{button('agree',names[1-author]+' 接受',agree,true);button('counter',names[1-author]+' 反提议',oppose);
+  button('decline','拒绝并重谈',()=>{shared=false;author=1-author;maker=author;add('提议已关闭','提议没有变成分工，任何一端均可重新提出方案。')})}
+ }else if(phase===2){
+  set('一份文件，一人先改','双方想交换工作时，当前认领者先交还范围，另一端再接手。');
+  button('take','交还并交换分工',handoff,true);
+  button('conflict','试着重复认领',()=>add('重叠范围被拦截',names[maker]+' 仍在处理接班页。认领冲突不会覆盖它的工作。',true));
+  button('stay','按原分工继续',()=>{phase=3;add('保留现有分工',names[maker]+' 继续负责本轮开发。')});
+ }else if(phase===3){
+  set('交付可复验的成品','这一版将保存交付清单、使用说明和适用方向。');
+  button('submit',names[maker]+' 提交 v'+(version+1),submit,true);
+ }else if(!won){
+  set('独立核对 v'+version,'只有实际测试了这一版的另一端可以签收。');
+  button('pass',names[1-maker]+' 实测通过',review,true);
+  button('self','试着自己签收',()=>add('提交者自签被拦截','提交者和验收者相同，仍然等待独立复验。',true));
+  button('fail','发现问题并退回',fail);
+ }else{
+  set('v'+version+' 已通过独立复验','再从另一端改一次方向。观察既有证据如何保留，新要求如何重新生效。');
+  button('next', '从'+names[1-by]+' 改方向',()=>change(1-by),true);button('restart','重新演练',()=>reset());
+ }
+ $('notice').textContent=note;$('notice').dataset.kind=stop?'stop':'ok';
+ $('log').replaceChildren();$('total').textContent='最近 '+Math.min(5,events.length)+' 条';
+ events.slice(0,5).forEach(e=>{
+   const item=document.createElement('li'),title=document.createElement('strong'),body=document.createElement('p');
+   title.textContent=e.title;body.textContent=e.body;if(e.blocked)item.className='block';item.append(title,body);$('log').append(item);
+ });
+ $('evidence').textContent=won?'当前证据　D'+rev+' / v'+version+' / '+names[1-maker]+' 复验通过':
+  phase===4?'当前证据　v'+version+' 待独立复验':version?'历史证据保留至 v'+version+'。新一轮尚未核验。':'还没有可验收的成品。消息送达与验收通过分别记录。';
+}
+labels.forEach((v,i)=>{const el=document.createElement('button'),n=document.createElement('span');n.className='mono';n.textContent='0'+(i+1);el.append(n,v);el.id='jump'+i;el.onclick=()=>reset(i);$('steps').append(el)});
+$('reset').onclick=()=>reset();$('change-c').onclick=()=>change(0);$('change-g').onclick=()=>change(1);reset();
+</script>
+</body></html>

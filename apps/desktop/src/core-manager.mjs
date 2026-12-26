@@ -152,11 +152,70 @@ export function requestLocalJson(origin, path, { method = "GET", body, headers =
 function readRuntimeFile(runtimeFilePath) {
   if (!existsSync(runtimeFilePath)) return null;
   try {
-    const parsed = JSON.parse(readFileSync(runtimeFilePath, "utf8"));
-    return parsed && typeof parsed === "object" ? parsed : null;
+    const parsed = JSON.parse(readFileSync(runtimeFilePath, "utf8").replace(/^\uFEFF/, ""));
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : null;
   } catch {
     return null;
   }
+}
+
+/**
+ * Read and normalize `~/.exoskeleton/runtime.json` so live-core discovery works even when
+ * only `apiBase` or `uiUrl` is populated.
+ */
+export function readLiveRuntimeInfo(runtimeFilePath) {
+  const raw = readRuntimeFile(runtimeFilePath);
+  if (!raw) return null;
+  let origin = normalizeLoopbackOrigin(raw.origin);
+  if (!origin && typeof raw.apiBase === "string" && raw.apiBase.trim()) {
+    try { origin = normalizeLoopbackOrigin(new URL(raw.apiBase.trim()).origin); } catch { origin = ""; }
+  }
+  if (!origin && typeof raw.uiUrl === "string" && raw.uiUrl.trim()) {
+    try { origin = normalizeLoopbackOrigin(new URL(raw.uiUrl.trim()).origin); } catch { origin = ""; }
+  }
+  const pid = Number(raw.pid) || 0;
+  if (!origin && !pid) return null;
+  return {
+    ...raw,
+    origin,
+    pid,
+    uiBuildId: typeof raw.uiBuildId === "string" ? raw.uiBuildId.trim() : "",
+    uiUrl: typeof raw.uiUrl === "string" && raw.uiUrl.trim() ? raw.uiUrl.trim() : (origin ? `${origin}/` : ""),
+    runtimeFilePath,
+  };
+}
+
+function findLiveRepoDaemonScript(options = {}, env = process.env, exoHome = "") {
+  if (options.preferBundledCore === true) return "";
+  const candidates = [];
+  const pushScript = (p) => {
+    if (typeof p === "string" && p.trim()) candidates.push(resolve(p.trim()));
+  };
+  const pushRepoRoot = (rootDir) => {
+    if (typeof rootDir === "string" && rootDir.trim()) {
+      candidates.push(join(resolve(rootDir.trim()), "daemon", "server.mjs"));
+    }
+  };
+
+  pushScript(env?.EXOSKELETON_DAEMON_SCRIPT);
+  pushRepoRoot(env?.EXOSKELETON_REPO_ROOT);
+
+  const homeToCheck = typeof exoHome === "string" && exoHome.trim()
+    ? resolve(exoHome.trim())
+    : resolve(join(homedir(), ".exoskeleton"));
+  const pointerFile = join(homeToCheck, "repo-root.txt");
+  if (existsSync(pointerFile)) {
+    try {
+      pushRepoRoot(readFileSync(pointerFile, "utf8").trim());
+    } catch {
+      // ignore invalid pointer file
+    }
+  }
+
+  for (const script of candidates) {
+    if (script && existsSync(script)) return script;
+  }
+  return "";
 }
 
 function findSystemNodeBinary() {
@@ -190,23 +249,45 @@ function findSystemNodeBinary() {
 }
 
 export function resolveCorePaths(options = {}) {
+  const env = options.env || process.env;
   const isPackaged = Boolean(options.isPackaged);
+  const isIsolated = Boolean(options.isolated);
   const resourcesPath = typeof options.resourcesPath === "string" && options.resourcesPath.trim()
     ? resolve(options.resourcesPath.trim())
     : "";
   const desktopRoot = resolve(options.desktopRoot || DESKTOP_ROOT);
   const repoRoot = resolve(options.repoRoot || REPO_ROOT);
+  const exoHome = typeof options.exoHome === "string" && options.exoHome.trim()
+    ? resolve(options.exoHome.trim())
+    : (typeof options.homeDir === "string" && options.homeDir.trim() ? resolve(options.homeDir.trim()) : "");
   const nodeName = process.platform === "win32" ? "node.exe" : "node";
 
   let daemonScript = "";
+  let coreSource = "bundled-staged";
   if (typeof options.daemonScript === "string" && options.daemonScript.trim()) {
     daemonScript = resolve(options.daemonScript.trim());
-  } else if (isPackaged && resourcesPath) {
-    daemonScript = join(resourcesPath, "core", "daemon", "server.mjs");
+    coreSource = daemonScript.includes(".staged") ? "bundled-staged" : "explicit";
   } else {
-    const devServer = join(repoRoot, "daemon", "server.mjs");
-    const stagedServer = join(desktopRoot, ".staged", "core", "daemon", "server.mjs");
-    daemonScript = existsSync(devServer) ? devServer : stagedServer;
+    // Prefer a live local source checkout when available in non-isolated mode so packaged desktop
+    // never falls behind a live source daemon if it has to cold-start.
+    const liveRepoScript = !isIsolated ? findLiveRepoDaemonScript(options, env, exoHome) : "";
+    if (liveRepoScript) {
+      daemonScript = liveRepoScript;
+      coreSource = "live-repo";
+    } else if (isPackaged && resourcesPath) {
+      daemonScript = join(resourcesPath, "core", "daemon", "server.mjs");
+      coreSource = "bundled-packaged";
+    } else {
+      const devServer = join(repoRoot, "daemon", "server.mjs");
+      const stagedServer = join(desktopRoot, ".staged", "core", "daemon", "server.mjs");
+      if (existsSync(devServer)) {
+        daemonScript = devServer;
+        coreSource = "live-repo";
+      } else {
+        daemonScript = stagedServer;
+        coreSource = "bundled-staged";
+      }
+    }
   }
 
   let nodeBinary = "";
@@ -232,19 +313,22 @@ export function resolveCorePaths(options = {}) {
     if (process.versions.electron) useElectronAsNode = true;
   }
 
-  return { nodeBinary, daemonScript, useElectronAsNode };
+  return { nodeBinary, daemonScript, useElectronAsNode, coreSource };
 }
 
 async function probeHealth(origin, timeoutMs = 1500) {
   try {
     const res = await requestLocalJson(origin, "/health", { timeoutMs });
     if (res.ok && res.data?.ok === true) {
+      const resolvedOrigin = normalizeLoopbackOrigin(res.data.origin || origin);
       return {
         ok: true,
-        origin: normalizeLoopbackOrigin(res.data.origin || origin),
+        origin: resolvedOrigin,
         port: Number(res.data.port) || Number(new URL(origin).port) || 0,
         pid: Number(res.data.pid) || 0,
         version: String(res.data.version || "0.0.0"),
+        uiBuildId: typeof res.data.uiBuildId === "string" ? res.data.uiBuildId.trim() : "",
+        uiUrl: typeof res.data.uiUrl === "string" && res.data.uiUrl.trim() ? res.data.uiUrl.trim() : `${resolvedOrigin}/`,
         raw: res.data,
       };
     }
@@ -330,7 +414,7 @@ export function createCoreManager(options = {}) {
   let lastStderr = "";
 
   async function queryGateOnce() {
-    const { daemonScript } = resolveCorePaths(options);
+    const { daemonScript } = resolveCorePaths({ ...options, env, exoHome, isolated: isIsolated });
     const queryFn = await loadQuerySingleInstanceGate(daemonScript);
     if (!queryFn) return null;
     try {
@@ -341,7 +425,7 @@ export function createCoreManager(options = {}) {
     }
   }
 
-  async function buildReusedFromOrigin(rawOrigin, fallbackPid = 0, via = "runtime") {
+  async function buildReusedFromOrigin(rawOrigin, fallbackPid = 0, via = "runtime", extra = {}) {
     const origin = normalizeLoopbackOrigin(rawOrigin);
     if (!origin) return null;
     const health = await probeHealth(origin, probeTimeoutMs);
@@ -354,8 +438,10 @@ export function createCoreManager(options = {}) {
       reused: true,
       managed: false,
       via,
+      source: "live-external",
       versionCompatible,
       runtimeFilePath,
+      ...extra,
     };
   }
 
@@ -365,15 +451,20 @@ export function createCoreManager(options = {}) {
     let rt = initialRuntime;
 
     while (Date.now() < deadline) {
+      const rtOrigin = normalizeLoopbackOrigin(rt?.origin);
       const gateOrigin = normalizeLoopbackOrigin(gateInfo?.origin);
+
       if (gateOrigin) {
-        const reused = await buildReusedFromOrigin(gateOrigin, gateInfo?.pid, "single-instance-gate");
+        const reused = await buildReusedFromOrigin(gateOrigin, gateInfo?.pid, "single-instance-gate", {
+          runtimeMatched: Boolean(rtOrigin && rtOrigin === gateOrigin),
+        });
         if (reused) return reused;
       }
 
-      const rtOrigin = normalizeLoopbackOrigin(rt?.origin);
       if (rtOrigin) {
-        const reused = await buildReusedFromOrigin(rtOrigin, rt?.pid, "runtime-file");
+        const reused = await buildReusedFromOrigin(rtOrigin, rt?.pid, "runtime-file", {
+          runtimeMatched: true,
+        });
         if (reused) return reused;
       }
 
@@ -385,10 +476,10 @@ export function createCoreManager(options = {}) {
 
       await sleep(200);
       gateInfo = await queryGateOnce();
-      rt = readRuntimeFile(runtimeFilePath);
+      rt = readLiveRuntimeInfo(runtimeFilePath);
     }
 
-    const stillHeld = Boolean(await queryGateOnce()) || isPidAlive(readRuntimeFile(runtimeFilePath)?.pid);
+    const stillHeld = Boolean(await queryGateOnce()) || isPidAlive(readLiveRuntimeInfo(runtimeFilePath)?.pid);
     if (stillHeld) {
       throw new Error(`检测到本机已有外骨骼核心正在运行，但等待其就绪超时（${startTimeoutMs}ms），已阻止重复启动`);
     }
@@ -396,34 +487,52 @@ export function createCoreManager(options = {}) {
   }
 
   async function tryReuseExisting() {
-    // 1. Prefer OS-kernel single-instance gate probe first
+    // Read both the live runtime.json and the OS single-instance gate so we always attach to
+    // the newest live running daemon instead of spawning a stale bundled `.staged/core` copy.
+    const rt = readLiveRuntimeInfo(runtimeFilePath);
     const gateInfo = await queryGateOnce();
+    const rtOrigin = normalizeLoopbackOrigin(rt?.origin);
+    const gateOrigin = normalizeLoopbackOrigin(gateInfo?.origin);
+
+    // 1. Prefer live runtime.json target when healthy; preserve `via: "single-instance-gate"`
+    // when the OS gate agrees on the same live daemon.
+    if (rtOrigin) {
+      const agreesWithGate = Boolean(gateOrigin && gateOrigin === rtOrigin);
+      const liveFromRuntime = await buildReusedFromOrigin(
+        rtOrigin,
+        rt?.pid || gateInfo?.pid,
+        agreesWithGate ? "single-instance-gate" : "runtime-file",
+        { runtimeMatched: true },
+      );
+      if (liveFromRuntime) return liveFromRuntime;
+    }
+
+    // 2. Fallback to OS single-instance gate probe when runtime.json is absent or stale
     if (gateInfo) {
-      const gateOrigin = normalizeLoopbackOrigin(gateInfo.origin);
       if (gateOrigin) {
-        const direct = await buildReusedFromOrigin(gateOrigin, gateInfo.pid, "single-instance-gate");
+        const direct = await buildReusedFromOrigin(gateOrigin, gateInfo.pid, "single-instance-gate", {
+          runtimeMatched: false,
+        });
         if (direct) return direct;
       }
       // A live holder owns the OS gate (possibly still booting); wait and reuse, never double-spawn
-      return await waitForExistingCoreReady(gateInfo, readRuntimeFile(runtimeFilePath));
+      return await waitForExistingCoreReady(gateInfo, rt);
     }
 
-    // 2. Fallback to runtime.json probe + live PID guard
-    const rt = readRuntimeFile(runtimeFilePath);
-    if (!rt) return null;
-    const rtOrigin = normalizeLoopbackOrigin(rt.origin);
-    if (rtOrigin) {
-      const direct = await buildReusedFromOrigin(rtOrigin, rt.pid, "runtime-file");
-      if (direct) return direct;
-    }
-    if (isPidAlive(rt.pid)) {
+    // 3. If runtime.json records a live PID that is still initializing, wait for it
+    if (rt && isPidAlive(rt.pid)) {
       return await waitForExistingCoreReady(null, rt);
     }
     return null;
   }
 
   async function spawnAndWaitCore() {
-    const { nodeBinary, daemonScript, useElectronAsNode } = resolveCorePaths(options);
+    const { nodeBinary, daemonScript, useElectronAsNode, coreSource } = resolveCorePaths({
+      ...options,
+      env,
+      exoHome,
+      isolated: isIsolated,
+    });
     if (!existsSync(daemonScript)) {
       throw new Error(`未找到核心入口文件：${daemonScript}`);
     }
@@ -543,7 +652,7 @@ export function createCoreManager(options = {}) {
       for (const cand of candidateOrigins) {
         const health = await probeHealth(cand, probeTimeoutMs);
         if (health && (!health.pid || health.pid === child.pid)) {
-          return { ...health, reused: false, managed: true, runtimeFilePath, nodeBinary, daemonScript };
+          return { ...health, reused: false, managed: true, source: coreSource, runtimeFilePath, nodeBinary, daemonScript };
         }
       }
       await sleep(160);
@@ -560,8 +669,24 @@ export function createCoreManager(options = {}) {
 
   async function ensureCoreStarted() {
     if (coreOrigin) {
+      // If an external live daemon replaced runtime.json (e.g. restarted on a new port),
+      // switch immediately so the desktop window loads the latest live core.
+      if (!managedByUs) {
+        const diskRt = readLiveRuntimeInfo(runtimeFilePath);
+        if (diskRt?.origin && diskRt.origin !== coreOrigin) {
+          const switched = await buildReusedFromOrigin(diskRt.origin, diskRt.pid, "runtime-file", { runtimeMatched: true });
+          if (switched) {
+            coreOrigin = switched.origin;
+            coreInfo = switched;
+            return switched;
+          }
+        }
+      }
       const stillAlive = await probeHealth(coreOrigin, probeTimeoutMs);
-      if (stillAlive) return { ...coreInfo, ...stillAlive };
+      if (stillAlive) {
+        coreInfo = { ...coreInfo, ...stillAlive };
+        return coreInfo;
+      }
       coreOrigin = "";
       coreInfo = null;
     }

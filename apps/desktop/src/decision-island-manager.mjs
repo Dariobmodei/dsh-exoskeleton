@@ -1,0 +1,1198 @@
+/**
+ * Always-on-Top, Non-Focusing Desktop Decision & Handoff Island Manager
+ * (`apps/desktop/src/decision-island-manager.mjs`).
+ *
+ * Core invariants:
+ *  - 0px completely hidden (`show: false`) whenever zero actionable items exist
+ *  - Never steals keyboard focus (`focusable: false`, `showInactive()`, `setAlwaysOnTop(true, "floating")`)
+ *  - Connects to local Exoskeleton Core SSE stream (`GET /api/workbench-v2/events`) + initial snapshot sync
+ *    (`/api/exoskeleton/workspaces/overview`, `/api/exoskeleton/watchdog/status`, `/api/exoskeleton/policies`,
+ *     `/api/exoskeleton/handoff/ready`)
+ *  - Filters 99% noise via `classifyPushCandidate` and honors user quiet-window policies (`policy-rules`)
+ *  - Supports one-click external-AI handoff pack copy to Electron clipboard + direct decision submission
+ *    + cross-end resolution auto-hide + smooth collapse to a 28px top-right micro glow pill on push-away
+ */
+import { existsSync } from "node:fs";
+import http from "node:http";
+import { basename, dirname, join, resolve } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+
+const SRC_DIR = dirname(fileURLToPath(import.meta.url));
+const DESKTOP_ROOT = resolve(SRC_DIR, "..");
+const REPO_ROOT = resolve(DESKTOP_ROOT, "..", "..");
+
+export const ISLAND_CARD_WIDTH = 398;
+export const ISLAND_CARD_DEFAULT_HEIGHT = 216;
+export const ISLAND_CARD_MIN_HEIGHT = 152;
+export const ISLAND_CARD_MAX_HEIGHT = 300;
+export const ISLAND_PILL_WIDTH = 74;
+export const ISLAND_PILL_HEIGHT = 48;
+export const ISLAND_MARGIN_PX = 14;
+
+/**
+ * Pure geometry calculator anchoring the floating island to the top-right corner
+ * of the primary display work area without overlapping taskbar or stealing screen center.
+ */
+export function computeIslandBounds(workArea, mode = "card", cardHeight = ISLAND_CARD_DEFAULT_HEIGHT) {
+  const wa = workArea && typeof workArea === "object"
+    ? workArea
+    : { x: 0, y: 0, width: 1280, height: 720 };
+  if (mode === "pill") {
+    return {
+      x: Math.max(wa.x + 8, wa.x + wa.width - ISLAND_PILL_WIDTH - ISLAND_MARGIN_PX),
+      y: wa.y + ISLAND_MARGIN_PX,
+      width: ISLAND_PILL_WIDTH,
+      height: ISLAND_PILL_HEIGHT,
+    };
+  }
+  const h = Math.max(
+    ISLAND_CARD_MIN_HEIGHT,
+    Math.min(ISLAND_CARD_MAX_HEIGHT, Math.round(Number(cardHeight) || ISLAND_CARD_DEFAULT_HEIGHT)),
+  );
+  return {
+    x: Math.max(wa.x + 8, wa.x + wa.width - ISLAND_CARD_WIDTH - ISLAND_MARGIN_PX),
+    y: wa.y + ISLAND_MARGIN_PX,
+    width: ISLAND_CARD_WIDTH,
+    height: h,
+  };
+}
+
+/**
+ * Streaming SSE frame parser handling arbitrarily split UTF-8 chunks.
+ */
+export function createSseParser(onEvent) {
+  let buffer = "";
+  let currentEvent = "";
+  let dataLines = [];
+
+  const dispatchFrame = () => {
+    if (dataLines.length === 0 && !currentEvent) return;
+    const rawData = dataLines.join("\n").trim();
+    const evName = currentEvent.trim() || "message";
+    currentEvent = "";
+    dataLines = [];
+    if (!rawData && evName === "message") return;
+    let parsed = rawData;
+    if (rawData) {
+      try { parsed = JSON.parse(rawData); } catch { /* keep string */ }
+    }
+    try {
+      onEvent(evName, parsed);
+    } catch { /* isolate consumer errors */ }
+  };
+
+  return {
+    push(chunk) {
+      buffer += typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8");
+      let nl = buffer.indexOf("\n");
+      while (nl >= 0) {
+        const line = buffer.slice(0, nl).replace(/\r$/, "");
+        buffer = buffer.slice(nl + 1);
+        if (line === "") {
+          dispatchFrame();
+        } else if (line.startsWith(":")) {
+          // comment / keepalive
+        } else if (line.startsWith("event:")) {
+          currentEvent = line.slice(6).trim();
+        } else if (line.startsWith("data:")) {
+          dataLines.push(line.slice(5).replace(/^ /, ""));
+        }
+        nl = buffer.indexOf("\n");
+      }
+    },
+    reset() {
+      buffer = "";
+      currentEvent = "";
+      dataLines = [];
+    },
+  };
+}
+
+/**
+ * Evaluate whether user's quiet-window policy suppresses popping up a floating card right now.
+ */
+export function evaluateQuietPolicyGate(candidate, quietWindow, nowMs = Date.now()) {
+  if (!quietWindow || quietWindow.enabled !== true) {
+    return { allowedNow: true, heldByQuietWindow: false, reason: "quiet_window_inactive" };
+  }
+  const untilMs = quietWindow.untilIso ? Date.parse(quietWindow.untilIso) : NaN;
+  const active = !Number.isFinite(untilMs) || nowMs < untilMs;
+  if (!active) {
+    return { allowedNow: true, heldByQuietWindow: false, reason: "quiet_window_expired" };
+  }
+  const allowList = new Set(
+    (Array.isArray(quietWindow.allowImmediateKinds) ? quietWindow.allowImmediateKinds : [])
+      .map((x) => String(x || "").trim().toLowerCase())
+      .filter(Boolean),
+  );
+  const subkind = String(candidate?.card?.subkind || "").toLowerCase();
+  const category = String(candidate?.category || "").toLowerCase();
+  const kindAliases = [category, subkind];
+  if (subkind === "watchdog_rescue") kindAliases.push("outage", "critical_error", "rescue");
+  if (category === "blocking_decision") kindAliases.push("decision", "blocking_decision");
+  if (category === "batch_handoff_ready") kindAliases.push("handoff", "batch_handoff_ready");
+
+  if (kindAliases.some((k) => allowList.has(k))) {
+    return { allowedNow: true, heldByQuietWindow: false, reason: "quiet_window_whitelist" };
+  }
+  return {
+    allowedNow: false,
+    heldByQuietWindow: true,
+    reason: "quiet_window_suppressed",
+    label: quietWindow.label || "专注免打扰",
+  };
+}
+
+// Inline mirror fallback in case packaged app cannot resolve external daemon path
+function fallbackClassifyPushCandidate(rawEvent) {
+  if (!rawEvent || typeof rawEvent !== "object") {
+    return { shouldPush: false, category: "ignored", blockingCompute: false, reason: "empty_event" };
+  }
+  const eventName = String(rawEvent.event || rawEvent.type || rawEvent.name || "").trim().toLowerCase();
+  const payload = (rawEvent.payload && typeof rawEvent.payload === "object")
+    ? rawEvent.payload
+    : ((rawEvent.data && typeof rawEvent.data === "object") ? rawEvent.data : rawEvent);
+  if (payload?.snoozed === true || payload?.resolved === true) {
+    return { shouldPush: false, category: "ignored", blockingCompute: false, reason: "suppressed" };
+  }
+  const wdState = String(payload?.state || "").toLowerCase();
+  if (wdState === "stalled_auto_nudged" || eventName === "watchdog.auto_nudged") {
+    return { shouldPush: false, category: "ignored", blockingCompute: false, reason: "watchdog_silent_auto_nudge" };
+  }
+  if (eventName === "task.handoff_ready" || eventName === "handoff.ready") {
+    const projectName = String(payload.projectName || (payload.workspaceDir ? basename(payload.workspaceDir) : "当前项目"));
+    const title = String(payload.title || "阶段改动已就绪");
+    const lines = Array.isArray(payload.summaryLines) && payload.summaryLines.length > 0
+      ? payload.summaryLines.slice(0, 2).map(String)
+      : [title];
+    const hid = String(payload.handoffId || payload.id || `hf-${Date.now()}`);
+    return {
+      shouldPush: true,
+      category: "batch_handoff_ready",
+      blockingCompute: false,
+      reason: "batch_handoff_ready",
+      card: {
+        id: hid.startsWith("hf:") ? hid : `hf:${hid}`,
+        handoffId: hid.replace(/^hf:/, ""),
+        category: "batch_handoff_ready",
+        subkind: "handoff_ready",
+        blockingCompute: false,
+        projectName,
+        workspaceDir: String(payload.workspaceDir || ""),
+        batchLabel: String(payload.batchLabel || "完工交接"),
+        statusLine: payload.testSummary ? `已完成 · ${payload.testSummary}` : "已完成",
+        title,
+        summaryLines: lines,
+        options: [],
+        createdAt: String(payload.createdAt || new Date().toISOString()),
+      },
+    };
+  }
+  if (eventName === "question.opened" || eventName === "remote.approval") {
+    const qid = String(payload.questionId || payload.approvalId || payload.id || "");
+    if (!qid) return { shouldPush: false, category: "ignored", blockingCompute: false, reason: "missing_id" };
+    return {
+      shouldPush: true,
+      category: "blocking_decision",
+      blockingCompute: true,
+      reason: "pending_question",
+      card: {
+        id: `q:${qid}`,
+        questionId: qid,
+        category: "blocking_decision",
+        subkind: eventName === "remote.approval" ? "approval" : "question",
+        blockingCompute: true,
+        projectName: String(payload.projectName || (payload.workspaceDir ? basename(payload.workspaceDir) : "当前项目")),
+        workspaceDir: String(payload.workspaceDir || ""),
+        batchLabel: String(payload.topic || "待拍板"),
+        statusLine: "算力等待中 · 需拍板",
+        title: String(payload.topic || "待确认事项"),
+        summaryLines: [String(payload.question || payload.reason || payload.topic || "需要你的确认")].slice(0, 2),
+        options: Array.isArray(payload.options) && payload.options.length ? payload.options.slice(0, 6) : ["同意继续", "暂缓处理"],
+        createdAt: String(payload.createdAt || new Date().toISOString()),
+      },
+    };
+  }
+  if (eventName === "watchdog.needs_human_rescue" || wdState === "needs_human_rescue") {
+    const wid = String(payload.watchId || payload.id || "");
+    if (!wid) return { shouldPush: false, category: "ignored", blockingCompute: false, reason: "missing_watch_id" };
+    return {
+      shouldPush: true,
+      category: "blocking_decision",
+      blockingCompute: true,
+      reason: "watchdog_needs_human_rescue",
+      card: {
+        id: `wd:${wid}`,
+        watchId: wid,
+        category: "blocking_decision",
+        subkind: "watchdog_rescue",
+        blockingCompute: true,
+        projectName: String(payload.projectName || (payload.workspaceDir ? basename(payload.workspaceDir) : "当前项目")),
+        workspaceDir: String(payload.workspaceDir || ""),
+        batchLabel: "看门狗救场",
+        statusLine: "自愈失败 · 待接手",
+        title: String(payload.label || "后台任务失速"),
+        summaryLines: [String(payload.rescueReason || "自动叫醒未恢复，需人工接手")].slice(0, 2),
+        options: ["再试唤醒", "暂不追踪"],
+        createdAt: String(payload.rescueEscalatedAt || new Date().toISOString()),
+      },
+    };
+  }
+  if ((eventName === "review.compared" || eventName === "review.dispatched") && (payload.needsHumanDecision === true || (Array.isArray(payload.conflicts) && payload.conflicts.length > 0))) {
+    const cid = String(payload.compareId || payload.reviewId || `rc-${Date.now()}`);
+    return {
+      shouldPush: true,
+      category: "blocking_decision",
+      blockingCompute: true,
+      reason: "dual_model_conflict",
+      card: {
+        id: `rc:${cid}`,
+        compareId: cid,
+        category: "blocking_decision",
+        subkind: "review_conflict",
+        blockingCompute: true,
+        projectName: String(payload.projectName || (payload.workspaceDir ? basename(payload.workspaceDir) : "当前项目")),
+        workspaceDir: String(payload.workspaceDir || ""),
+        batchLabel: "双模型分歧",
+        statusLine: "停等定案 · 需二选一",
+        title: String(payload.topic || "双模型方案分歧"),
+        summaryLines: [String(payload.topic || "独立复核存在分歧，需要你定案")],
+        options: ["选方案 A", "选方案 B"],
+        createdAt: String(payload.createdAt || new Date().toISOString()),
+      },
+    };
+  }
+  return { shouldPush: false, category: "ignored", blockingCompute: false, reason: "ignored" };
+}
+
+const NON_RESOLVED_STATUSES = new Set([
+  "not_found",
+  "conflict",
+  "error",
+  "failed",
+  "version_changed",
+  "rejected_conflict",
+]);
+const EXPLICIT_RESOLVED_STATUSES = new Set([
+  "applied",
+  "already_resolved",
+  "resolved",
+]);
+
+function fallbackIsResolutionEvent(rawEvent) {
+  if (!rawEvent || typeof rawEvent !== "object") return { resolved: false, ids: [], kind: "" };
+  const eventName = String(rawEvent.event || rawEvent.type || rawEvent.name || "").trim().toLowerCase();
+  const payload = (rawEvent.payload && typeof rawEvent.payload === "object")
+    ? rawEvent.payload
+    : ((rawEvent.data && typeof rawEvent.data === "object") ? rawEvent.data : rawEvent);
+
+  const statusStr = String(payload?.status || "").trim().toLowerCase();
+  if (
+    payload?.ok === false
+    || payload?.resolved === false
+    || payload?.matched === false
+    || payload?.conflict === true
+    || payload?.versionChanged === true
+    || NON_RESOLVED_STATUSES.has(statusStr)
+  ) {
+    return { resolved: false, ids: [], kind: "" };
+  }
+
+  const ids = [];
+  if (eventName === "mobile.approval") {
+    const explicitlyConfirmed = (
+      payload?.resolved === true
+      || payload?.matched === true
+      || EXPLICIT_RESOLVED_STATUSES.has(statusStr)
+    );
+    if (!explicitlyConfirmed) {
+      return { resolved: false, ids: [], kind: "" };
+    }
+    const qid = String(payload?.questionId || payload?.approvalId || payload?.id || "").trim();
+    if (qid) ids.push(`q:${qid}`, qid);
+  } else if (eventName === "question.resolved" || (eventName === "question.snoozed" && payload?.snoozed !== false)) {
+    const qid = String(payload?.questionId || payload?.approvalId || payload?.id || "").trim();
+    if (qid) ids.push(`q:${qid}`, qid);
+  } else if (eventName === "watchdog.auto_recovered" || eventName === "watchdog.completed" || eventName === "watchdog.untracked") {
+    const wid = String(payload?.watchId || payload?.id || "").trim();
+    if (wid) ids.push(`wd:${wid}`, wid);
+  } else if (eventName === "task.handoff_acked" || eventName === "handoff.ready_acked") {
+    const hid = String(payload?.handoffId || payload?.id || "").trim();
+    if (hid) ids.push(hid.startsWith("hf:") ? hid : `hf:${hid}`, hid);
+  } else if (eventName === "memory.proposal_decided" || eventName === "cortex.proposal_decided") {
+    const pid = String(payload?.proposalId || payload?.id || "").trim();
+    if (pid) ids.push(`mp:${pid}`, pid);
+  }
+  return { resolved: ids.length > 0, ids, kind: eventName };
+}
+
+async function loadHandoffClassifier(resourcesPath = "") {
+  const candidates = [
+    join(REPO_ROOT, "daemon", "handoff-pack.mjs"),
+    join(DESKTOP_ROOT, ".staged", "core", "daemon", "handoff-pack.mjs"),
+    ...(resourcesPath ? [join(resourcesPath, "core", "daemon", "handoff-pack.mjs")] : []),
+  ];
+  for (const p of candidates) {
+    if (!existsSync(p)) continue;
+    try {
+      const mod = await import(pathToFileURL(p).href);
+      if (typeof mod?.classifyPushCandidate === "function") {
+        return {
+          classifyPushCandidate: mod.classifyPushCandidate,
+          isResolutionEvent: typeof mod.isResolutionEvent === "function"
+            ? mod.isResolutionEvent
+            : fallbackIsResolutionEvent,
+        };
+      }
+    } catch {
+      // try next candidate
+    }
+  }
+  return {
+    classifyPushCandidate: fallbackClassifyPushCandidate,
+    isResolutionEvent: fallbackIsResolutionEvent,
+  };
+}
+
+function sortCards(items) {
+  return items.slice().sort((a, b) => {
+    const aBlock = a.blockingCompute ? 0 : 1;
+    const bBlock = b.blockingCompute ? 0 : 1;
+    if (aBlock !== bBlock) return aBlock - bBlock;
+    return String(b.createdAt || "").localeCompare(String(a.createdAt || ""));
+  });
+}
+
+/**
+ * Pure, framework-free state machine controlling queue, noise filtering, quiet-window suppression,
+ * push-away pill collapsing, and cross-end resolution auto-hide. Easily unit-tested without Electron.
+ */
+export function createDecisionIslandController(opts = {}) {
+  let classifyFn = typeof opts.classifyPushCandidate === "function"
+    ? opts.classifyPushCandidate
+    : fallbackClassifyPushCandidate;
+  let resolutionFn = typeof opts.isResolutionEvent === "function"
+    ? opts.isResolutionEvent
+    : fallbackIsResolutionEvent;
+  const nowFn = typeof opts.nowFn === "function" ? opts.nowFn : () => Date.now();
+  const onChange = typeof opts.onChange === "function" ? opts.onChange : () => {};
+
+  let theme = opts.theme === "dark" ? "dark" : "light";
+  let mode = "hidden"; // "hidden" | "card" | "pill"
+  let activeIndex = 0;
+  let quietWindow = { enabled: false, untilIso: null, label: "", allowImmediateKinds: ["outage", "critical_error"] };
+
+  const cardsMap = new Map();
+  const pushedAwayIds = new Set();
+  const copiedHandoffIds = new Set();
+  const heldByQuietIds = new Set();
+
+  function getOrderedItems() {
+    return sortCards([...cardsMap.values()]);
+  }
+
+  function clampIndex(list) {
+    if (list.length === 0) return 0;
+    return Math.max(0, Math.min(list.length - 1, activeIndex));
+  }
+
+  function snapshot() {
+    const items = getOrderedItems();
+    activeIndex = clampIndex(items);
+    if (items.length === 0) mode = "hidden";
+    return {
+      theme,
+      mode,
+      items,
+      activeIndex,
+      count: items.length,
+      quietActive: !evaluateQuietPolicyGate({ category: "blocking_decision", card: { subkind: "question" } }, quietWindow, nowFn()).allowedNow,
+    };
+  }
+
+  function notify() {
+    onChange(snapshot());
+  }
+
+  function setClassifier(nextClassify, nextResolve) {
+    if (typeof nextClassify === "function") classifyFn = nextClassify;
+    if (typeof nextResolve === "function") resolutionFn = nextResolve;
+  }
+
+  function setTheme(nextTheme) {
+    const normalized = nextTheme === "dark" ? "dark" : "light";
+    if (normalized === theme) return;
+    theme = normalized;
+    notify();
+  }
+
+  function setQuietWindow(nextQuiet) {
+    if (nextQuiet && typeof nextQuiet === "object") {
+      quietWindow = {
+        enabled: Boolean(nextQuiet.enabled),
+        untilIso: nextQuiet.untilIso || null,
+        label: String(nextQuiet.label || ""),
+        allowImmediateKinds: Array.isArray(nextQuiet.allowImmediateKinds)
+          ? nextQuiet.allowImmediateKinds.slice()
+          : ["outage", "critical_error"],
+      };
+    }
+    // If quiet window just turned off and held items exist, reveal them cleanly
+    const nowMs = nowFn();
+    if (heldByQuietIds.size > 0) {
+      let released = false;
+      for (const id of [...heldByQuietIds]) {
+        const card = cardsMap.get(id);
+        if (!card) { heldByQuietIds.delete(id); continue; }
+        const gate = evaluateQuietPolicyGate({ category: card.category, card }, quietWindow, nowMs);
+        if (gate.allowedNow) {
+          heldByQuietIds.delete(id);
+          released = true;
+        }
+      }
+      if (released && mode === "hidden" && cardsMap.size > 0) {
+        mode = "card";
+        notify();
+      }
+    }
+  }
+
+  function ingestEvent(rawEvent) {
+    const resCheck = resolutionFn(rawEvent);
+    if (resCheck?.resolved && Array.isArray(resCheck.ids) && resCheck.ids.length > 0) {
+      let removed = false;
+      for (const rid of resCheck.ids) {
+        if (cardsMap.delete(rid)) removed = true;
+        pushedAwayIds.delete(rid);
+        copiedHandoffIds.delete(rid);
+        heldByQuietIds.delete(rid);
+      }
+      if (removed) {
+        if (cardsMap.size === 0) mode = "hidden";
+        notify();
+      }
+      return { action: removed ? "resolved_removed" : "resolved_noop", state: snapshot() };
+    }
+
+    const decision = classifyFn(rawEvent);
+    if (!decision?.shouldPush || !decision.card?.id) {
+      return { action: "ignored", reason: decision?.reason || "ignored", state: snapshot() };
+    }
+
+    const card = decision.card;
+    const isNew = !cardsMap.has(card.id);
+    cardsMap.set(card.id, card);
+
+    const quietGate = evaluateQuietPolicyGate(decision, quietWindow, nowFn());
+    if (!quietGate.allowedNow) {
+      heldByQuietIds.add(card.id);
+      // Do not pop open the full card during focus quiet window; keep hidden or silently update pill count
+      if (mode === "pill") notify();
+      return { action: "held_by_quiet_window", cardId: card.id, state: snapshot() };
+    }
+
+    heldByQuietIds.delete(card.id);
+    if (isNew && !pushedAwayIds.has(card.id)) {
+      mode = "card";
+      const ordered = getOrderedItems();
+      const idx = ordered.findIndex((x) => x.id === card.id);
+      if (idx >= 0) activeIndex = idx;
+      notify();
+      return { action: "shown_card", cardId: card.id, state: snapshot() };
+    }
+
+    if (mode !== "hidden") {
+      notify();
+    }
+    return { action: "updated", cardId: card.id, state: snapshot() };
+  }
+
+  function syncFromSnapshots({ overview = null, watchdog = null, readyItems = [] } = {}) {
+    if (overview?.quietWindow) {
+      setQuietWindow({
+        enabled: Boolean(overview.quietWindow.currentlyActive),
+        label: overview.quietWindow.label || "",
+        allowImmediateKinds: quietWindow.allowImmediateKinds,
+      });
+    }
+
+    const activeSnapshotIds = new Set();
+    const candidates = [];
+
+    // 1. Cross-workspace pending questions & dual-model review conflicts
+    const groups = Array.isArray(overview?.needHumanByProject) ? overview.needHumanByProject : [];
+    for (const g of groups) {
+      for (const q of Array.isArray(g?.questions) ? g.questions : []) {
+        if (q?.snoozed) continue;
+        candidates.push({ event: "question.opened", payload: { ...q, workspaceDir: q.workspaceDir || g.workspaceDir, projectName: q.projectName || g.projectName } });
+      }
+      for (const rc of Array.isArray(g?.reviewConflicts) ? g.reviewConflicts : []) {
+        candidates.push({ event: "review.compared", payload: { ...rc, workspaceDir: rc.workspaceDir || g.workspaceDir, projectName: rc.projectName || g.projectName } });
+      }
+    }
+
+    // 2. Pending core memory proposals
+    for (const mp of Array.isArray(overview?.pendingMemoryProposals) ? overview.pendingMemoryProposals : []) {
+      if (mp?.status === "pending" || mp?.status === "pending_approval") {
+        candidates.push({ event: "memory.proposal_pending", payload: mp });
+      }
+    }
+
+    // 3. Watchdog needs_human_rescue only (never stalled_auto_nudged)
+    for (const w of Array.isArray(watchdog?.needsHumanItems) ? watchdog.needsHumanItems : []) {
+      candidates.push({ event: "watchdog.needs_human_rescue", payload: w });
+    }
+
+    // 4. Unacked batch handoff ready items
+    for (const hr of Array.isArray(readyItems) ? readyItems : []) {
+      if (hr?.acked) continue;
+      candidates.push({ event: "task.handoff_ready", payload: hr });
+    }
+
+    let hasFreshVisible = false;
+    for (const ev of candidates) {
+      const dec = classifyFn(ev);
+      if (!dec?.shouldPush || !dec.card?.id) continue;
+      activeSnapshotIds.add(dec.card.id);
+      const isNew = !cardsMap.has(dec.card.id);
+      cardsMap.set(dec.card.id, dec.card);
+      const gate = evaluateQuietPolicyGate(dec, quietWindow, nowFn());
+      if (!gate.allowedNow) {
+        heldByQuietIds.add(dec.card.id);
+      } else if (isNew && !pushedAwayIds.has(dec.card.id)) {
+        hasFreshVisible = true;
+      }
+    }
+
+    // Remove snapshot-backed items that have been resolved elsewhere
+    let removedAny = false;
+    for (const [id, card] of [...cardsMap.entries()]) {
+      if (card.category === "batch_handoff_ready" && readyItems.length === 0 && !activeSnapshotIds.has(id)) {
+        continue;
+      }
+      if (!activeSnapshotIds.has(id)) {
+        cardsMap.delete(id);
+        pushedAwayIds.delete(id);
+        heldByQuietIds.delete(id);
+        removedAny = true;
+      }
+    }
+
+    if (cardsMap.size === 0) {
+      if (mode !== "hidden") {
+        mode = "hidden";
+        notify();
+      }
+      return snapshot();
+    }
+
+    if (hasFreshVisible) {
+      mode = "card";
+      notify();
+    } else if (removedAny && mode !== "hidden") {
+      notify();
+    }
+    return snapshot();
+  }
+
+  function markCopied(cardId) {
+    if (cardId) copiedHandoffIds.add(cardId);
+  }
+
+  function removeCard(cardId) {
+    if (!cardId) return snapshot();
+    cardsMap.delete(cardId);
+    pushedAwayIds.delete(cardId);
+    copiedHandoffIds.delete(cardId);
+    heldByQuietIds.delete(cardId);
+    if (cardsMap.size === 0) {
+      mode = "hidden";
+    }
+    notify();
+    return snapshot();
+  }
+
+  function pushAway(cardId) {
+    const item = cardId ? cardsMap.get(cardId) : getOrderedItems()[activeIndex];
+    if (!item) {
+      mode = "hidden";
+      notify();
+      return { removed: false, state: snapshot() };
+    }
+    // Completed handoff card that was pushed away can be dismissed cleanly;
+    // blocking decision cards stay queued and collapse into the 28px corner pill.
+    let removed = false;
+    if (item.category === "batch_handoff_ready") {
+      cardsMap.delete(item.id);
+      copiedHandoffIds.delete(item.id);
+      pushedAwayIds.delete(item.id);
+      removed = true;
+    } else {
+      pushedAwayIds.add(item.id);
+    }
+
+    if (cardsMap.size === 0) {
+      mode = "hidden";
+    } else {
+      mode = "pill";
+    }
+    notify();
+    return { removed, item, state: snapshot() };
+  }
+
+  function expandFromPill() {
+    if (cardsMap.size === 0) {
+      mode = "hidden";
+    } else {
+      mode = "card";
+    }
+    notify();
+    return snapshot();
+  }
+
+  function selectIndex(idx) {
+    const items = getOrderedItems();
+    if (items.length === 0) return snapshot();
+    activeIndex = ((Math.floor(Number(idx) || 0) % items.length) + items.length) % items.length;
+    notify();
+    return snapshot();
+  }
+
+  return {
+    setClassifier,
+    setTheme,
+    setQuietWindow,
+    ingestEvent,
+    syncFromSnapshots,
+    markCopied,
+    removeCard,
+    pushAway,
+    expandFromPill,
+    selectIndex,
+    getState: snapshot,
+  };
+}
+
+/**
+ * Full Electron Decision/Handoff Island Window & Core SSE Lifecycle Manager.
+ */
+export function createDecisionIslandManager(deps = {}) {
+  const {
+    BrowserWindow: BrowserWindowCtor,
+    clipboard,
+    ipcMain,
+    nativeTheme,
+    screen,
+    coreManager,
+    openMainWindow,
+    resourcesPath = "",
+    disabled = false,
+  } = deps;
+
+  const htmlPath = deps.htmlPath || join(SRC_DIR, "decision-island.html");
+  const preloadPath = deps.preloadPath || join(SRC_DIR, "decision-island-preload.mjs");
+
+  let win = null;
+  let sseReq = null;
+  let sseRes = null;
+  let reconnectTimer = null;
+  let reconnectAttempt = 0;
+  let disposed = false;
+  let started = false;
+  let ipcRegistered = false;
+  let measuredCardHeight = ISLAND_CARD_DEFAULT_HEIGHT;
+  let lastAppliedMode = "hidden";
+
+  const getTheme = () => (nativeTheme?.shouldUseDarkColors ? "dark" : "light");
+
+  const controller = createDecisionIslandController({
+    theme: getTheme(),
+    onChange: (state) => {
+      applyWindowState(state);
+    },
+  });
+
+  function pushStateToRenderer(state) {
+    if (!win || win.isDestroyed()) return;
+    try {
+      win.webContents.send("exo:island:state", state);
+    } catch { /* ignore */ }
+  }
+
+  function getWorkArea() {
+    try {
+      return screen?.getPrimaryDisplay?.()?.workArea || { x: 0, y: 0, width: 1280, height: 720 };
+    } catch {
+      return { x: 0, y: 0, width: 1280, height: 720 };
+    }
+  }
+
+  function ensureWindow() {
+    if (disabled || disposed || !BrowserWindowCtor) return null;
+    if (win && !win.isDestroyed()) return win;
+
+    const bounds = computeIslandBounds(getWorkArea(), "card", measuredCardHeight);
+    const created = new BrowserWindowCtor({
+      ...bounds,
+      frame: false,
+      transparent: true,
+      hasShadow: false,
+      resizable: false,
+      movable: false,
+      minimizable: false,
+      maximizable: false,
+      fullscreenable: false,
+      focusable: false, // Core invariant: NEVER steal user's keyboard focus
+      skipTaskbar: true,
+      alwaysOnTop: true,
+      show: false, // 0px completely hidden by default
+      title: "外骨骼递卡浮岛",
+      webPreferences: {
+        preload: preloadPath,
+        contextIsolation: true,
+        nodeIntegration: false,
+        sandbox: false,
+      },
+    });
+
+    win = created;
+    try { created.setAlwaysOnTop(true, "floating"); } catch { /* ignore */ }
+    try { created.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true }); } catch { /* ignore */ }
+
+    created.on("closed", () => {
+      if (win === created) win = null;
+    });
+
+    created.webContents.once("did-finish-load", () => {
+      if (disposed || created.isDestroyed()) return;
+      const st = controller.getState();
+      pushStateToRenderer(st);
+      if (st.mode !== "hidden" && !created.isVisible()) {
+        created.setBounds(computeIslandBounds(getWorkArea(), st.mode, measuredCardHeight));
+        created.showInactive();
+      }
+    });
+
+    void created.loadFile(htmlPath);
+    return created;
+  }
+
+  function applyWindowState(state) {
+    if (disabled || disposed) return;
+    if (state.mode === "hidden" || state.count === 0) {
+      lastAppliedMode = "hidden";
+      if (win && !win.isDestroyed()) {
+        pushStateToRenderer(state);
+        if (win.isVisible()) win.hide();
+      }
+      return;
+    }
+
+    const targetWin = ensureWindow();
+    if (!targetWin || targetWin.isDestroyed()) return;
+
+    const bounds = computeIslandBounds(getWorkArea(), state.mode, measuredCardHeight);
+    try {
+      targetWin.setBounds(bounds);
+    } catch { /* ignore */ }
+
+    pushStateToRenderer(state);
+    if (!targetWin.isVisible() || lastAppliedMode !== state.mode) {
+      try {
+        targetWin.setAlwaysOnTop(true, "floating");
+        targetWin.showInactive();
+      } catch { /* ignore */ }
+    }
+    lastAppliedMode = state.mode;
+  }
+
+  async function syncInitialSnapshots() {
+    if (disposed || !coreManager?.getCoreOrigin?.()) return;
+    const [overviewRes, wdRes, polRes, readyRes] = await Promise.all([
+      coreManager.fetchCoreJson("/api/exoskeleton/workspaces/overview", { timeoutMs: 3500 }).catch(() => null),
+      coreManager.fetchCoreJson("/api/exoskeleton/watchdog/status", { timeoutMs: 3500 }).catch(() => null),
+      coreManager.fetchCoreJson("/api/exoskeleton/policies", { timeoutMs: 3500 }).catch(() => null),
+      coreManager.fetchCoreJson("/api/exoskeleton/handoff/ready", { timeoutMs: 3000 }).catch(() => null),
+    ]);
+    if (disposed) return;
+
+    if (polRes?.ok && polRes.data?.quietWindow) {
+      controller.setQuietWindow(polRes.data.quietWindow);
+    }
+    controller.syncFromSnapshots({
+      overview: overviewRes?.ok ? overviewRes.data : null,
+      watchdog: wdRes?.ok ? wdRes.data : null,
+      readyItems: readyRes?.ok && Array.isArray(readyRes.data?.items) ? readyRes.data.items : [],
+    });
+  }
+
+  function scheduleSseReconnect() {
+    if (disposed || disabled) return;
+    if (reconnectTimer) clearTimeout(reconnectTimer);
+    const delayMs = Math.min(15_000, 1500 * Math.pow(2, Math.min(4, reconnectAttempt)));
+    reconnectAttempt += 1;
+    reconnectTimer = setTimeout(() => {
+      reconnectTimer = null;
+      connectSseStream();
+    }, delayMs);
+    reconnectTimer.unref?.();
+  }
+
+  function closeSseConnection(targetReq = sseReq, targetRes = sseRes) {
+    if (targetRes) {
+      try { targetRes.removeAllListeners(); } catch { /* ignore */ }
+      try { targetRes.destroy(); } catch { /* ignore */ }
+      if (sseRes === targetRes) sseRes = null;
+    }
+    if (targetReq) {
+      try { targetReq.removeAllListeners(); } catch { /* ignore */ }
+      try { targetReq.destroy(); } catch { /* ignore */ }
+      if (sseReq === targetReq) sseReq = null;
+    }
+  }
+
+  function connectSseStream() {
+    if (disposed || disabled) return;
+    const origin = coreManager?.getCoreOrigin?.() || "";
+    if (!origin) {
+      scheduleSseReconnect();
+      return;
+    }
+
+    closeSseConnection();
+
+    let parsedUrl;
+    try {
+      parsedUrl = new URL("/api/workbench-v2/events", origin);
+    } catch {
+      return;
+    }
+
+    const parser = createSseParser((eventName, payload) => {
+      if (disposed) return;
+      if (eventName === "policy.updated") {
+        void coreManager.fetchCoreJson("/api/exoskeleton/policies", { timeoutMs: 3000 })
+          .then((r) => {
+            if (!disposed && r?.ok && r.data?.quietWindow) {
+              controller.setQuietWindow(r.data.quietWindow);
+            }
+          })
+          .catch(() => {});
+        return;
+      }
+      controller.ingestEvent({ event: eventName, payload });
+    });
+
+    const req = http.request(
+      {
+        hostname: parsedUrl.hostname,
+        port: Number(parsedUrl.port) || 80,
+        path: `${parsedUrl.pathname}${parsedUrl.search}`,
+        method: "GET",
+        headers: {
+          accept: "text/event-stream",
+          "cache-control": "no-cache",
+        },
+      },
+      (res) => {
+        if (disposed || sseReq !== req) {
+          closeSseConnection(req, res);
+          return;
+        }
+        sseRes = res;
+        if ((res.statusCode || 0) !== 200) {
+          res.resume();
+          closeSseConnection(req, res);
+          scheduleSseReconnect();
+          return;
+        }
+        reconnectAttempt = 0;
+        res.setEncoding("utf8");
+        let dropped = false;
+        const onDrop = () => {
+          if (dropped) return;
+          dropped = true;
+          const isCurrent = sseReq === req || sseRes === res;
+          closeSseConnection(req, res);
+          if (isCurrent && !disposed && !disabled) scheduleSseReconnect();
+        };
+        res.on("data", (chunk) => parser.push(chunk));
+        res.on("end", onDrop);
+        res.on("error", onDrop);
+        res.on("close", onDrop);
+      },
+    );
+
+    req.on("error", () => {
+      const isCurrent = sseReq === req;
+      closeSseConnection(req, sseRes);
+      if (isCurrent && !disposed && !disabled) scheduleSseReconnect();
+    });
+    sseReq = req;
+    req.end();
+  }
+
+  async function handleChooseOption(payload = {}) {
+    const cardId = String(payload.cardId || "");
+    const subkind = String(payload.subkind || "question");
+    const choice = String(payload.choice || "").trim();
+    const workspaceDir = String(payload.workspaceDir || "").trim();
+    if (!choice) return { ok: false, error: "未选择处理方案" };
+
+    try {
+      if (subkind === "memory_proposal" && payload.proposalId) {
+        const isReject = /忽略|拒绝|取消/.test(choice);
+        const r = await coreManager.fetchCoreJson("/api/exoskeleton/memory/proposals/decide", {
+          method: "POST",
+          body: {
+            proposalId: String(payload.proposalId),
+            decision: isReject ? "reject" : "approve",
+            actor: "human:desktop-island",
+            confirmed: true,
+          },
+          timeoutMs: 5000,
+        });
+        if (!r?.ok || r.data?.ok === false) {
+          return { ok: false, error: r?.data?.error || "记忆确认提交失败" };
+        }
+        controller.removeCard(cardId);
+        return { ok: true };
+      }
+
+      if (subkind === "watchdog_rescue" && payload.watchId) {
+        if (/不追踪|取消|忽略/.test(choice)) {
+          const r = await coreManager.fetchCoreJson("/api/exoskeleton/watchdog/untrack", {
+            method: "POST",
+            body: { watchId: String(payload.watchId) },
+            timeoutMs: 5000,
+          });
+          if (!r?.ok || r.data?.ok === false) {
+            return { ok: false, error: r?.data?.error || "取消追踪失败" };
+          }
+          controller.removeCard(cardId);
+          return { ok: true };
+        }
+        const r = await coreManager.fetchCoreJson("/api/exoskeleton/watchdog/scan", {
+          method: "POST",
+          body: { ...(workspaceDir ? { workspaceDir } : {}) },
+          timeoutMs: 6000,
+        });
+        if (!r?.ok) return { ok: false, error: r?.data?.error || "未能触发重新检查" };
+        controller.pushAway(cardId);
+        return { ok: true };
+      }
+
+      const questionId = String(payload.questionId || payload.compareId || cardId.replace(/^[a-z]+:/, "")).trim();
+      const r = await coreManager.fetchCoreJson("/api/exoskeleton/mobile/approve", {
+        method: "POST",
+        body: {
+          questionId,
+          choice,
+          ...(workspaceDir ? { workspaceDir } : {}),
+          actor: "human:desktop-island",
+        },
+        timeoutMs: 6000,
+      });
+      const data = r?.data && typeof r.data === "object" ? r.data : {};
+      const statusStr = String(data.status || "").trim().toLowerCase();
+      const hasFailureStatus = NON_RESOLVED_STATUSES.has(statusStr);
+      const explicitlyConfirmed = (
+        data.resolved === true
+        || data.matched === true
+        || EXPLICIT_RESOLVED_STATUSES.has(statusStr)
+      );
+      if (
+        !r?.ok
+        || data.ok === false
+        || data.conflict === true
+        || data.versionChanged === true
+        || data.resolved === false
+        || data.matched === false
+        || hasFailureStatus
+        || !explicitlyConfirmed
+      ) {
+        return {
+          ok: false,
+          status: statusStr || (r?.status === 404 ? "not_found" : (r?.status === 409 ? "conflict" : "error")),
+          httpStatus: r?.status || 0,
+          matched: data.matched === true,
+          resolved: false,
+          error: data.message || data.error || "裁决未被权威核心确认，待决卡片已保留",
+        };
+      }
+      controller.removeCard(cardId);
+      return { ok: true, status: statusStr || "applied", resolved: true, matched: true, data };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : "连接本机外骨骼核心失败" };
+    }
+  }
+
+  async function handleCopyHandoffPack(payload = {}) {
+    const workspaceDir = String(payload.workspaceDir || "").trim();
+    const projectName = String(payload.projectName || "").trim();
+    const query = workspaceDir ? `?workspaceDir=${encodeURIComponent(workspaceDir)}` : "";
+
+    try {
+      const r = await coreManager.fetchCoreJson(`/api/exoskeleton/handoff/pack${query}`, { timeoutMs: 6000 });
+      let copyText = "";
+      if (r?.ok && r.data?.ok !== false && typeof (r.data?.copyText || r.data?.pack?.copyText) === "string") {
+        copyText = String(r.data.copyText || r.data.pack.copyText);
+      } else {
+        // Graceful fallback if core daemon has not mounted handoff-pack routes yet
+        const resumeRes = await coreManager.fetchCoreJson(`/api/exoskeleton/project/resume${query}`, { timeoutMs: 4000 }).catch(() => null);
+        const curCard = controller.getState().items.find((x) => x.id === payload.cardId);
+        const lines = [`# 改动交接摘要 · ${projectName || curCard?.projectName || "当前项目"}`];
+        if (curCard?.statusLine) lines.push(`状态：${curCard.statusLine}`);
+        if (Array.isArray(curCard?.summaryLines)) {
+          for (const s of curCard.summaryLines) lines.push(`- ${s}`);
+        }
+        if (resumeRes?.ok && resumeRes.data?.goal) {
+          lines.push(`项目目标：${resumeRes.data.goal}`);
+        }
+        copyText = lines.join("\n");
+      }
+
+      if (!copyText.trim()) {
+        return { ok: false, error: "当前无可复制的改动包内容" };
+      }
+      clipboard?.writeText?.(copyText);
+      controller.markCopied(payload.cardId);
+      return { ok: true, chars: copyText.length };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : "生成改动包失败" };
+    }
+  }
+
+  async function handleOpenWorkspace(payload = {}) {
+    const workspaceDir = String(payload.workspaceDir || "").trim();
+    if (workspaceDir && coreManager?.fetchCoreJson) {
+      await coreManager.fetchCoreJson("/api/workbench-v2/workspaces/active", {
+        method: "POST",
+        body: { workspaceDir },
+        timeoutMs: 3000,
+      }).catch(() => {});
+    }
+    if (typeof openMainWindow === "function") {
+      openMainWindow();
+    }
+    if (payload.cardId) {
+      const cur = controller.getState();
+      if (cur.count > 0 && cur.mode === "card") {
+        // Collapse gently to pill so main window stays unobstructed
+        controller.pushAway(payload.cardId);
+      }
+    }
+    return { ok: true };
+  }
+
+  async function handlePushAway(payload = {}) {
+    const res = controller.pushAway(payload.cardId);
+    if (res.removed && res.item?.handoffId && coreManager?.fetchCoreJson) {
+      void coreManager.fetchCoreJson("/api/exoskeleton/handoff/ack-ready", {
+        method: "POST",
+        body: { handoffId: res.item.handoffId },
+        timeoutMs: 2500,
+      }).catch(() => {});
+    }
+    return { ok: true, mode: res.state.mode, remaining: res.state.count };
+  }
+
+  function registerIpc() {
+    if (ipcRegistered || !ipcMain) return;
+    ipcRegistered = true;
+
+    ipcMain.handle("exo:island:get-state", () => controller.getState());
+    ipcMain.handle("exo:island:choose", (_ev, payload) => handleChooseOption(payload));
+    ipcMain.handle("exo:island:copy-pack", (_ev, payload) => handleCopyHandoffPack(payload));
+    ipcMain.handle("exo:island:open", (_ev, payload) => handleOpenWorkspace(payload));
+    ipcMain.handle("exo:island:push-away", (_ev, payload) => handlePushAway(payload));
+    ipcMain.handle("exo:island:expand", () => {
+      const st = controller.expandFromPill();
+      return { ok: true, mode: st.mode };
+    });
+    ipcMain.handle("exo:island:select", (_ev, idx) => {
+      const st = controller.selectIndex(idx);
+      return { ok: true, activeIndex: st.activeIndex };
+    });
+    ipcMain.on("exo:island:resize", (_ev, heightPx) => {
+      const nextH = Math.max(
+        ISLAND_CARD_MIN_HEIGHT,
+        Math.min(ISLAND_CARD_MAX_HEIGHT, Math.round(Number(heightPx) || ISLAND_CARD_DEFAULT_HEIGHT)),
+      );
+      if (Math.abs(nextH - measuredCardHeight) < 3) return;
+      measuredCardHeight = nextH;
+      const st = controller.getState();
+      if (st.mode === "card" && win && !win.isDestroyed()) {
+        try {
+          win.setBounds(computeIslandBounds(getWorkArea(), "card", measuredCardHeight));
+        } catch { /* ignore */ }
+      }
+    });
+  }
+
+  function unregisterIpc() {
+    if (!ipcRegistered || !ipcMain) return;
+    ipcRegistered = false;
+    for (const ch of [
+      "exo:island:get-state",
+      "exo:island:choose",
+      "exo:island:copy-pack",
+      "exo:island:open",
+      "exo:island:push-away",
+      "exo:island:expand",
+      "exo:island:select",
+    ]) {
+      try { ipcMain.removeHandler(ch); } catch { /* ignore */ }
+    }
+    try { ipcMain.removeAllListeners("exo:island:resize"); } catch { /* ignore */ }
+  }
+
+  async function start() {
+    if (started || disposed) return;
+    started = true;
+    registerIpc();
+    const loaded = await loadHandoffClassifier(resourcesPath);
+    if (disposed) return;
+    controller.setClassifier(loaded.classifyPushCandidate, loaded.isResolutionEvent);
+    if (disabled) return;
+    await syncInitialSnapshots();
+    connectSseStream();
+  }
+
+  function updateTheme(nextTheme) {
+    controller.setTheme(nextTheme || getTheme());
+  }
+
+  function reposition() {
+    const st = controller.getState();
+    if (st.mode === "hidden" || !win || win.isDestroyed() || !win.isVisible()) return;
+    try {
+      win.setBounds(computeIslandBounds(getWorkArea(), st.mode, measuredCardHeight));
+    } catch { /* ignore */ }
+  }
+
+  function dispose() {
+    disposed = true;
+    if (reconnectTimer) {
+      clearTimeout(reconnectTimer);
+      reconnectTimer = null;
+    }
+    closeSseConnection();
+    unregisterIpc();
+    if (win && !win.isDestroyed()) {
+      try { win.destroy(); } catch { /* ignore */ }
+    }
+    win = null;
+  }
+
+  return {
+    start,
+    updateTheme,
+    reposition,
+    syncInitialSnapshots,
+    ingestEvent: (ev) => controller.ingestEvent(ev),
+    getState: () => controller.getState(),
+    isActive: () => started && !disabled && !disposed,
+    dispose,
+  };
+}

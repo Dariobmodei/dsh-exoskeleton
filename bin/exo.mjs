@@ -14,11 +14,12 @@ function parseArgs(argv) {
   for (let i = 0; i < argv.length; i += 1) {
     const t = argv[i];
     if (t === "-h" || t === "--help") { flags.help = true; continue; }
-    if (t === "--json" || t === "--dry-run" || t === "--idempotent") { flags[t.slice(2)] = true; continue; }
+    if (t === "--json" || t === "--dry-run" || t === "--idempotent" || t === "--read-only" || t === "--send-once") { flags[t.slice(2)] = true; continue; }
     if (t.startsWith("--")) {
       const eq = t.indexOf("=");
       if (eq >= 0) flags[t.slice(2, eq)] = t.slice(eq + 1);
-      else if (argv[i + 1] !== undefined) flags[t.slice(2)] = argv[++i];
+      else if (argv[i + 1] !== undefined && !argv[i + 1].startsWith("--")) flags[t.slice(2)] = argv[++i];
+      else if (pos[0] === "usb" || ["--project", "--ticket", "--device-port"].includes(t)) throw new Error(t + " 缺少参数。");
       continue;
     }
     pos.push(t);
@@ -73,6 +74,8 @@ async function discoverDaemon(flags) {
 function printHelp() {
   console.log([
     "用法：exo <命令> [参数] [--json] [--runtime-file <路径>]",
+    "  exo usb [--seconds 900] [--device-port 8955] [--read-only]  临时连接已配对的 USB 手机，Ctrl+C 断开。只读模式只查连接和助手列表",
+    "  exo usb --project <绝对目录> --ticket T-0001 [--device-port 8955] [--send-once]  手机跟进原会话，默认只读。允许发一封会请求插入原会话并触发反重力订阅。",
     "  exo status                      查看本机外骨骼中枢与在线宿主状态",
     "  exo memory search <关键词>      在本地三轨记忆中检索线索卡",
     "  exo memory tree                 查看本地记忆目录树",
@@ -89,6 +92,25 @@ async function main() {
   const { origin, apiBase, health } = await discoverDaemon(flags);
   const [cmd, sub, ...rest] = pos;
 
+  if (cmd === "usb") {
+    const { runMobileUsb, usbOptions } = await import("../daemon/mobile-usb.mjs");
+    if (sub) throw new Error("请用 exo usb --help 核对参数。");
+    const opts = usbOptions(flags);
+    const readOnly = opts.readOnly;
+    const project = opts.workspaceDir ? await (await import("../daemon/usb-project.mjs"))
+      .createUsbProject({ origin, workspaceDir: opts.workspaceDir, ticketId: opts.ticketId, sendOnce: opts.sendOnce }) : null;
+    if (opts.workspaceDir && typeof project !== "function") throw new Error("未能加载指定项目，请核对工单。");
+    const entry = project ? "跟进项目" : "只测 USB";
+    const scope = project ? (opts.ticketId + (readOnly ? " · 只读" : " · 可发一封，触发反重力订阅")) : "";
+    const stats = await runMobileUsb({
+      origin, ...opts, project,
+      started: port => { if (!flags.json) console.log("临时 USB 连接已就绪，手机端口 " + port + "。" + scope + "\n在 ShellMind 的“我的电脑”点“" + entry + "”。Ctrl+C 可断开。"); },
+    });
+    const connected = stats.verified > 0 || stats.streams > 0;
+    out({ ok: connected, readOnly, ...stats }, connected ? "已确认手机通过身份验证，本次 USB 通道已关闭。"
+      : stats.rejected ? "手机配对校验未通过，本次通道已关闭。" : "本次通道已关闭，未收到 ShellMind 的连接确认。");
+    return;
+  }
   if (cmd === "status") {
     const [caps, mob] = await Promise.all([requestJson(`${apiBase}/capabilities`), requestJson(`${origin}/api/exoskeleton/mobile/status`).catch(() => ({}))]);
     const shells = (caps.connectedShells || []).map((s) => `${s.hostName || s.hostId}(${s.callable ? "可直连" : "在线"})`).join("、") || "无";

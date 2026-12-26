@@ -1,0 +1,814 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light" data-exo-slot="stage_tab">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>空间任务与遥测随行板 · Exoskeleton 微扩展模板</title>
+  <style>
+    /*
+     * 独立浏览器预览兜底变量：
+     * 挂载进外骨骼后，宿主会在 <head> 顶部自动注入完全同名的 --exo-* 变量并实时响应亮/暗主题切换。
+     */
+    :root,
+    html[data-theme="light"] {
+      color-scheme: light;
+      --exo-bg: #F7F7F5;
+      --exo-bg-sidebar: #F2F1EC;
+      --exo-bg-surface: #FFFFFF;
+      --exo-bg-subtle: #EFECE6;
+      --exo-bg-hover: #F2F1EC;
+      --exo-border: #E5E4DF;
+      --exo-border-strong: #D4D2C9;
+      --exo-accent: #1F6F5B;
+      --exo-accent-hover: #185A4A;
+      --exo-accent-soft: rgba(31, 111, 91, 0.10);
+      --exo-accent-border: rgba(31, 111, 91, 0.26);
+      --exo-ink: #1E201E;
+      --exo-ink-secondary: #5A5C58;
+      --exo-ink-muted: #767872;
+      --exo-ink-inverse: #FFFFFF;
+      --exo-ok: #1F6F5B;
+      --exo-ok-soft: rgba(31, 111, 91, 0.10);
+      --exo-amber: #D97706;
+      --exo-amber-soft: rgba(217, 119, 6, 0.12);
+      --exo-alert: #D9463E;
+      --exo-alert-soft: rgba(217, 70, 62, 0.10);
+      --exo-radius-xs: 6px;
+      --exo-radius-sm: 8px;
+      --exo-radius-md: 12px;
+      --exo-radius-lg: 16px;
+      --exo-radius-pill: 9999px;
+      --exo-shadow-sm: 0 1px 2px rgba(30, 32, 30, 0.05), 0 4px 12px rgba(30, 32, 30, 0.04);
+      --exo-font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI Variable Text", "Segoe UI", "PingFang SC", "Microsoft YaHei UI", ui-sans-serif, system-ui, sans-serif;
+      --exo-font-mono: ui-monospace, "Cascadia Mono", Consolas, Menlo, monospace;
+    }
+
+    html[data-theme="dark"] {
+      color-scheme: dark;
+      --exo-bg: #141716;
+      --exo-bg-sidebar: #1A1E1C;
+      --exo-bg-surface: #1E2321;
+      --exo-bg-subtle: #252B28;
+      --exo-bg-hover: #29302D;
+      --exo-border: #2D3532;
+      --exo-border-strong: #3E4844;
+      --exo-accent: #38A389;
+      --exo-accent-hover: #47B89D;
+      --exo-accent-soft: rgba(56, 163, 137, 0.16);
+      --exo-accent-border: rgba(56, 163, 137, 0.34);
+      --exo-ink: #EDF0EE;
+      --exo-ink-secondary: #A9B2AE;
+      --exo-ink-muted: #7E8883;
+      --exo-ink-inverse: #141716;
+      --exo-ok: #38A389;
+      --exo-ok-soft: rgba(56, 163, 137, 0.16);
+      --exo-amber: #F0A23A;
+      --exo-amber-soft: rgba(240, 162, 58, 0.16);
+      --exo-alert: #EF6B63;
+      --exo-alert-soft: rgba(239, 107, 99, 0.16);
+      --exo-shadow-sm: 0 1px 3px rgba(0, 0, 0, 0.32), 0 4px 12px rgba(0, 0, 0, 0.24);
+    }
+
+    * { box-sizing: border-box; }
+
+    html, body {
+      margin: 0;
+      padding: 0;
+      background: var(--exo-bg);
+      color: var(--exo-ink);
+      font-family: var(--exo-font-sans);
+      font-size: 14px;
+      line-height: 1.5;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    .app {
+      max-width: 960px;
+      margin: 0 auto;
+      padding: 18px 20px 24px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+
+    .header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding-bottom: 12px;
+      border-bottom: 1px solid var(--exo-border);
+    }
+
+    .title-group {
+      min-width: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+    }
+
+    .title-row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .title {
+      margin: 0;
+      font-size: 16px;
+      font-weight: 600;
+      letter-spacing: -0.01em;
+    }
+
+    .slot-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 2px 8px;
+      border-radius: var(--exo-radius-pill);
+      background: var(--exo-accent-soft);
+      border: 1px solid var(--exo-accent-border);
+      color: var(--exo-accent);
+      font-size: 12px;
+      font-weight: 500;
+    }
+
+    .ws-meta {
+      font-size: 12px;
+      color: var(--exo-ink-muted);
+      font-family: var(--exo-font-mono);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      max-width: 520px;
+    }
+
+    .toolbar {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .segmented {
+      display: inline-flex;
+      padding: 3px;
+      border-radius: var(--exo-radius-sm);
+      background: var(--exo-bg-sidebar);
+      border: 1px solid var(--exo-border);
+      gap: 2px;
+    }
+
+    .seg-btn {
+      appearance: none;
+      border: 0;
+      background: transparent;
+      color: var(--exo-ink-secondary);
+      padding: 6px 12px;
+      border-radius: var(--exo-radius-xs);
+      font-size: 13px;
+      font-weight: 500;
+      cursor: pointer;
+      transition: background 140ms ease, color 140ms ease;
+    }
+
+    .seg-btn:hover { color: var(--exo-ink); }
+
+    .seg-btn[aria-selected="true"] {
+      background: var(--exo-bg-surface);
+      color: var(--exo-accent);
+      box-shadow: var(--exo-shadow-sm);
+    }
+
+    .btn {
+      appearance: none;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      min-height: 36px;
+      padding: 6px 12px;
+      border-radius: var(--exo-radius-sm);
+      border: 1px solid var(--exo-border-strong);
+      background: var(--exo-bg-surface);
+      color: var(--exo-ink);
+      font-size: 13px;
+      font-weight: 500;
+      cursor: pointer;
+      transition: background 140ms ease, border-color 140ms ease, transform 100ms ease;
+    }
+
+    .btn:hover { background: var(--exo-bg-hover); }
+    .btn:active { transform: translateY(0.5px); }
+
+    .btn-primary {
+      background: var(--exo-accent);
+      border-color: var(--exo-accent);
+      color: var(--exo-ink-inverse);
+    }
+
+    .btn-primary:hover {
+      background: var(--exo-accent-hover);
+      border-color: var(--exo-accent-hover);
+    }
+
+    .btn-ghost {
+      border-color: transparent;
+      background: var(--exo-bg-subtle);
+      color: var(--exo-ink-secondary);
+    }
+
+    .btn-ghost:hover {
+      background: var(--exo-bg-hover);
+      color: var(--exo-ink);
+    }
+
+    .panel {
+      display: none;
+      flex-direction: column;
+      gap: 12px;
+    }
+
+    .panel.active { display: flex; }
+
+    .card {
+      background: var(--exo-bg-surface);
+      border: 1px solid var(--exo-border);
+      border-radius: var(--exo-radius-md);
+      padding: 14px 16px;
+      box-shadow: var(--exo-shadow-sm);
+    }
+
+    .card-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 10px;
+    }
+
+    .card-title {
+      margin: 0;
+      font-size: 14px;
+      font-weight: 600;
+    }
+
+    .muted { color: var(--exo-ink-muted); font-size: 12px; }
+
+    /* 任务态样式 */
+    .quick-add {
+      display: flex;
+      gap: 8px;
+    }
+
+    .input {
+      flex: 1;
+      min-width: 0;
+      min-height: 36px;
+      padding: 6px 10px;
+      border-radius: var(--exo-radius-sm);
+      border: 1px solid var(--exo-border-strong);
+      background: var(--exo-bg);
+      color: var(--exo-ink);
+      font-size: 13px;
+      font-family: inherit;
+    }
+
+    .input:focus {
+      outline: none;
+      border-color: var(--exo-accent);
+      box-shadow: 0 0 0 3px var(--exo-accent-soft);
+    }
+
+    .task-list {
+      list-style: none;
+      margin: 0;
+      padding: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .task-item {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 10px 12px;
+      border-radius: var(--exo-radius-sm);
+      border: 1px solid var(--exo-border);
+      background: var(--exo-bg);
+    }
+
+    .task-main {
+      display: flex;
+      align-items: flex-start;
+      gap: 10px;
+      min-width: 0;
+      flex: 1;
+    }
+
+    .task-check {
+      margin-top: 3px;
+      width: 16px;
+      height: 16px;
+      accent-color: var(--exo-accent);
+      cursor: pointer;
+      flex-shrink: 0;
+    }
+
+    .task-body { min-width: 0; flex: 1; }
+
+    .task-title {
+      font-size: 14px;
+      font-weight: 500;
+      word-break: break-word;
+    }
+
+    .task-item.done .task-title {
+      text-decoration: line-through;
+      color: var(--exo-ink-muted);
+    }
+
+    .task-tags {
+      margin-top: 4px;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      align-items: center;
+    }
+
+    .chip {
+      display: inline-flex;
+      align-items: center;
+      padding: 1px 7px;
+      border-radius: var(--exo-radius-pill);
+      font-size: 11px;
+      font-weight: 500;
+      background: var(--exo-bg-subtle);
+      color: var(--exo-ink-secondary);
+    }
+
+    .chip-ok { background: var(--exo-ok-soft); color: var(--exo-ok); }
+    .chip-amber { background: var(--exo-amber-soft); color: var(--exo-amber); }
+    .chip-alert { background: var(--exo-alert-soft); color: var(--exo-alert); }
+
+    /* 遥测态样式 */
+    .metrics-grid {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 10px;
+    }
+
+    .metric-box {
+      padding: 12px;
+      border-radius: var(--exo-radius-sm);
+      border: 1px solid var(--exo-border);
+      background: var(--exo-bg);
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+
+    .metric-label { font-size: 12px; color: var(--exo-ink-secondary); }
+    .metric-value {
+      font-size: 20px;
+      font-weight: 600;
+      font-family: var(--exo-font-mono);
+      letter-spacing: -0.02em;
+    }
+    .metric-unit { font-size: 12px; font-weight: 400; color: var(--exo-ink-muted); margin-left: 3px; }
+
+    .spark-wrap {
+      width: 100%;
+      padding: 10px 12px;
+      border-radius: var(--exo-radius-sm);
+      border: 1px solid var(--exo-border);
+      background: var(--exo-bg);
+    }
+
+    .spark-svg {
+      display: block;
+      width: 100%;
+      height: 84px;
+    }
+
+    .actions-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      align-items: center;
+    }
+
+    .status-bar {
+      padding: 9px 12px;
+      border-radius: var(--exo-radius-sm);
+      background: var(--exo-bg-sidebar);
+      border: 1px solid var(--exo-border);
+      font-size: 12px;
+      color: var(--exo-ink-secondary);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .status-dot {
+      display: inline-block;
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: var(--exo-ok);
+      margin-right: 6px;
+      vertical-align: middle;
+    }
+
+    /* 320px 右侧随行卡紧凑模式 */
+    html[data-exo-slot="side_widget"] .app {
+      max-width: 100%;
+      padding: 12px;
+      gap: 10px;
+    }
+
+    html[data-exo-slot="side_widget"] .ws-meta { max-width: 260px; }
+
+    html[data-exo-slot="side_widget"] .metrics-grid {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+
+    html[data-exo-slot="side_widget"] .task-item {
+      flex-direction: column;
+      align-items: stretch;
+    }
+
+    /* 手机竖屏自适应（44px 触控友好、单列零溢出） */
+    @media (max-width: 480px) {
+      .app { padding: 12px 12px 24px; }
+      .header { flex-direction: column; align-items: stretch; }
+      .toolbar { justify-content: space-between; }
+      .segmented { width: 100%; }
+      .seg-btn { flex: 1; min-height: 44px; }
+      .btn, .input { min-height: 44px; font-size: 14px; }
+      .quick-add { flex-direction: column; }
+      .metrics-grid { grid-template-columns: 1fr; }
+      .task-item { flex-direction: column; align-items: stretch; }
+      .actions-row .btn { width: 100%; }
+    }
+  </style>
+</head>
+<body>
+  <main class="app">
+    <header class="header">
+      <div class="title-group">
+        <div class="title-row">
+          <h1 class="title">空间任务与遥测板</h1>
+          <span class="slot-badge" id="slotBadge">大屏平权标签</span>
+        </div>
+        <div class="ws-meta" id="wsMeta">当前空间：等待外骨骼主台同步</div>
+      </div>
+
+      <div class="toolbar">
+        <div class="segmented" role="tablist" aria-label="视图模式切换">
+          <button type="button" class="seg-btn" id="tabTasks" role="tab" aria-selected="true" data-mode="tasks">任务队列</button>
+          <button type="button" class="seg-btn" id="tabTelemetry" role="tab" aria-selected="false" data-mode="telemetry">实时遥测</button>
+        </div>
+        <button type="button" class="btn btn-ghost" id="themeToggleBtn" title="仅用于独立预览切换亮暗主题">切深色</button>
+      </div>
+    </header>
+
+    <!-- 模式一：任务队列 -->
+    <section class="panel active" id="panelTasks" role="tabpanel">
+      <div class="card">
+        <div class="card-head">
+          <h2 class="card-title">当前空间待办</h2>
+          <span class="muted" id="taskCount">共 3 项 · 2 项待处理</span>
+        </div>
+        <form class="quick-add" id="addTaskForm">
+          <input class="input" id="newTaskInput" type="text" maxlength="120" placeholder="添加一条本空间任务，例如：核对风扇 PWM 曲线">
+          <button type="submit" class="btn btn-primary">加入列表</button>
+        </form>
+      </div>
+
+      <div class="card">
+        <ul class="task-list" id="taskList"></ul>
+      </div>
+    </section>
+
+    <!-- 模式二：实时遥测 -->
+    <section class="panel" id="panelTelemetry" role="tabpanel">
+      <div class="card">
+        <div class="card-head">
+          <h2 class="card-title">设备与工作流实时指标</h2>
+          <span class="chip chip-ok" id="telemetryBadge">采样稳定</span>
+        </div>
+
+        <div class="metrics-grid">
+          <div class="metric-box">
+            <span class="metric-label">CO2 浓度</span>
+            <div class="metric-value"><span id="metricCo2">684</span><span class="metric-unit">ppm</span></div>
+          </div>
+          <div class="metric-box">
+            <span class="metric-label">单轮验证耗时</span>
+            <div class="metric-value"><span id="metricLatency">1.4</span><span class="metric-unit">s</span></div>
+          </div>
+          <div class="metric-box">
+            <span class="metric-label">风扇占空比</span>
+            <div class="metric-value"><span id="metricPwm">42</span><span class="metric-unit">%</span></div>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <h2 class="card-title">最近 10 帧趋势</h2>
+          <span class="muted" id="sampleStamp">刚刚更新</span>
+        </div>
+        <div class="spark-wrap">
+          <svg class="spark-svg" id="sparkSvg" viewBox="0 0 320 84" preserveAspectRatio="none" aria-label="遥测趋势图">
+            <polyline id="sparkLine" fill="none" stroke="var(--exo-accent)" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" points=""></polyline>
+          </svg>
+        </div>
+      </div>
+
+      <div class="actions-row">
+        <button type="button" class="btn" id="sampleBtn">采集新一帧</button>
+        <button type="button" class="btn btn-primary" id="askAiTelemetryBtn">把当前遥测发群里呼叫 AI 诊断</button>
+        <button type="button" class="btn" id="pushPhoneBtn">推送摘要到手机</button>
+      </div>
+    </section>
+
+    <footer class="status-bar" id="statusBar">
+      <span><span class="status-dot"></span><span id="statusText">已就绪</span></span>
+      <span class="muted" id="bridgeBadge">ExoskeletonBridge</span>
+    </footer>
+  </main>
+
+  <script>
+    (function () {
+      var bridge = window.ExoskeletonBridge || null;
+      var tasks = [
+        { id: "t1", title: "校对传感器零点漂移并在改动前留一次无损快照", owner: "Codex", state: "待处理", urgent: true, done: false },
+        { id: "t2", title: "对比两组滤波参数下的响应曲线", owner: "反重力", state: "进行中", urgent: false, done: false },
+        { id: "t3", title: "导出今日采样摘要 PDF 备查", owner: "外骨骼", state: "已完成", urgent: false, done: true }
+      ];
+      var samples = [580, 610, 625, 640, 675, 660, 695, 710, 690, 684];
+      var currentLatency = 1.4;
+      var currentPwm = 42;
+
+      var elSlotBadge = document.getElementById("slotBadge");
+      var elWsMeta = document.getElementById("wsMeta");
+      var elThemeToggle = document.getElementById("themeToggleBtn");
+      var elTaskList = document.getElementById("taskList");
+      var elTaskCount = document.getElementById("taskCount");
+      var elStatusText = document.getElementById("statusText");
+      var elBridgeBadge = document.getElementById("bridgeBadge");
+
+      function setStatus(msg) {
+        elStatusText.textContent = msg;
+      }
+
+      function syncHostMeta() {
+        var slot = (bridge && bridge.slot) || document.documentElement.getAttribute("data-exo-slot") || "stage_tab";
+        elSlotBadge.textContent = slot === "side_widget" ? "右侧随行卡" : "大屏平权标签";
+
+        var ws = bridge && typeof bridge.getWorkspace === "function" ? bridge.getWorkspace() : "";
+        var wsLeaf = "";
+        if (ws) {
+          var cleanParts = String(ws).replace(/[\\/]+$/, "").split(/[\\/]/).filter(Boolean);
+          wsLeaf = cleanParts.length > 0 ? cleanParts[cleanParts.length - 1] : ws;
+        }
+        elWsMeta.textContent = wsLeaf ? ("当前空间：" + wsLeaf) : "当前空间：全局空间（挂载到具体项目后自动绑定）";
+        if (ws) elWsMeta.title = ws;
+        else elWsMeta.removeAttribute("title");
+
+        var theme = (bridge && typeof bridge.getTheme === "function" ? bridge.getTheme() : document.documentElement.getAttribute("data-theme")) || "light";
+        elThemeToggle.textContent = theme === "dark" ? "切暖纸白" : "切深色";
+
+        elBridgeBadge.textContent = bridge ? ("ExoskeletonBridge v" + bridge.version) : "独立预览模式";
+      }
+
+      function renderTasks() {
+        var openCount = tasks.filter(function (t) { return !t.done; }).length;
+        elTaskCount.textContent = "共 " + tasks.length + " 项 · " + openCount + " 项待处理";
+        elTaskList.innerHTML = "";
+
+        tasks.forEach(function (task) {
+          var li = document.createElement("li");
+          li.className = "task-item" + (task.done ? " done" : "");
+
+          var main = document.createElement("div");
+          main.className = "task-main";
+
+          var cb = document.createElement("input");
+          cb.type = "checkbox";
+          cb.className = "task-check";
+          cb.checked = task.done;
+          cb.addEventListener("change", function () {
+            task.done = cb.checked;
+            task.state = task.done ? "已完成" : "待处理";
+            renderTasks();
+            setStatus("已更新任务「" + task.title + "」状态为" + task.state + "。");
+          });
+
+          var body = document.createElement("div");
+          body.className = "task-body";
+
+          var title = document.createElement("div");
+          title.className = "task-title";
+          title.textContent = task.title;
+
+          var tags = document.createElement("div");
+          tags.className = "task-tags";
+          var chipState = document.createElement("span");
+          chipState.className = "chip " + (task.done ? "chip-ok" : (task.urgent ? "chip-amber" : ""));
+          chipState.textContent = task.state;
+          var chipOwner = document.createElement("span");
+          chipOwner.className = "chip";
+          chipOwner.textContent = "协作：" + task.owner;
+          tags.appendChild(chipState);
+          tags.appendChild(chipOwner);
+
+          body.appendChild(title);
+          body.appendChild(tags);
+          main.appendChild(cb);
+          main.appendChild(body);
+
+          var askBtn = document.createElement("button");
+          askBtn.type = "button";
+          askBtn.className = "btn";
+          askBtn.textContent = "呼叫群内 AI";
+          askBtn.addEventListener("click", function () {
+            callAiWithTask(task);
+          });
+
+          li.appendChild(main);
+          li.appendChild(askBtn);
+          elTaskList.appendChild(li);
+        });
+      }
+
+      function renderTelemetry() {
+        var latest = samples[samples.length - 1];
+        document.getElementById("metricCo2").textContent = String(latest);
+        document.getElementById("metricLatency").textContent = currentLatency.toFixed(1);
+        document.getElementById("metricPwm").textContent = String(currentPwm);
+
+        var badge = document.getElementById("telemetryBadge");
+        if (latest >= 1000) {
+          badge.className = "chip chip-alert";
+          badge.textContent = "高于阈值";
+        } else if (latest >= 800) {
+          badge.className = "chip chip-amber";
+          badge.textContent = "接近预警";
+        } else {
+          badge.className = "chip chip-ok";
+          badge.textContent = "采样稳定";
+        }
+
+        var min = Math.min.apply(null, samples) - 40;
+        var max = Math.max.apply(null, samples) + 40;
+        var span = Math.max(1, max - min);
+        var pts = samples.map(function (v, idx) {
+          var x = (idx / Math.max(1, samples.length - 1)) * 312 + 4;
+          var y = 78 - ((v - min) / span) * 68;
+          return x.toFixed(1) + "," + y.toFixed(1);
+        }).join(" ");
+        document.getElementById("sparkLine").setAttribute("points", pts);
+        document.getElementById("sampleStamp").textContent = "更新于 " + new Date().toLocaleTimeString();
+      }
+
+      function callAiWithTask(task) {
+        if (!bridge || typeof bridge.sendChatCard !== "function") {
+          setStatus("独立预览模式：已模拟向群聊发送任务「" + task.title + "」，挂载进外骨骼后将直达群聊。");
+          return;
+        }
+        setStatus("正在通过 ExoskeletonBridge 向群聊发送任务卡片…");
+        bridge.sendChatCard({
+          mention: task.owner,
+          title: "微扩展任务呼叫：" + task.title,
+          summary: "请协助处理当前空间的这项任务并回复下一步方案。",
+          fields: [
+            { label: "任务状态", value: task.state },
+            { label: "目标伙伴", value: task.owner }
+          ]
+        }).then(function (res) {
+          if (res && res.ok) {
+            setStatus("已将任务卡片发送到当前空间群聊。");
+          } else if (res && res.standalone) {
+            setStatus("当前处于独立预览模式，挂载到外骨骼主台后可直接呼叫群内 AI。");
+          } else {
+            setStatus((res && res.error) ? ("发送未完成：" + res.error) : "已向主台提交发送请求。");
+          }
+        });
+      }
+
+      // 模式切换（任务队列 / 实时遥测）
+      var modeButtons = [document.getElementById("tabTasks"), document.getElementById("tabTelemetry")];
+      modeButtons.forEach(function (btn) {
+        btn.addEventListener("click", function () {
+          var mode = btn.getAttribute("data-mode");
+          modeButtons.forEach(function (b) {
+            b.setAttribute("aria-selected", b === btn ? "true" : "false");
+          });
+          document.getElementById("panelTasks").classList.toggle("active", mode === "tasks");
+          document.getElementById("panelTelemetry").classList.toggle("active", mode === "telemetry");
+        });
+      });
+
+      // 新增任务
+      document.getElementById("addTaskForm").addEventListener("submit", function (ev) {
+        ev.preventDefault();
+        var input = document.getElementById("newTaskInput");
+        var text = input.value.trim();
+        if (!text) return;
+        tasks.unshift({
+          id: "t-" + Date.now(),
+          title: text,
+          owner: "Codex",
+          state: "待处理",
+          urgent: false,
+          done: false
+        });
+        input.value = "";
+        renderTasks();
+        setStatus("已添加任务「" + text + "」。");
+      });
+
+      // 采集新一帧示例数据
+      document.getElementById("sampleBtn").addEventListener("click", function () {
+        var prev = samples[samples.length - 1];
+        var delta = Math.round((Math.random() - 0.38) * 140);
+        var nextVal = Math.max(420, Math.min(1380, prev + delta));
+        samples.push(nextVal);
+        if (samples.length > 10) samples.shift();
+        currentLatency = Math.max(0.6, Math.min(3.5, currentLatency + (Math.random() - 0.5) * 0.4));
+        currentPwm = nextVal >= 950 ? 85 : (nextVal >= 750 ? 60 : 42);
+        renderTelemetry();
+        setStatus("已采集新一帧样本：" + nextVal + " ppm（风扇 " + currentPwm + "%）。");
+      });
+
+      // 将遥测发群聊呼叫 AI
+      document.getElementById("askAiTelemetryBtn").addEventListener("click", function () {
+        var latest = samples[samples.length - 1];
+        var summary = "当前 CO2=" + latest + " ppm，验证耗时=" + currentLatency.toFixed(1) + "s，风扇占空比=" + currentPwm + "%。请结合最近趋势给出调优建议。";
+        if (!bridge || typeof bridge.sendChatMessage !== "function") {
+          setStatus("独立预览模式：已准备好群聊诊断文本，挂载到外骨骼后一键直发。");
+          return;
+        }
+        setStatus("正在向当前空间群聊发送遥测诊断请求…");
+        bridge.sendChatMessage({
+          mention: "Codex",
+          text: summary,
+          metadata: { source: "custom-space-widget-template", co2Ppm: latest, pwmPercent: currentPwm }
+        }).then(function (res) {
+          if (res && res.ok) setStatus("已将遥测数据发进群聊呼叫 AI 诊断。");
+          else if (res && res.standalone) setStatus("独立预览模式，挂载到外骨骼主台后可直发群聊。");
+          else setStatus((res && res.error) ? ("发送未完成：" + res.error) : "已通知主台转发群聊消息。");
+        });
+      });
+
+      // 一键推送摘要到手机 ShellMind
+      document.getElementById("pushPhoneBtn").addEventListener("click", function () {
+        if (!bridge || typeof bridge.pushFileToMobile !== "function") {
+          setStatus("独立预览模式：挂载进外骨骼并连接手机 ShellMind 后可一键推送文件。");
+          return;
+        }
+        setStatus("正在请求主台推送摘要文件到手机…");
+        bridge.pushFileToMobile({
+          filePath: "reports/telemetry-summary.pdf",
+          title: "空间遥测摘要报告",
+          mimeType: "application/pdf"
+        }).then(function (res) {
+          if (res && res.ok) setStatus("已向手机 ShellMind 发起文件推送。");
+          else if (res && res.standalone) setStatus("独立预览模式，挂载进外骨骼后可推送到手机。");
+          else setStatus((res && res.error) ? ("推送未完成：" + res.error) : "已向主台提交推送请求。");
+        });
+      });
+
+      // 独立预览亮暗主题切换
+      elThemeToggle.addEventListener("click", function () {
+        var cur = document.documentElement.getAttribute("data-theme") === "dark" ? "dark" : "light";
+        var next = cur === "dark" ? "light" : "dark";
+        if (bridge && typeof bridge.setLocalThemePreview === "function") {
+          bridge.setLocalThemePreview(next);
+        } else {
+          document.documentElement.setAttribute("data-theme", next);
+        }
+        syncHostMeta();
+      });
+
+      if (bridge) {
+        bridge.onThemeChange(function () { syncHostMeta(); });
+        bridge.onWorkspaceChange(function () { syncHostMeta(); });
+      }
+
+      syncHostMeta();
+      renderTasks();
+      renderTelemetry();
+    })();
+  </script>
+</body>
+</html>

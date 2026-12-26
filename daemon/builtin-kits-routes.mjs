@@ -64,14 +64,21 @@ function buildCatalog(pkgRoot) {
 
 function groupWordHits(rawHits) {
   if (!Array.isArray(rawHits) || rawHits.length === 0) return [];
-  const counts = new Map();
+  const entries = new Map();
   for (const h of rawHits) {
     const word = typeof h?.word === "string" ? h.word.trim() : "";
     if (!word) continue;
     const add = typeof h?.count === "number" && h.count > 0 ? h.count : 1;
-    counts.set(word, (counts.get(word) || 0) + add);
+    const suggestion = typeof h?.suggestion === "string" ? h.suggestion.trim() : "";
+    const prev = entries.get(word);
+    if (prev) {
+      prev.count += add;
+      if (!prev.suggestion && suggestion) prev.suggestion = suggestion;
+    } else {
+      entries.set(word, { word, count: add, ...(suggestion ? { suggestion } : {}) });
+    }
   }
-  return [...counts.entries()].map(([word, count]) => ({ word, count }));
+  return [...entries.values()];
 }
 
 function summarizeSlopReport(res) {
@@ -83,11 +90,11 @@ function summarizeSlopReport(res) {
   lines.push(`共检查 ${charCount} 字（${m.paragraphCount || 0} 段），发现 ${issueCount} 处明显 AI 味或排版毛病。`);
   const tier1 = groupWordHits(f.tier1SlopHits || f.tier1Hits);
   if (tier1.length > 0) {
-    lines.push(`高频套话：${tier1.map((h) => `「${h.word}」(${h.count}次)`).join("、")}`);
+    lines.push(`高频套话：${tier1.map((h) => `「${h.word}」(${h.count}次${h.suggestion ? `，建议：${h.suggestion}` : ""})`).join("；")}`);
   }
   const trans = groupWordHits(f.translationeseHits);
   if (trans.length > 0) {
-    lines.push(`翻译腔连接词：${trans.map((h) => `「${h.word}」(${h.count}次)`).join("、")}`);
+    lines.push(`翻译腔连接词：${trans.map((h) => `「${h.word}」(${h.count}次${h.suggestion ? `，建议：${h.suggestion}` : ""})`).join("；")}`);
   }
   const mech = Array.isArray(f.mechStarterHits) ? f.mechStarterHits : (Array.isArray(f.mechParaHits) ? f.mechParaHits : []);
   if (mech.length > 0) {
@@ -162,8 +169,8 @@ export function mountBuiltinKitsRoutes(webServer, opts = {}) {
           return;
         }
         const url = new URL(req.url || "/", "http://127.0.0.1");
-        const kitId = (url.searchParams.get("kit") || "").trim();
-        const docId = (url.searchParams.get("doc") || "").trim();
+        const kitId = (url.searchParams.get("kit") || url.searchParams.get("kitId") || "").trim();
+        const docId = (url.searchParams.get("doc") || url.searchParams.get("docId") || "").trim();
         const kit = buildCatalog(pkgRoot).find((k) => k.id === kitId);
         if (!kit) { sendJson(res, 404, { ok: false, error: "未找到对应内置教具" }); return; }
         const doc = docId ? kit.docs.find((d) => d.id === docId) : kit.docs[0];

@@ -8,7 +8,9 @@
  *
  * Pure Node ESM, zero external dependencies, strictly <= 340 LOC.
  */
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
+import { resolve } from "node:path";
+import { cleanStr as cleanStrShared } from "../core/shared-text-ws.mjs";
 
 const DEFAULT_MAX_HOPS = 4;
 const DEFAULT_DEDUP_WINDOW_MS = 5000;
@@ -18,7 +20,7 @@ const SILENT_RE = /^(?:SILENT|PASS|NOOP|静默|跳过)(?:[\s:：.,!！-].*)?$/i;
 export const WAR_ROOM_META = Object.freeze({
   id: "war-room",
   name: "免 @ 跨软件协作作战室",
-  summary: "热插拔跨宿主协作作战室：渠道防回声去重、先观摩后自动升档、线程旁路直通与四重防死循环烧钱阀。",
+  summary: "按席位与线程分流。普通模式只产生本机事件，实际跨端工作用 project-team.seat_plan 预览，seat_send 定向投递，seat_receipt 核对本人签收。",
   kind: "organ",
   enabled: true,
   status: "ready",
@@ -26,7 +28,7 @@ export const WAR_ROOM_META = Object.freeze({
   actions: ["create_room", "set_mode", "ingest_event", "subscribe_thread", "mark_seat_sleep", "wake_seat", "status", "stop_all"],
 });
 
-const cleanStr = (v, max = 120) => { const s = typeof v === "string" ? v.trim() : ""; return s.length > max ? s.slice(0, max) : s; };
+const cleanStr = (v, max = 120) => cleanStrShared(v, max);
 const shortHash = (text) => createHash("sha256").update(String(text || ""), "utf8").digest("hex").slice(0, 16);
 
 function normalizeScopeList(raw) {
@@ -111,19 +113,75 @@ export function createWarRoomOrgan(opts = {}) {
     pendingSuggestions: room.pendingSuggestions.slice(-10),
   });
 
-  function handleAction(actionRaw, args = {}) {
+  // These two methods are private to the project-team bridge. An ordinary
+  // auto-mode event never gets a transport, even if it carries fields named
+  // "confirmed", "actor" or "targetSessionId".
+  function prepareSeat(spec, expectedBinding = "") {
+    const {workspaceDir,roomId,seatId,targetHostId,targetSessionId,threadId,channel,requestedScope} = spec;
+    const abs = resolve(workspaceDir);
+    const key = (process.platform === "win32" ? abs.toLowerCase() : abs) + "\0" + roomId;
+    const gate = checkAllowed({readOnly:false});
+    if (!gate.allowed || stoppedAll) throw Error(gate.message || "作战室已停止，请先核对项目状态。");
+    if (!rooms.has(key) && !expectedBinding)
+      handleAction("create_room",{workspaceDir,roomId,seats:[seatId],coordinatorSeatId:seatId});
+    const room = rooms.get(key);
+    if (!room || room.paused) throw Error("作战室已暂停或重启，未发出。请核对原件再重新拟定分工。");
+    refreshExpiredSleeps(room,nowFn());
+    if (room.allowedChannels.length && !room.allowedChannels.includes(channel))
+      throw Error("所选渠道不在作战室允许范围。");
+    const sub = room.threads.get(threadId);
+    if (sub && (sub.assigneeHostId !== seatId || !isScopePermitted(requestedScope,sub.allowedScope).ok))
+      throw Error("席位或分工范围与线程订阅不一致。");
+    const seat = expectedBinding ? room.seats.get(seatId) : ensureSeat(room,seatId,targetHostId);
+    if (seat?.status !== "healthy") throw Error("原席位缺失或休眠，未改投。");
+    const address = JSON.stringify([targetHostId,targetSessionId]);
+    if (!expectedBinding && seat.boundTo !== address) {
+      seat.boundTo = address;
+      seat.binding = randomUUID();
+    }
+    const binding = createHash("sha256").update(JSON.stringify([
+      seat.binding, seat.boundTo, room.mode, sub || null, room.allowedChannels, room.maxHops
+    ])).digest("hex");
+    if (expectedBinding && (expectedBinding !== binding || seat.boundTo !== address))
+      throw Error("收件会话、订阅或模式已变化，旧计划未发出。请核对后重新拟定。");
+    return binding;
+  }
+
+  async function deliverSeat(spec,binding,deliver) {
+    prepareSeat(spec,binding);
+    const {workspaceDir,roomId,threadId,channel,senderId,seatId,message,planId,requestedScope} = spec;
+    const route = handleAction("ingest_event", {
+      workspaceDir,roomId,threadId,channel,senderId,eventId:planId,targetSeatId:seatId,
+      text:message, requestedScope, transport:"project_delivery",
+    }, projectAuthority);
+    if (!route?.readyForDelivery || route.targetSeatId !== seatId)
+      throw Error(route?.error || "作战室未放行本次投递，请核对原号和分工。" + (route?.reason || ""));
+    // Only the original project sender can supply this callback. A receipt
+    // is required before publishing a project-delivered event to observers.
+    const confirmed = await deliver();
+    if (!confirmed?.deliveryId || confirmed.targetSessionId !== spec.targetSessionId ||
+        confirmed.targetHostId !== spec.targetHostId) throw Error("未核对到原收件人和投递号。");
+    emitEvent("war_room.dispatched",{...route,workspaceDir,transport:"project_delivery",deliveryId:confirmed.deliveryId});
+    return confirmed;
+  }
+  const projectAuthority = Symbol("project-team");
+
+  function handleAction(actionRaw, args = {}, authority) {
     const action = cleanStr(actionRaw, 48).toLowerCase();
     const now = nowFn();
+    const workspaceDir = resolve(args.workspaceDir || ".");
+    const scope = process.platform === "win32" ? workspaceDir.toLowerCase() : workspaceDir;
+    const key = id => scope + "\0" + id;
 
     if (action === "status") {
       const targetId = cleanStr(args.roomId, 80);
       if (targetId) {
-        const room = rooms.get(targetId);
+        const room = rooms.get(key(targetId));
         if (!room) return { ok: false, reason: "room_not_found", error: `未找到作战室：${targetId}` };
         refreshExpiredSleeps(room, now);
         return { ok: true, stoppedAll, lastStoppedAt, room: snapshotRoom(room) };
       }
-      const list = [...rooms.values()].map((r) => { refreshExpiredSleeps(r, now); return snapshotRoom(r); });
+      const list = [...rooms.values()].filter(r => r.scope === scope).map((r) => { refreshExpiredSleeps(r, now); return snapshotRoom(r); });
       return { ok: true, organId: WAR_ROOM_META.id, stoppedAll, lastStoppedAt, roomCount: list.length, rooms: list };
     }
 
@@ -148,7 +206,7 @@ export function createWarRoomOrgan(opts = {}) {
       const roomId = cleanStr(args.roomId, 80) || `room-${now}-${rooms.size + 1}`;
       const coordinatorSeatId = cleanStr(args.coordinatorSeatId, 80) || "coordinator";
       const room = {
-        roomId, title: cleanStr(args.title, 100) || roomId, mode: "observe",
+        roomId, scope, title: cleanStr(args.title, 100) || roomId, mode: "observe",
         selfId: cleanStr(args.selfId, 80) || "exoskeleton-bot", coordinatorSeatId,
         allowedChannels: Array.isArray(args.allowedChannels) ? args.allowedChannels.map((c) => cleanStr(c, 48).toLowerCase()).filter(Boolean) : [],
         maxHops: Math.max(1, Math.min(20, Math.floor(Number(args.maxHops) || DEFAULT_MAX_HOPS))),
@@ -161,14 +219,14 @@ export function createWarRoomOrgan(opts = {}) {
         if (typeof s === "string") ensureSeat(room, s);
         else if (s && typeof s === "object") ensureSeat(room, s.seatId || s.hostId, s.hostName || s.name);
       }
-      rooms.set(roomId, room);
+      rooms.set(key(roomId), room);
       stoppedAll = false;
       emitEvent("war_room.created", { roomId, mode: room.mode, seats: [...room.seats.keys()] });
       return { ok: true, room: snapshotRoom(room) };
     }
 
     const roomId = cleanStr(args.roomId, 80);
-    const room = rooms.get(roomId);
+    const room = rooms.get(key(roomId));
     if (!room) return { ok: false, reason: "room_not_found", error: `未找到作战室：${roomId || "(未指定)"}` };
 
     if (action === "set_mode") {
@@ -213,6 +271,8 @@ export function createWarRoomOrgan(opts = {}) {
     }
 
     if (action === "ingest_event") {
+      if (args.transport === "project_delivery" && authority !== projectAuthority)
+        return {ok:false,blocked:true,reason:"need_seat_plan",error:"请在原会话通过 project-team.seat_plan 核对分工并用 seat_send 发出。"};
       if (room.paused) return { ok: true, dropped: true, reason: "room_paused", roomId };
       const channel = cleanStr(args.channel || "default", 48).toLowerCase();
       const senderId = cleanStr(args.senderId, 80);
@@ -290,17 +350,19 @@ export function createWarRoomOrgan(opts = {}) {
         bypassedCoordinator, ...(picked.reroutedFrom ? { reroutedFrom: picked.reroutedFrom } : {}),
         hopCount: room.hopCount, maxHops: room.maxHops, mode: room.mode,
       };
+      if (authority === projectAuthority) return {ok:true, ...routeInfo, readyForDelivery:true};
       if (room.mode === "observe") {
         const suggestion = { suggestionId: `sug-${now}-${room.pendingSuggestions.length + 1}`, ...routeInfo, createdAt: new Date(now).toISOString() };
         room.pendingSuggestions.push(suggestion);
         return { ok: true, execution: "suggested_only", dispatched: false, ...routeInfo, suggestion };
       }
-      emitEvent("war_room.dispatched", routeInfo);
-      return { ok: true, execution: "dispatched", dispatched: true, ...routeInfo };
+      emitEvent("war_room.dispatched", { ...routeInfo, workspaceDir });
+      return { ok: true, execution: "dispatched", dispatched: true, transport: "local_event",
+        receiptConfirmed: false, message: "已产生本机分流事件，尚未核实宿主接收。", ...routeInfo };
     }
 
     return { ok: false, reason: "unknown_action", error: `作战室不支持动作：${action}` };
   }
 
-  return { meta: WAR_ROOM_META, invoke: handleAction, stopAll: (reason) => handleAction("stop_all", { reason }) };
+  return { meta: WAR_ROOM_META, invoke: handleAction, prepareSeat, deliverSeat, stopAll: (reason) => handleAction("stop_all", { reason }) };
 }

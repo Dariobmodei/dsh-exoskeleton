@@ -141,9 +141,23 @@ export class TicketBoard {
   dispatch(input: DispatchInput): TicketMeta & { dir: string } { return dispatchTicket(this.helpers(), input); }
   quick(input: QuickDispatchInput): TicketMeta & { dir: string } { return quickTicket(this.helpers(), input); }
   release(ticketId?: string, actor = "coordinator"): { released: string[] } { return releaseTickets(this.helpers(), ticketId, actor); }
-  start(ticketId: string, actor = "worker"): TicketMeta & { column: "in-progress"; dir: string } { return startTicket(this.helpers(), ticketId, actor); }
-  submit(ticketId: string, usageGuide: string, actor = "worker"): TicketMeta & { column: "in-review" | "done"; dir: string; usageGuidePath: string } {
-    return submitTicket(this.helpers(), ticketId, usageGuide, actor);
+  start(ticketId: string, actor = "worker", mode?: "participants"): TicketMeta & { column: "in-progress"; dir: string } { return startTicket(this.helpers(), ticketId, actor, mode); }
+  submit(
+    ticketId: string,
+    usageGuide: string,
+    actor = "worker",
+    opts?: { deliveryVersion?: string; deliverables?: string[]; dispatchStatus?: "accepted_only" | "delivered" },
+  ): TicketMeta & {
+    column: "in-progress" | "in-review" | "done";
+    dir: string;
+    usageGuidePath: string;
+    acceptedOnly?: boolean;
+    awaitingArtifact?: boolean;
+    missingDeliverables?: string[];
+    message?: string;
+    nextHints?: string[];
+  } {
+    return submitTicket(this.helpers(), ticketId, usageGuide, actor, opts);
   }
   rework(ticketId: string, reason: string, actor = "coordinator"): TicketMeta & { column: "in-progress"; dir: string; reason: string } {
     return reworkTicket(this.helpers(), ticketId, reason, actor);

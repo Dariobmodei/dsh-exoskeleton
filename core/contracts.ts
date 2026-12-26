@@ -301,6 +301,8 @@ export interface PartDefinition extends PartMeta {
 export interface TimelineReaderWriter {
   append: (input: TimelineEventInput) => TimelineEvent;
   readAll: () => TimelineEvent[];
+  /** Shared immutable projection. Older external kernels may only expose readAll. */
+  readView?: () => readonly TimelineEvent[];
   readSince: (afterSeq: number) => TimelineEvent[];
 }
 

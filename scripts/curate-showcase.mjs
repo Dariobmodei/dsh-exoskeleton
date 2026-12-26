@@ -1,70 +1,32 @@
 /**
- * 开源示范工程脱敏固化脚本。
- *
- * 一座「能给自己当教科书」的仓库，靠的不是事后补写文档，而是把真实研发历程原样冻结进
- * 版本库：`.workbench/blueprint.json`（活蓝图）、`.workbench/preview/`（定稿原型）与
- * `.workbench/tickets/done/`（已完成切片与 QA 报告）随仓库一起版本化保存。
- *
- * 但真值里混着本机绝对路径这类一次性痕迹——它们对读者毫无意义，却会把作者机器的用户名
- * 与目录结构永久写进公开历史。人工逐个改写既慢又会漏，所以交给确定性程序机械装配：
- * 一次扫描，把工作区路径替换成 `<workspace>`、把用户主目录替换成 `~`，并把 `.gitignore`
- * 收成精准分层规则，让「哪些是活体示范、哪些是瞬态运行态」由忽略规则本身结构化决定。
- *
- * 用法：
- *   node scripts/curate-showcase.mjs [--dry-run] [--workspace <dir>]
- *
- * 也可作为纯函数被单测调用：
- *   import { curateWorkbenchShowcase } from "../scripts/curate-showcase.mjs";
+ * 离线检查示范资料。默认只读。
+ * node scripts/curate-showcase.mjs [--workspace <dir>] [--dry-run]
+ * Git 项目仅读取 HEAD。加 --output <项目外新目录> 可写出供人工复核的副本。
  */
-import { existsSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { join, relative, resolve } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
 export const WORKSPACE_PLACEHOLDER = "<workspace>";
 export const HOME_PLACEHOLDER = "~";
-
-/**
- * 精准分层忽略规则：先整体排除瞬态运行态，再只把「活体示范」的核心真值放行回来。
- * 顺序即语义——git 的最后一条匹配规则生效，所以放行紧跟排除。
- */
-export const SHOWCASE_GITIGNORE = [
-  "# 瞬态运行态：只与单机当前一次运行绑定，永不入库（保留预置稳定内核供零编译安装）",
-  "node_modules/",
-  "dist/*",
-  "!dist/kernel.mjs",
-  "!dist/boot.py",
-  "!dist/contracts.js",
-  ".worktrees/",
-  "*.log",
-  "*.tmp",
-  "",
-  "# .workbench 默认整体排除，只放行构成「活体示范」的核心真值",
-  ".workbench/*",
-  "!.workbench/blueprint.json",
-  "!.workbench/preview/",
-  "!.workbench/tickets/",
-  "",
-  "# 工单只看已完成切片；各目录下的 evidence/ 是 QA 本地取证（截图 / 端口报告），永不入库",
-  ".workbench/tickets/*",
-  "!.workbench/tickets/done/",
-  ".workbench/tickets/done/*/evidence/",
-  "",
-].join("\n");
-
-const TEXT_EXTENSIONS = [".json", ".md"];
+export const SHOWCASE_GITIGNORE = ".workbench/\n";
 
 /** 匹配 `C:\Users\<name>` / `C:/Users/<name>` / `/Users/<name>` / `/home/<name>`，兼容 JSON 双反斜杠转义。 */
-const WINDOWS_HOME_PREFIX = /[A-Za-z]:(?:\\{1,2}|\/{1,2})Users(?:\\{1,2}|\/{1,2})[^\\/\s"'<>]+/g;
-const WINDOWS_HOME_BARE = /[A-Za-z]:(?:\\{1,2}|\/{1,2})Users(?![\\/\w])/g;
-const POSIX_HOME_PREFIX = /\/(?:Users|home)(?:\/{1,2})[^\\/\s"'<>]+/g;
+const WINDOWS_HOME_PREFIX = /[A-Za-z]:(?:\\{1,2}|\/{1,2})Users(?:\\{1,2}|\/{1,2})[^\\/\s"'<>]+/gi;
+const WINDOWS_HOME_BARE = /[A-Za-z]:(?:\\{1,2}|\/{1,2})Users(?![\\/\w])/gi;
+const ENCODED_HOME_PREFIX = /(?:[A-Z](?::|%3A))?(?:%5C|%2F)+(?:Users|home)(?:%5C|%2F)+(?:(?!%5C|%2F)[^\\/\s"'<>?&#])+/gi;
+const POSIX_HOME_PREFIX = /\/(?:Users|home)(?:\/{1,2})[^\\/\s"'<>]+/gi;
+const LOCAL_DRIVE = /(?<![a-z0-9])(?:[a-z]:[\\/]+)(?:[^\\/:*?"<>|\r\n，。；]{1,200}[\\/]+)+/gi;
+const LOCAL_ORIGIN = /https?:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::\d{1,5})?(?![a-z0-9.-])/gi;
 
 function escapeRegExp(text) {
   return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
 /**
- * 同一段绝对路径在文本里有四种写法：原生、正斜杠、JSON 双反斜杠转义、以及正斜杠转义。
+ * 同时处理原生、正斜杠、JSON 转义和网址编码的路径。
  * 长的先替换，避免转义形式被当成两条单反斜杠路径而拼出半个占位符。
  */
 function pathVariants(absolutePath) {
@@ -73,7 +35,7 @@ function pathVariants(absolutePath) {
   const posix = native.replaceAll("\\", "/");
   const escaped = native.replaceAll("\\", "\\\\");
   const escapedPosix = posix.replaceAll("\\", "\\\\");
-  return Array.from(new Set([escaped, escapedPosix, native, posix]))
+  return Array.from(new Set([escaped, escapedPosix, native, posix, encodeURIComponent(native), encodeURIComponent(posix), encodeURI(posix)]))
     .filter((variant) => variant.length > 3)
     .sort((left, right) => right.length - left.length);
 }
@@ -109,153 +71,154 @@ export function sanitizeShowcaseText(text, context) {
 
   for (const variant of context?.workspaceVariants ?? []) substitute(variant, WORKSPACE_PLACEHOLDER);
   for (const variant of context?.homeVariants ?? []) substitute(variant, HOME_PLACEHOLDER);
-  for (const pattern of [WINDOWS_HOME_PREFIX, WINDOWS_HOME_BARE, POSIX_HOME_PREFIX]) {
+  for (const pattern of [ENCODED_HOME_PREFIX, WINDOWS_HOME_PREFIX, WINDOWS_HOME_BARE, POSIX_HOME_PREFIX]) {
     output = output.replace(pattern, () => {
       replacements += 1;
       return HOME_PLACEHOLDER;
     });
   }
+  for (const [pattern, replacement] of [[LOCAL_DRIVE, "<local-directory>/"], [LOCAL_ORIGIN, "<local-origin>"]]) {
+    output = output.replace(pattern, () => { replacements++; return replacement; });
+  }
 
   return { text: output, replacements };
 }
 
-function readTextFile(file) {
+function ordinary(path, directory = false) {
   try {
-    return statSync(file).isFile() ? readFileSync(file, "utf8") : undefined;
-  } catch {
-    return undefined;
-  }
+    const stat = lstatSync(path);
+    return directory ? stat.isDirectory() : stat.isFile() && stat.nlink === 1;
+  } catch { return false; }
 }
 
-function isDirectory(path) {
-  try {
-    return statSync(path).isDirectory();
-  } catch {
-    return false;
-  }
-}
-
-function safeReaddir(dir) {
-  try {
-    return readdirSync(dir);
-  } catch {
-    return [];
-  }
-}
-
-function isTextAsset(file) {
-  const lower = file.toLowerCase();
-  return TEXT_EXTENSIONS.some((ext) => lower.endsWith(ext));
-}
-
-function walkTextAssets(dir) {
-  const found = [];
-  for (const name of safeReaddir(dir).sort()) {
-    const path = join(dir, name);
-    if (isDirectory(path)) found.push(...walkTextAssets(path));
-    else if (isTextAsset(name)) found.push(path);
-  }
-  return found;
-}
-
-function isValidJson(text) {
-  try {
-    JSON.parse(text);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-/** 待固化清单：定稿活蓝图、原型版本表，以及 done/ 下全部已完成切片的文本资产。 */
+// Only copy registered local text previews and known ticket documents. Evidence,
+// screenshots, transient drafts and arbitrary files near them are not examples.
 export function listShowcaseFiles(workbenchDir) {
+  if (!ordinary(workbenchDir, true)) return [];
   const targets = [];
-  const blueprint = join(workbenchDir, "blueprint.json");
-  if (existsSync(blueprint)) targets.push(blueprint);
-  const versions = join(workbenchDir, "preview", "versions.json");
-  if (existsSync(versions)) targets.push(versions);
-
-  const doneRoot = join(workbenchDir, "tickets", "done");
-  for (const ticketId of safeReaddir(doneRoot).sort()) {
-    const ticketDir = join(doneRoot, ticketId);
-    if (isDirectory(ticketDir)) targets.push(...walkTextAssets(ticketDir));
+  const add = path => { if (ordinary(path)) targets.push(path); };
+  add(join(workbenchDir, "blueprint.json"));
+  const previews = join(workbenchDir, "preview");
+  const versions = join(previews, "versions.json");
+  if (ordinary(previews, true) && ordinary(versions)) {
+    add(versions);
+    let list;
+    try { list = JSON.parse(readFileSync(versions, "utf8")).versions; } catch { /* reported by the scan */ }
+    for (const v of Array.isArray(list) ? list : []) {
+      const name = String(v?.filePath || "").replaceAll("\\", "/");
+      const file = /^\.workbench\/preview\/([^/:*?"<>|\x00-\x1f]+\.(?:html?|md|txt))$/i.exec(name)?.[1];
+      if (file) add(join(previews, file));
+    }
   }
-  return targets;
+  const tickets = join(workbenchDir, "tickets");
+  const done = join(tickets, "done");
+  if (ordinary(tickets, true) && ordinary(done, true)) {
+    for (const id of readdirSync(done).sort()) {
+      const folder = join(done, id);
+      if (!/^T-\d+$/.test(id) || !ordinary(folder, true)) continue;
+      for (const file of ["meta.json", "qa-evidence.md", "review.md", "ticket.md", "usage-guide.md"]) {
+        add(join(folder, file));
+      }
+    }
+  }
+  return [...new Set(targets)];
 }
 
-/**
- * 机械装配一次脱敏固化，返回可核对的结构化摘要（不依赖控制台输出）。
- *
- * @param {string} workspaceDir 目标工作区根目录
- * @param {{ dryRun?: boolean, gitignore?: boolean, homeDir?: string }} [options]
- */
+function within(root, dest) {
+  const path = relative(root, dest);
+  return !path || (!isAbsolute(path) && path !== ".." && !path.startsWith(".." + sep));
+}
+
+// A tracked blueprint or version table may already contain live edits. Read
+// immutable blob IDs from one commit, never the worktree or staged contents.
+function committedFiles(root) {
+  const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith("GIT_")));
+  const git = args => execFileSync("git", ["--no-optional-locks", ...args], {
+    cwd: root, env, windowsHide: true, stdio: ["ignore", "pipe", "pipe"], maxBuffer: 16 * 1024 * 1024,
+  });
+  const top = realpathSync(git(["rev-parse", "--show-toplevel"]).toString().trim());
+  if (relative(top, root)) throw Error("请选择仓库根目录");
+  const tree = git(["ls-tree", "-rz", "HEAD", "--", ".workbench"]).toString();
+  const files = new Map();
+  for (const row of tree.split("\0")) {
+    const match = /^100(?:644|755) blob ([\da-f]{40,64})\t(.+)$/.exec(row);
+    if (!match) continue;
+    const [, oid, name] = match;
+    if (!/^\.workbench\/(?:blueprint\.json|preview\/(?:versions\.json|[^\\/:*?"<>|\x00-\x1f]+\.(?:html?|md|txt))|tickets\/done\/T-\d+\/(?:meta\.json|(?:qa-evidence|review|ticket|usage-guide)\.md))$/.test(name)) continue;
+    files.set(name, () => git(["cat-file", "blob", oid]));
+  }
+  const readVersions = files.get(".workbench/preview/versions.json");
+  const versions = readVersions ? JSON.parse(readVersions().toString()).versions : [];
+  const linked = new Set((Array.isArray(versions) ? versions : []).map(v => String(v?.filePath || "").replaceAll("\\", "/")));
+  for (const key of files.keys()) {
+    if (key.startsWith(".workbench/preview/") && !key.endsWith("/versions.json") && !linked.has(key)) files.delete(key);
+  }
+  return files;
+}
+
 export function curateWorkbenchShowcase(workspaceDir, options = {}) {
-  const root = resolve(String(workspaceDir ?? process.cwd()));
+  const root = realpathSync(resolve(workspaceDir || process.cwd()));
   const workbenchDir = join(root, ".workbench");
   const context = buildSanitizerContext(root, options.homeDir ?? homedir());
-  const dryRun = options.dryRun === true;
-
+  const dryRun = !!options.dryRun || !options.outputDir;
+  const outputDir = dryRun ? undefined : resolve(options.outputDir);
+  if (outputDir) {
+    // Refuse existing output and redirected parents. The parent must exist.
+    if (existsSync(outputDir) || !ordinary(dirname(outputDir), true) ||
+        within(root, outputDir) || within(root, realpathSync(dirname(outputDir)))) {
+      throw Error("请在项目外选择一个尚不存在的目录，并确认上级目录已存在。");
+    }
+  }
   const summary = {
-    workspaceDir: root,
-    workbenchDir,
-    gitignorePath: join(root, ".gitignore"),
-    gitignoreChanged: false,
-    filesScanned: 0,
-    filesChanged: 0,
-    replacements: 0,
-    changedFiles: [],
-    blockedFiles: [],
-    dryRun,
+    workspaceDir: root, workbenchDir, outputDir, gitignoreChanged: false, filesScanned: 0,
+    filesChanged: 0, filesCopied: 0, replacements: 0, changedFiles: [], blockedFiles: [], dryRun,
   };
-
-  if (options.gitignore !== false) {
-    const before = (readTextFile(summary.gitignorePath) ?? "").replace(/\r\n/g, "\n");
-    if (before !== SHOWCASE_GITIGNORE) {
-      summary.gitignoreChanged = true;
-      if (!dryRun) writeFileSync(summary.gitignorePath, SHOWCASE_GITIGNORE, "utf8");
+  const committed = existsSync(join(root, ".git"));
+  summary.source = committed ? "HEAD" : "standalone";
+  const files = committed ? committedFiles(root) : new Map(listShowcaseFiles(workbenchDir)
+    .map(path => [relative(root, path).replaceAll("\\", "/"), () => readFileSync(path)]));
+  const copies = [];
+  for (const [name, read] of files) {
+    summary.filesScanned++;
+    try {
+      const source = new TextDecoder("utf-8", { fatal: true }).decode(read());
+      const { text, replacements } = sanitizeShowcaseText(source, context);
+      if (name.toLowerCase().endsWith(".json")) {
+        JSON.parse(source);
+        JSON.parse(text);
+      }
+      if (text !== source) {
+        summary.filesChanged++;
+        summary.replacements += replacements;
+        summary.changedFiles.push(name);
+      }
+      if (outputDir) copies.push({ name, text });
+    } catch {
+      summary.blockedFiles.push(name);
     }
   }
-
-  for (const file of listShowcaseFiles(workbenchDir)) {
-    const source = readTextFile(file);
-    if (source === undefined) continue;
-    summary.filesScanned += 1;
-
-    const { text, replacements } = sanitizeShowcaseText(source, context);
-    if (text === source) continue;
-
-    // 双保险：原本合法的 JSON 脱敏后必须仍合法，否则宁可不动也绝不产出半截文件。
-    const lower = file.toLowerCase();
-    if (lower.endsWith(".json") && isValidJson(source) && !isValidJson(text)) {
-      summary.blockedFiles.push(relative(root, file).replaceAll("\\", "/"));
-      continue;
-    }
-
-    summary.filesChanged += 1;
-    summary.replacements += replacements;
-    summary.changedFiles.push(relative(root, file).replaceAll("\\", "/"));
-    if (!dryRun) writeFileSync(file, text, "utf8");
+  if (!outputDir || summary.blockedFiles.length) return summary;
+  mkdirSync(outputDir);
+  writeFileSync(join(outputDir, ".gitignore"), SHOWCASE_GITIGNORE, { flag: "wx" });
+  for (const { name, text } of copies) {
+    const path = join(outputDir, name);
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, text, { flag: "wx" });
+    summary.filesCopied++;
   }
-
   return summary;
 }
 
 export function formatCurationReport(summary) {
-  const gitignoreNote = summary.gitignoreChanged
-    ? (summary.dryRun ? "将更新为精准分层规则（预览未写入）" : "已更新为精准分层规则")
-    : "已是最新";
   const lines = [
-    `▸ 工作区：${summary.workspaceDir}`,
-    `▸ .gitignore：${gitignoreNote}`,
-    `▸ 扫描文本资产：${summary.filesScanned} 个；改写 ${summary.filesChanged} 个；共替换隐私路径 ${summary.replacements} 处`,
+    summary.source === "HEAD" ? "来源为 Git 最近提交，未读取现场修改和暂存项。" : "来源为独立示范目录。",
+    "已检查 " + summary.filesScanned + " 份示范资料，其中 " + summary.filesChanged +
+      " 份需替换本地路径，共 " + summary.replacements + " 处。",
+    "原件、现有忽略规则和 Git 记录保持不变。",
   ];
-  if (summary.changedFiles.length > 0) {
-    lines.push(`▸ 涉及文件：${summary.changedFiles.join("、")}`);
-  }
-  if (summary.blockedFiles.length > 0) {
-    lines.push(`▸ 跳过（脱敏后 JSON 会损坏，需人工复核）：${summary.blockedFiles.join("、")}`);
-  }
-  if (summary.dryRun) lines.push("▸ 预览模式：未写入磁盘");
+  if (summary.blockedFiles.length) lines.push(summary.blockedFiles.length + " 份资料不可读取或格式不符，未写出副本。");
+  else if (summary.dryRun) lines.push("只读检查。另加 --output 和项目外新目录可导出候审副本。");
+  else lines.push("已生成 " + summary.filesCopied + " 份候审副本。发布前请核对正文、版本清单和附件是否适合公开。");
   return lines.join("\n");
 }
 
@@ -272,10 +235,22 @@ function invokedDirectly() {
 
 if (invokedDirectly()) {
   const argv = process.argv.slice(2);
-  const dryRun = argv.includes("--dry-run");
-  const workspaceIndex = argv.findIndex((arg) => arg === "--workspace");
-  const workspaceArg = workspaceIndex >= 0 ? argv[workspaceIndex + 1] : undefined;
-  const summary = curateWorkbenchShowcase(workspaceArg ?? process.cwd(), { dryRun });
-  console.log(formatCurationReport(summary));
-  if (summary.blockedFiles.length > 0) process.exitCode = 1;
+  try {
+    const options = {};
+    let workspace;
+    for (let i = 0; i < argv.length; i++) {
+      const flag = argv[i];
+      if (flag === "--dry-run") options.dryRun = true;
+      else if ((flag === "--workspace" || flag === "--output") && argv[i + 1] && !argv[i + 1].startsWith("--")) {
+        if (flag === "--workspace") workspace = argv[++i];
+        else options.outputDir = argv[++i];
+      } else throw Error("无效选项");
+    }
+    const summary = curateWorkbenchShowcase(workspace || process.cwd(), options);
+    console.log(formatCurationReport(summary));
+    if (summary.blockedFiles.length > 0) process.exitCode = 1;
+  } catch {
+    console.error("检查未完成。请核对 --workspace、项目外新目录 --output 和读写权限。");
+    process.exitCode = 1;
+  }
 }

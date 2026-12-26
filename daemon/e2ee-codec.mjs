@@ -5,8 +5,11 @@
  */
 import { spawn } from "node:child_process";
 import { createCipheriv, createDecipheriv, createHash, randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { dirname, join, delimiter } from "node:path";
+import { existsSync, readFileSync } from "node:fs";
+import { join, delimiter } from "node:path";
+import { atomicWriteJson } from "../core/shared-fs.mjs";
+import { headerValue } from "../core/shared-http.mjs";
+export { atomicWriteJson, headerValue };
 
 const VIRTUAL_NIC_RE = /vethernet|wsl|hyper-v|docker|vbox|vmware|virtual|loopback|tun|tap|wintun|zerotier|tailscale|wireguard|clash|mihomo|sing-box|meta|radmin|hamachi|vpn|nekobox|v2ray|shadowsocks|openvpn|nordlynx|proton/i;
 
@@ -52,17 +55,6 @@ export function decodePairUri(uri) {
   return JSON.parse(Buffer.from(d, "base64url").toString("utf8"));
 }
 
-export function headerValue(req, name) {
-  const headers = req?.headers ?? {};
-  const wanted = name.toLowerCase();
-  for (const k of Object.keys(headers)) {
-    if (k.toLowerCase() !== wanted) continue;
-    const v = Array.isArray(headers[k]) ? headers[k][0] : headers[k];
-    return typeof v === "string" ? v.trim() : "";
-  }
-  return "";
-}
-
 export const cleanIp = (raw) => String(raw || "").trim().replace(/%\S+$/, "").replace(/^::ffff:/i, "").toLowerCase();
 export const isLoopbackAddr = (raw) => { const c = cleanIp(raw); return c === "127.0.0.1" || c === "::1"; };
 export const isGlobalUnicastIpv6 = (addr) => { const c = cleanIp(addr); return Boolean(c && c.includes(":") && c !== "::1" && /^[23][0-9a-f]{0,3}:/i.test(c)); };
@@ -82,16 +74,6 @@ export const isPrivateOrLoopback = (raw) => {
   const p = parseIpv4Parts(c);
   return Boolean(p && (p[0] === 127 || isPrivateLanIpv4(c) || isTailscaleIpv4(c) || (p[0] === 169 && p[1] === 254)));
 };
-
-export function atomicWriteJson(filePath, data) {
-  mkdirSync(dirname(filePath), { recursive: true });
-  const payload = `${JSON.stringify(data, null, 2)}\n`;
-  const tmp = `${filePath}.${process.pid}.${Date.now()}.tmp`;
-  writeFileSync(tmp, payload, "utf8");
-  try { renameSync(tmp, filePath); } catch {
-    try { writeFileSync(filePath, payload, "utf8"); } finally { try { rmSync(tmp, { force: true }); } catch {} }
-  }
-}
 
 export function resolveOrCreateTunnelState(statePath, hostName) {
   if (statePath && existsSync(statePath)) {

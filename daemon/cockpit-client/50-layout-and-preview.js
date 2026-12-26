@@ -1,0 +1,1007 @@
+/* Exoskeleton Cockpit Client: Theme, Rooms Frame, Per-Space Layout, Resizers, Workspaces & Preview Frame */
+/* ===== Theme, Embedded Rooms & Layout Controls ===== */
+function getRoomsTargetOrigin() {
+  if (state.daemonOrigin) return state.daemonOrigin;
+  if (window.location && window.location.origin && window.location.origin !== "null") return window.location.origin;
+  return "*";
+}
+
+function buildRoomsEmbeddedUrl(workspaceDir) {
+  var base = state.daemonOrigin ? (state.daemonOrigin + "/rooms") : "/rooms";
+  var params = ["embedded=1", "theme=" + encodeURIComponent(state.theme)];
+  var ws = typeof workspaceDir === "string" ? workspaceDir.trim() : "";
+  if (ws) params.push("workspaceDir=" + encodeURIComponent(ws));
+  return base + "?" + params.join("&");
+}
+
+function postThemeToRoomsFrame() {
+  var frame = $("roomsEmbeddedFrame");
+  if (!frame || !frame.contentWindow || !state.roomsFrameLoaded) return;
+  try {
+    frame.contentWindow.postMessage({ type: "exo:theme", theme: state.theme }, getRoomsTargetOrigin());
+  } catch (e) {}
+}
+
+function postRoomSelectToFrame(workspaceDir) {
+  var ws = String(workspaceDir || "").trim();
+  if (!ws) return;
+  var frame = $("roomsEmbeddedFrame");
+  if (!frame || !frame.contentWindow || !state.roomsFrameLoaded) {
+    state.pendingRoomSelectWs = ws;
+    return;
+  }
+  try {
+    frame.contentWindow.postMessage({ type: "exo:selectRoom", workspaceDir: ws }, getRoomsTargetOrigin());
+  } catch (e) {}
+}
+
+function ensureRoomsFrameLoaded(workspaceDir) {
+  var frame = $("roomsEmbeddedFrame");
+  var fallback = $("roomsFallback");
+  if (!frame) return;
+  var targetWs = typeof workspaceDir === "string" ? workspaceDir.trim() : "";
+  if (!state.roomsFrameLoaded) {
+    if (targetWs) state.pendingRoomSelectWs = targetWs;
+    if (isEmbeddedHost() && !state.daemonOrigin) {
+      if (fallback) fallback.classList.remove("hidden");
+      return;
+    }
+    var url = buildRoomsEmbeddedUrl(targetWs || getTargetWorkspaceDir());
+    if (frame.getAttribute("data-loaded-src") !== url) {
+      if (fallback) fallback.classList.remove("hidden");
+      frame.setAttribute("data-loaded-src", url);
+      frame.onload = function () {
+        state.roomsFrameLoaded = true;
+        if (fallback) fallback.classList.add("hidden");
+        postThemeToRoomsFrame();
+        if (state.pendingRoomSelectWs) {
+          var queued = state.pendingRoomSelectWs;
+          state.pendingRoomSelectWs = "";
+          postRoomSelectToFrame(queued);
+        }
+      };
+      frame.src = url;
+    }
+    return;
+  }
+  if (fallback) fallback.classList.add("hidden");
+  postThemeToRoomsFrame();
+  if (targetWs) postRoomSelectToFrame(targetWs);
+}
+
+function applyTheme(nextTheme, persist) {
+  var t = nextTheme === "dark" ? "dark" : "light";
+  state.theme = t;
+  document.documentElement.setAttribute("data-theme", t);
+  if (persist) writePref(THEME_KEY, t);
+  var icon = $("themeToggleIcon");
+  if (icon) icon.innerHTML = t === "dark" ? SVG.sun : SVG.moon;
+  if ($("modalThemeVal")) $("modalThemeVal").textContent = t === "dark" ? "深墨夜" : "暖纸白";
+  postContextToPreviewFrame();
+  postThemeToRoomsFrame();
+  broadcastToExtensionFrames("exo:theme.sync", { theme: t });
+}
+
+function broadcastToExtensionFrames(type, extra) {
+  var origin = (window.location && window.location.origin && window.location.origin !== "null") ? window.location.origin : "";
+  if (!origin) return;
+  var payload = Object.assign({ channel: "exo.extension.bridge", protocol: "exo-extension-bridge/v1", type: type }, extra || {});
+  var frames = document.querySelectorAll("#extStageFrame, #workbenchWidgetsBox iframe");
+  for (var i = 0; i < frames.length; i += 1) {
+    try {
+      if (frames[i] && frames[i].contentWindow) frames[i].contentWindow.postMessage(payload, origin);
+    } catch (e) {}
+  }
+}
+
+/* ===== Per-Space Layout Dimensions, Resizable Panes & Module Visibility Persistence ===== */
+function readAllSpaceLayouts() {
+  var raw = readPref(LAYOUT_KEY);
+  if (!raw) return {};
+  try {
+    var parsed = JSON.parse(raw);
+    return (parsed && typeof parsed === "object" && !Array.isArray(parsed)) ? parsed : {};
+  } catch (e) {
+    return {};
+  }
+}
+
+function writeAllSpaceLayouts(map) {
+  try { writePref(LAYOUT_KEY, JSON.stringify(map || {})); } catch (e) {}
+}
+
+function getCurrentSpaceHiddenViews() {
+  var key = getActiveSpaceKey();
+  var entry = state.spaceHiddenViews && state.spaceHiddenViews[key];
+  return (entry && typeof entry === "object") ? entry : {};
+}
+
+function applySpaceLayoutForKey(spaceKey) {
+  var key = String(spaceKey || getActiveSpaceKey() || "default");
+  var all = readAllSpaceLayouts();
+  var sp = (state.spaces || []).find(function (s) { return s && s.spaceId === key; }) || getActiveSpaceObject();
+  var wsDir = (sp && sp.workspaceDir) || getTargetWorkspaceDir();
+  var wsStorageKey = wsDir ? ("ws:" + workspaceKey(wsDir)) : "";
+  var saved = (all && all[key] && typeof all[key] === "object") ? all[key] : null;
+  if (!saved && wsStorageKey && all[wsStorageKey] && typeof all[wsStorageKey] === "object") {
+    saved = all[wsStorageKey];
+  }
+  var fallbackLast = (!saved && all && all.__last__ && typeof all.__last__ === "object") ? all.__last__ : null;
+  var src = saved || fallbackLast;
+  if (src) {
+    if (typeof src.sidebarWidth === "number" && src.sidebarWidth >= 52 && src.sidebarWidth <= 380) {
+      state.sidebarWidth = Math.round(src.sidebarWidth);
+    }
+    if (typeof src.sidebarRail === "boolean") state.sidebarRail = src.sidebarRail;
+    if (typeof src.workbenchWidth === "number" && src.workbenchWidth >= 240 && src.workbenchWidth <= 520) {
+      state.workbenchWidth = Math.round(src.workbenchWidth);
+    }
+    if (typeof src.workbenchCollapsed === "boolean") {
+      if (state.activeView === "compare_stage" && state.workbenchCollapsedBeforeCompare !== null) {
+        state.workbenchCollapsedBeforeCompare = src.workbenchCollapsed;
+      } else if (state.peekMode && state.workbenchCollapsedBeforePeek !== null) {
+        state.workbenchCollapsedBeforePeek = src.workbenchCollapsed;
+      } else {
+        state.workbenchCollapsed = src.workbenchCollapsed;
+      }
+    }
+  }
+  if (saved) {
+    if (saved.collapsedWidgetIds && typeof saved.collapsedWidgetIds === "object") {
+      state.collapsedWidgetIds = Object.assign({}, saved.collapsedWidgetIds);
+    } else {
+      state.collapsedWidgetIds = {};
+    }
+    if (saved.hiddenViews && typeof saved.hiddenViews === "object") {
+      state.spaceHiddenViews[key] = Object.assign({}, saved.hiddenViews);
+    }
+  } else {
+    state.collapsedWidgetIds = {};
+  }
+  syncLayoutCssVars();
+}
+
+function syncLayoutCssVars() {
+  var root = document.documentElement;
+  if (root) {
+    root.style.setProperty("--exo-sidebar-w", Math.max(52, Math.min(340, Number(state.sidebarWidth) || 232)) + "px");
+    root.style.setProperty("--exo-workbench-w", Math.max(240, Math.min(520, Number(state.workbenchWidth) || 308)) + "px");
+  }
+  var isNarrow = isNarrowDrawerViewport();
+  var sb = $("sidebar");
+  if (sb) sb.classList.toggle("is-rail", Boolean(state.sidebarRail) && !isNarrow);
+  var leftRes = $("leftPaneResizer");
+  if (leftRes) leftRes.classList.toggle("is-hidden", !state.sidebarOpen || isEmbeddedHost() || isNarrow);
+  var pane = $("sideWorkbenchPane");
+  if (pane) {
+    if (isNarrow || isEmbeddedHost()) {
+      pane.classList.remove("collapsed");
+      pane.classList.toggle("is-drawer-open", Boolean(state.workbenchDrawerOpen));
+    } else {
+      pane.classList.remove("is-drawer-open");
+      pane.classList.toggle("collapsed", Boolean(state.workbenchCollapsed));
+    }
+  }
+  var wbScrim = $("workbenchScrim");
+  if (wbScrim) wbScrim.classList.toggle("open", Boolean(state.workbenchDrawerOpen) && (isNarrow || isEmbeddedHost()));
+  var rightRes = $("rightPaneResizer");
+  if (rightRes) rightRes.classList.toggle("is-hidden", Boolean(state.workbenchCollapsed) || isEmbeddedHost() || isNarrow);
+}
+
+function persistCurrentSpaceLayout(syncBackend) {
+  var key = getActiveSpaceKey();
+  var all = readAllSpaceLayouts();
+  var effectiveCollapsed = state.workbenchCollapsed;
+  if (state.activeView === "compare_stage" && state.workbenchCollapsedBeforeCompare !== null) {
+    effectiveCollapsed = Boolean(state.workbenchCollapsedBeforeCompare);
+  } else if (state.peekMode && state.workbenchCollapsedBeforePeek !== null) {
+    effectiveCollapsed = Boolean(state.workbenchCollapsedBeforePeek);
+  }
+  var snapshot = {
+    sidebarWidth: state.sidebarWidth,
+    sidebarRail: Boolean(state.sidebarRail),
+    workbenchWidth: state.workbenchWidth,
+    workbenchCollapsed: Boolean(effectiveCollapsed),
+    collapsedWidgetIds: Object.assign({}, state.collapsedWidgetIds || {}),
+    hiddenViews: Object.assign({}, getCurrentSpaceHiddenViews())
+  };
+  all[key] = snapshot;
+  var sp = getActiveSpaceObject();
+  var wsDir = (sp && sp.workspaceDir) || getTargetWorkspaceDir();
+  if (wsDir && key !== "@all") {
+    all["ws:" + workspaceKey(wsDir)] = snapshot;
+  }
+  all.__last__ = {
+    sidebarWidth: snapshot.sidebarWidth,
+    sidebarRail: snapshot.sidebarRail,
+    workbenchWidth: snapshot.workbenchWidth,
+    workbenchCollapsed: snapshot.workbenchCollapsed
+  };
+  writeAllSpaceLayouts(all);
+  if (syncBackend) {
+    if (sp && sp.spaceId && sp.spaceId !== "@all" && sp.spaceId !== "default-space" && sp.spaceId !== "ws-fallback") {
+      var payload = { spaceId: sp.spaceId, layout: snapshot };
+      if (sp.workspaceDir) payload.workspaceDir = sp.workspaceDir;
+      fetchJson("/api/exoskeleton/spaces/recipe", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(payload)
+      });
+    }
+  }
+}
+
+function initPaneResizers() {
+  var leftRes = $("leftPaneResizer");
+  var rightRes = $("rightPaneResizer");
+
+  function bindDrag(handleEl, side) {
+    if (!handleEl) return;
+    handleEl.addEventListener("dblclick", function () {
+      if (side === "left") {
+        state.sidebarRail = !state.sidebarRail;
+        if (!state.sidebarRail && state.sidebarWidth < 180) state.sidebarWidth = 248;
+        syncLayoutCssVars();
+        persistCurrentSpaceLayout(true);
+      } else {
+        state.workbenchCollapsed = !state.workbenchCollapsed;
+        syncLayoutCssVars();
+        renderSideWorkbench();
+        renderSpaceTabsBar();
+        persistCurrentSpaceLayout(true);
+      }
+    });
+
+    handleEl.addEventListener("mousedown", function (ev) {
+      if (ev.button !== 0 || isNarrowDrawerViewport()) return;
+      ev.preventDefault();
+      var startX = ev.clientX;
+      var startLeftW = state.sidebarRail ? 52 : (state.sidebarWidth || 248);
+      var startRightW = state.workbenchWidth || 308;
+      handleEl.classList.add("is-dragging");
+      document.body.classList.add("is-resizing");
+
+      function onMove(moveEv) {
+        var dx = moveEv.clientX - startX;
+        if (side === "left") {
+          var nextW = startLeftW + dx;
+          if (nextW < 92) {
+            state.sidebarRail = true;
+          } else {
+            state.sidebarRail = false;
+            state.sidebarWidth = Math.max(168, Math.min(380, Math.round(nextW)));
+          }
+          syncLayoutCssVars();
+        } else {
+          var nextRightW = startRightW - dx;
+          if (nextRightW < 120) {
+            state.workbenchCollapsed = true;
+          } else {
+            state.workbenchCollapsed = false;
+            state.workbenchWidth = Math.max(240, Math.min(520, Math.round(nextRightW)));
+          }
+          syncLayoutCssVars();
+        }
+      }
+
+      function onUp() {
+        document.removeEventListener("mousemove", onMove);
+        document.removeEventListener("mouseup", onUp);
+        handleEl.classList.remove("is-dragging");
+        document.body.classList.remove("is-resizing");
+        renderSideWorkbench();
+        renderSpaceTabsBar();
+        persistCurrentSpaceLayout(true);
+      }
+
+      document.addEventListener("mousemove", onMove);
+      document.addEventListener("mouseup", onUp);
+    });
+  }
+
+  bindDrag(leftRes, "left");
+  bindDrag(rightRes, "right");
+}
+
+function toggleTheme() {
+  applyTheme(state.theme === "dark" ? "light" : "dark", true);
+}
+
+function applyAdvancedPrefs() {
+  document.documentElement.classList.toggle("show-adv", Boolean(state.advancedPorts));
+  var tog = $("advPortToggle");
+  if (tog) tog.classList.toggle("on", Boolean(state.advancedPorts));
+  if (state.peekMode === "vitals") renderSidePeek();
+}
+
+function setSidebarOpen(open) {
+  state.sidebarOpen = Boolean(open);
+  var sb = $("sidebar");
+  var scrim = $("drawerScrim");
+  if (sb) {
+    if (isNarrowDrawerViewport()) {
+      sb.classList.remove("collapsed");
+      sb.classList.toggle("mobile-open", state.sidebarOpen);
+    } else {
+      sb.classList.remove("mobile-open");
+      sb.classList.toggle("collapsed", !state.sidebarOpen);
+    }
+  }
+  syncLayoutCssVars();
+  if (scrim) {
+    var needSidebarScrim = state.sidebarOpen && isNarrowDrawerViewport() && !isSentinelViewport();
+    scrim.classList.toggle("open", needSidebarScrim || Boolean(state.peekMode && isNarrowDrawerViewport()));
+  }
+}
+
+function restoreWorkbenchAfterCompare() {
+  if (state.workbenchCollapsedBeforeCompare !== null) {
+    var prev = state.workbenchCollapsedBeforeCompare;
+    state.workbenchCollapsedBeforeCompare = null;
+    if (!state.peekMode) {
+      state.workbenchCollapsed = Boolean(prev);
+      syncLayoutCssVars();
+    }
+  }
+}
+
+function setActiveView(viewId, opts) {
+  hideToast();
+  var valid = { home: 1, rooms: 1, blueprint: 1, preview: 1, collab: 1, memory: 1, vault: 1, local_apps: 1, connect: 1, ext_stage: 1, compare_stage: 1, empty_stage: 1 };
+  var next = valid[viewId] ? viewId : "home";
+  var prevView = state.activeView;
+  if (prevView === "compare_stage" && next !== "compare_stage") {
+    restoreWorkbenchAfterCompare();
+  }
+  if (state.workbenchDrawerOpen) {
+    state.workbenchDrawerOpen = false;
+  }
+  if (state.hostPopoverOpen) {
+    state.hostPopoverOpen = false;
+    renderTopbarHostCapsules();
+  }
+  state.activeView = next;
+  var views = document.querySelectorAll("[data-stage-view]");
+  for (var i = 0; i < views.length; i += 1) {
+    views[i].classList.toggle("is-active", views[i].getAttribute("data-stage-view") === next);
+  }
+  var navs = document.querySelectorAll(".nav-item[data-view]");
+  var activeNavInAdvanced = false;
+  var advDetails = $("navAdvancedDetails");
+  for (var j = 0; j < navs.length; j += 1) {
+    var isAct = navs[j].getAttribute("data-view") === next;
+    navs[j].classList.toggle("is-active", isAct);
+    if (isAct && advDetails && advDetails.contains(navs[j])) activeNavInAdvanced = true;
+  }
+  if (activeNavInAdvanced && advDetails) advDetails.open = true;
+  var stabs = document.querySelectorAll("[data-sentinel-tab]");
+  var sentMap = next === "rooms" ? "rooms" : (next === "blueprint" ? "blueprint" : (next === "preview" ? "preview" : (next === "home" ? "home" : "connect")));
+  for (var k = 0; k < stabs.length; k += 1) {
+    stabs[k].classList.toggle("is-active", stabs[k].getAttribute("data-sentinel-tab") === sentMap);
+  }
+  if (isNarrowDrawerViewport() && state.sidebarOpen) setSidebarOpen(false);
+  if (next === "rooms") ensureRoomsFrameLoaded(opts && opts.workspaceDir);
+  if (next === "preview") refreshActivePreviewSurface(false);
+  if (next === "collab") renderCollabStage();
+  if (next === "vault") {
+    renderVaultStage();
+    if (!state.builtinCapabilities || state.builtinCapabilities.length === 0) refreshCrossHarnessExtras();
+  }
+  if (next === "local_apps") {
+    renderLocalAppsStage();
+    if (!state.localAssets) refreshLocalAssets(false);
+  }
+  if (next === "connect") renderConnectHub();
+  if (next === "blueprint") renderBlueprintStage();
+  if (next === "memory") renderMemoryStage();
+  if (next === "home") renderHomeStage();
+  if (next === "ext_stage") renderExtensionStage();
+  if (next === "compare_stage") renderCompareStage();
+  syncLayoutCssVars();
+  renderSideWorkbench();
+  renderSpaceTabsBar();
+  syncCollabNavVisibility();
+}
+
+function switchView(viewId, opts) {
+  return setActiveView(viewId, opts);
+}
+
+function openSidePeek(mode, opts) {
+  if (mode === "session" && opts && (opts.hostId !== state.peekHostId || opts.sessionId !== state.selectedSessionId)) {
+    state.peekDraft = {};
+    state.selectedModelId = "";
+  }
+  if (state.workbenchDrawerOpen) state.workbenchDrawerOpen = false;
+  if (mode && !isNarrowDrawerViewport() && !isEmbeddedHost() && !state.workbenchCollapsed && state.workbenchCollapsedBeforePeek === null) {
+    state.workbenchCollapsedBeforePeek = false;
+    state.workbenchCollapsed = true;
+  }
+  state.peekMode = mode || "";
+  if (opts && opts.hostId) state.peekHostId = opts.hostId;
+  if (opts && opts.sessionId) state.selectedSessionId = opts.sessionId;
+  if (opts && opts.memoryId) state.peekMemoryId = opts.memoryId;
+  syncLayoutCssVars();
+  renderSideWorkbench();
+  renderSpaceTabsBar();
+  renderSidePeek();
+  if (isNarrowDrawerViewport() && $("drawerScrim")) {
+    $("drawerScrim").classList.toggle("open", Boolean(state.peekMode));
+  }
+}
+
+function closeSidePeek() {
+  state.peekMode = "";
+  if (state.workbenchCollapsedBeforePeek !== null) {
+    var prev = state.workbenchCollapsedBeforePeek;
+    state.workbenchCollapsedBeforePeek = null;
+    if (state.activeView !== "compare_stage") {
+      state.workbenchCollapsed = Boolean(prev);
+    }
+  }
+  syncLayoutCssVars();
+  renderSideWorkbench();
+  renderSpaceTabsBar();
+  renderSidePeek();
+  if ($("drawerScrim")) {
+    $("drawerScrim").classList.toggle("open", state.sidebarOpen && isNarrowDrawerViewport());
+  }
+}
+
+function openModal(id) {
+  hideToast();
+  var el = $(id);
+  if (!el) return;
+  if (state.workbenchDrawerOpen) {
+    state.workbenchDrawerOpen = false;
+    syncLayoutCssVars();
+    positionHostStatusPopover();
+    renderSideWorkbench();
+    renderSpaceTabsBar();
+  }
+  el.classList.add("open");
+  var mBody = el.querySelector(".modal-body");
+  if (mBody) mBody.scrollTop = 0;
+  if (id === "pairModal") {
+    refreshMobilePass(false);
+    refreshPairUri();
+    refreshRemoteStatus();
+    refreshFrpConfig();
+    refreshMobileHosts();
+  } else if (id === "kitsModal") {
+    if (!state.kitsLoaded) refreshBuiltinKits();
+    else renderKitsModal();
+  } else if (id === "cmdkModal") {
+    var inp = $("cmdkInput");
+    if (inp) { inp.value = ""; setTimeout(function () { inp.focus(); }, 20); }
+    state.cmdkIndex = 0;
+    renderCmdkList("");
+  } else if (id === "settingsModal") {
+    renderSettingsPolicyBox();
+  } else if (id === "createSpaceModal") {
+    renderCreateSpaceModal();
+    var nInp = $("createSpaceNameInput");
+    if (nInp) setTimeout(function () { nInp.focus(); }, 20);
+  } else if (id === "catalogModal") {
+    renderCatalogModal();
+    refreshCapabilityCatalog();
+    refreshCrossHarnessExtras();
+    refreshWebAiStatus();
+  } else if (id === "webAiModal") {
+    renderWebAiModal();
+    refreshWebAiStatus();
+  }
+}
+
+function closeModal(id) {
+  if (id === "photoModal") { state.photoRequest++; if ($("photoContent")) $("photoContent").textContent = ""; }
+  var el = $(id);
+  if (el) el.classList.remove("open");
+}
+
+function openWideStandaloneUrl(viewName) {
+  var base = state.daemonUiUrl || (state.daemonOrigin ? (state.daemonOrigin + "/") : (window.location && window.location.origin ? (window.location.origin + "/") : ""));
+  if (!base) { showToast("独立工作台地址暂未就绪"); return; }
+  var sep = base.indexOf("?") >= 0 ? "&" : "?";
+  var params = [];
+  if (viewName) params.push("viewTab=" + encodeURIComponent(viewName));
+  var ws = getTargetWorkspaceDir();
+  if (ws) params.push("workspaceDir=" + encodeURIComponent(ws));
+  var target = params.length > 0 ? (base + sep + params.join("&")) : base;
+  if (typeof window.__EXO_HOST_OPEN_LINK__ === "function") {
+    void window.__EXO_HOST_OPEN_LINK__(target);
+  } else {
+    window.open(target, "_blank", "noopener");
+  }
+}
+
+/* ===== Workspace Selector & One-Click Project Summary for External AI ===== */
+function formatWorkspaceDisplayLabel(dir, rawName, baseCounts) {
+  var baseLabel = cleanHumanWorkspaceName(rawName, dir);
+  if (baseCounts && baseCounts[baseLabel] > 1 && dir) {
+    var parts = String(dir).replace(/\\/g, "/").replace(/\/+$/, "").split("/").filter(Boolean);
+    var parentSeg = parts.length >= 2 ? parts[parts.length - 2].replace(/^\.+/, "") : "";
+    if (parentSeg && !isNoiseDisplayName(parentSeg) && parentSeg.toLowerCase() !== baseLabel.toLowerCase()) {
+      return parentSeg + " / " + baseLabel;
+    }
+  }
+  return baseLabel;
+}
+
+function renderWorkspaceSelector() {
+  var sel = $("workspaceSelect");
+  var bottomWs = $("bottomWorkspaceHint");
+  var curWs = getTargetWorkspaceDir();
+  var rawList = Array.isArray(state.workspaces) ? state.workspaces.slice() : [];
+  var filtered = rawList.filter(function (w) { return w && w.isNoise !== true; });
+  var list = filtered.length > 0 ? filtered : rawList;
+  if (curWs && !list.some(function (w) { return w && w.workspaceDir && w.workspaceDir.toLowerCase() === curWs.toLowerCase(); })) {
+    list.unshift({ workspaceDir: curWs, projectName: workspaceBaseName(curWs), name: workspaceBaseName(curWs) });
+  }
+  var baseCounts = {};
+  for (var bi = 0; bi < list.length; bi += 1) {
+    var bn = cleanHumanWorkspaceName(list[bi] && (list[bi].projectName || list[bi].name), list[bi] && list[bi].workspaceDir);
+    if (bn) baseCounts[bn] = (baseCounts[bn] || 0) + 1;
+  }
+  if (bottomWs) bottomWs.textContent = "项目：" + formatWorkspaceDisplayLabel(curWs, workspaceBaseName(curWs), baseCounts);
+  if (!sel) return;
+  if (list.length === 0) {
+    sel.innerHTML = '<option value="">默认工作区</option>';
+    return;
+  }
+  var ovProjects = (state.workspacesOverview && Array.isArray(state.workspacesOverview.projects)) ? state.workspacesOverview.projects : [];
+  var pendingByWs = {};
+  for (var i = 0; i < ovProjects.length; i += 1) {
+    if (ovProjects[i] && ovProjects[i].workspaceDir) {
+      pendingByWs[ovProjects[i].workspaceDir.toLowerCase()] = Number(ovProjects[i].pendingCount || 0);
+    }
+  }
+  var delayedByWs = {};
+  ((state.workspacesOverview && state.workspacesOverview.needHumanByProject) || []).forEach(function (g) {
+    if (g.workspaceDir) delayedByWs[g.workspaceDir.toLowerCase()] = (g.questions || []).filter(function (q) { return q.snoozed; }).length;
+  });
+  sel.innerHTML = list.map(function (w) {
+    var dir = String(w.workspaceDir || "");
+    var name = formatWorkspaceDisplayLabel(dir, w.projectName || w.name, baseCounts);
+    var pCnt = dir ? (pendingByWs[dir.toLowerCase()] || 0) : 0;
+    var delayed = delayedByWs[dir.toLowerCase()] || 0;
+    var label = name + (pCnt > delayed ? (" (" + (pCnt - delayed) + "待决)") : "") + (delayed ? " (" + delayed + "稍后)" : "");
+    var selected = curWs && dir && dir.toLowerCase() === curWs.toLowerCase() ? ' selected' : '';
+    return '<option value="' + escapeHtml(dir) + '"' + selected + '>' + escapeHtml(label) + '</option>';
+  }).join("");
+}
+
+function switchWorkspace(wsDir) {
+  var next = String(wsDir || "").trim();
+  if (!next || (sameWorkspace(next, state.selectedWorkspaceDir) && state.workspaceStatus !== "error")) return;
+  var epoch = ++state.workspaceEpoch;
+  state.copyRequest++;
+  state.selectedWorkspaceDir = next;
+  var matchedSpace = (state.spaces || []).find(function (s) { return s && s.workspaceDir && sameWorkspace(s.workspaceDir, next); });
+  if (matchedSpace && matchedSpace.spaceId) {
+    state.activeSpaceId = matchedSpace.spaceId;
+    applySpaceLayoutForKey(matchedSpace.spaceId);
+  }
+  broadcastToExtensionFrames("exo:workspace.sync", { workspaceDir: next });
+  state.workspaceStatus = "loading";
+  state.lastSyncTime = "";
+  state.wbState = state.undo = state.surface = state.watchdogStatus = null;
+  state.reviewCompares = [];
+  state.resolvingCompareIds = {};
+  state.handoffInbox = [];
+  state.peekDraft = {};
+  state.selectedSessionId = "__new__";
+  state.selectedModelId = "";
+  state.hostSending = false;
+  state.hostReplies = [];
+  if (state.peekMode === "session") closeSidePeek();
+  state.photoNotes = [];
+  closeModal("photoModal");
+  state.recentAdoptedDrafts = [];
+  state.openAnnotateNodeId = state.annotatingNodeId = "";
+  state.approvingIds = {};
+  state.draftActionBusy = {};
+  state.releasingTicketIds = {};
+  state.ackingHandoffIds = {};
+  state.snoozeBusy = {};
+  state.activePreviewVersionId = "";
+  var frame = $("previewFrame");
+  if (frame) {
+    frame.removeAttribute("data-loaded-src");
+    frame.style.display = "none";
+    frame.src = "about:blank";
+  }
+  renderAllVisible();
+  renderUndoPanel();
+  connectSse();
+  refreshWorkbenchState().then(function () {
+    if (epoch !== state.workspaceEpoch || !currentWorkspaceReady()) return;
+    showToast("已切换到项目：" + workspaceBaseName(next));
+  });
+  refreshUndoList();
+  refreshSurfaceState();
+  refreshCrossHarnessExtras();
+  refreshWorkspacesOverview();
+}
+
+function copyHandoffPackForWorkspace(wsDir) {
+  var targetWs = String(wsDir || getTargetWorkspaceDir() || "").trim();
+  if (!targetWs) { showToast("请选择项目后再复制"); return; }
+  var request = ++state.copyRequest;
+  fetchJson(withWorkspaceQuery("/api/exoskeleton/handoff/pack", targetWs)).then(function (res) {
+    if (request !== state.copyRequest) return;
+    if (!res.ok || !res.data || res.data.ok !== true || !sameWorkspace(targetWs, res.data.workspaceDir)
+      || typeof res.data.copyText !== "string" || !res.data.copyText.trim()) {
+      showToast("未取得「" + workspaceBaseName(targetWs) + "」的项目摘要，剪贴板未更改。请重试。");
+      return;
+    }
+    copyToClipboard(res.data.copyText, "已复制「" + workspaceBaseName(targetWs) + "」的项目摘要，可粘贴给网页 AI");
+  });
+}
+
+/* ===== Preview 36px Thin Host Frame, View Switcher, Offline Fallback & PostMessage ===== */
+function buildExtensionViewUrl(ext) {
+  if (!ext || !ext.url) return "";
+  if (ext.passWorkspaceParam === false) return ext.url;
+  var sep = ext.url.indexOf("?") >= 0 ? "&" : "?";
+  var params = ["theme=" + encodeURIComponent(state.theme)];
+  var ws = getTargetWorkspaceDir();
+  if (ws) {
+    params.push("workspaceDir=" + encodeURIComponent(ws));
+    params.push("workspace=" + encodeURIComponent(ws));
+  }
+  var orig = state.daemonOrigin || (window.location && window.location.origin) || "";
+  if (orig) params.push("exoOrigin=" + encodeURIComponent(orig));
+  return ext.url + sep + params.join("&");
+}
+
+function postContextToPreviewFrame() {
+  var frame = $("previewFrame");
+  if (!frame || !frame.contentWindow) return;
+  try {
+    frame.contentWindow.postMessage({
+      type: "exo:context",
+      theme: state.theme,
+      workspaceDir: getTargetWorkspaceDir(),
+      exoOrigin: state.daemonOrigin || (window.location && window.location.origin) || ""
+    }, "*");
+  } catch (e) {}
+}
+
+function photoButtons(note) {
+  return (note.images || []).map(function (file) {
+    return '<button type="button" class="btn-mini" data-handoff-image="' + escapeHtml(note.noteId) +
+      '" data-image-index="' + file.index + '">查看 ' + escapeHtml(file.name) + '</button>';
+  }).join("");
+}
+
+function openReceivedPhoto(button) {
+  if (!currentWorkspaceReady()) return;
+  var request = ++state.photoRequest;
+  var target = getTargetWorkspaceDir();
+  var content = $("photoContent");
+  content.textContent = "正在读取本机图片…";
+  $("photoTitle").textContent = workspaceBaseName(target) + " · 手机图片";
+  openModal("photoModal");
+  fetchJson("/api/exoskeleton/bus/handoff/image", {
+    method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify({ workspaceDir: target, noteId: button.getAttribute("data-handoff-image"), index: Number(button.getAttribute("data-image-index")) })
+  }).then(function (r) {
+    if (request !== state.photoRequest || !sameWorkspace(target, getTargetWorkspaceDir())) return;
+    if (!r.ok || !r.data || !r.data.ok || !["image/png", "image/jpeg", "image/webp"].includes(r.data.mime)) {
+      content.textContent = "暂时无法读取这张图片。请确认原件仍在本机，再重试。";
+      return;
+    }
+    var image = document.createElement("img");
+    image.alt = r.data.name;
+    image.style.cssText = "max-width:100%;max-height:72vh;object-fit:contain;align-self:center";
+    image.onerror = function () { if (request === state.photoRequest) content.textContent = "图片无法显示，请检查原件。"; };
+    image.src = "data:" + r.data.mime + ";base64," + r.data.data;
+    $("photoTitle").textContent = workspaceBaseName(target) + " · " + r.data.name;
+    content.replaceChildren(image);
+  });
+}
+
+function renderPreviewSwitcher() {
+  var gallery = $("receivedPhotos");
+  if (gallery) {
+    gallery.classList.toggle("hidden", !state.photoNotes.length);
+    gallery.innerHTML = state.photoNotes.length ? '<span style="white-space:nowrap">手机图片</span>' + state.photoNotes.map(photoButtons).join("") : "";
+  }
+  var lbl = $("previewSwitcherLabel");
+  var menu = $("previewSwitcherMenu");
+  var pill = $("previewStatusPill");
+  var sel = resolvePreviewViewSelection(state.extensions, state.activeExtViewId, state.userChoseBuiltinPreview);
+  state.activeExtViewId = sel.activeExtId;
+
+  if (lbl) {
+    lbl.textContent = (sel.mode === "extension" && sel.activeExt)
+      ? String(sel.activeExt.name || sel.activeExt.id)
+      : "内置预览";
+  }
+
+  // Rule from external critic: NEVER show static "基础雏形" or redundant "实时预览" pill on default builtin mode!
+  // Only display right-hand status pill on state change (extension taking over OR extension offline).
+  if (pill) {
+    var offlineErr = sel.activeExtId ? state.extOfflineMap[sel.activeExtId] : "";
+    if (offlineErr) {
+      pill.textContent = "扩展离线 · 已降级";
+      pill.className = "pill-chip amber";
+    } else if (sel.mode === "extension" && sel.activeExt) {
+      pill.textContent = sel.activeExt.replaces === "preview" ? "扩展接管" : "外部扩展";
+      pill.className = "pill-chip ok";
+    } else {
+      pill.textContent = "";
+      pill.className = "pill-chip hidden";
+    }
+  }
+
+  if (!menu) return;
+  var items = [];
+  items.push(
+    '<button type="button" class="view-menu-item' + (sel.mode === "builtin" ? ' is-active' : '') + '" data-switch-ext-view="__builtin__">' +
+      '<div class="view-menu-title"><span>内置预览</span><span class="pill-chip">基础雏形</span></div>' +
+      '<div class="view-menu-desc">单文件、网页原型与图集基础预览，支持随时接入更强的自定义视图替换。</div>' +
+    '</button>'
+  );
+  if (sel.views.length > 0) {
+    items.push('<div class="view-menu-divider"></div>');
+    for (var i = 0; i < sel.views.length; i += 1) {
+      var v = sel.views[i];
+      var active = sel.mode === "extension" && sel.activeExtId === v.id;
+      items.push(
+        '<button type="button" class="view-menu-item' + (active ? ' is-active' : '') + '" data-switch-ext-view="' + escapeHtml(v.id) + '">' +
+          '<div class="view-menu-title"><span>' + escapeHtml(v.name || v.id) + '</span><span class="pill-chip ok">' + (v.replaces === "preview" ? '接管预览' : '视图扩展') + '</span></div>' +
+          '<div class="view-menu-desc">' + escapeHtml(v.description || v.url) + '</div>' +
+        '</button>'
+      );
+    }
+  }
+  items.push('<div class="view-menu-divider"></div>');
+  items.push(
+    '<button type="button" class="view-menu-item" id="copyExtJsonBtn">' +
+      '<div class="view-menu-title"><span>复制扩展配置模板</span></div>' +
+      '<div class="view-menu-desc">可接入自定义 3D 文件预览或任意本机画板页面。</div>' +
+    '</button>' +
+    '<button type="button" class="view-menu-item" data-jump-view="vault">' +
+      '<div class="view-menu-title"><span>管理历史版本与扩展</span></div>' +
+    '</button>'
+  );
+  menu.innerHTML = items.join("");
+  menu.classList.toggle("hidden", !state.previewMenuOpen);
+  var btn = $("previewSwitcherBtn");
+  if (btn) btn.setAttribute("aria-expanded", state.previewMenuOpen ? "true" : "false");
+}
+
+function renderExtOfflineBanner(ext, errMsg) {
+  var banner = $("extOfflineBanner");
+  if (!banner) return;
+  if (!ext) {
+    banner.classList.add("hidden");
+    banner.innerHTML = "";
+    return;
+  }
+  banner.classList.remove("hidden");
+  banner.innerHTML =
+    '<span>扩展视图「' + escapeHtml(ext.name || ext.id) + '」离线或未响应' + (errMsg ? ('（' + escapeHtml(errMsg) + '）') : '') + '，已自动保留内置预览防白屏。</span>' +
+    '<div style="display:inline-flex;gap:6px">' +
+      '<button type="button" class="btn-mini" data-retry-ext-view="' + escapeHtml(ext.id) + '">重试扩展</button>' +
+      '<button type="button" class="btn-mini primary" data-switch-ext-view="__builtin__">切回内置预览</button>' +
+    '</div>';
+}
+
+function resolveLatestPreviewVersionId() {
+  var pSlice = state.wbState && state.wbState.previews;
+  var vers = (pSlice && Array.isArray(pSlice.versions)) ? pSlice.versions : [];
+  if (vers.length === 0) return "";
+  var curId = (pSlice && typeof pSlice.currentVersionId === "string") ? pSlice.currentVersionId.trim() : "";
+  if (curId && vers.some(function (v) { return v && String(v.versionId || "") === curId; })) return curId;
+  var last = vers[vers.length - 1];
+  return last ? String(last.versionId || "") : "";
+}
+
+function resolveEffectivePreviewVersionId() {
+  var pSlice = state.wbState && state.wbState.previews;
+  var vers = (pSlice && Array.isArray(pSlice.versions)) ? pSlice.versions : [];
+  var chosen = String(state.activePreviewVersionId || "").trim();
+  if (chosen && vers.some(function (v) { return v && String(v.versionId || "") === chosen; })) return chosen;
+  return resolveLatestPreviewVersionId();
+}
+
+function renderPreviewVersionBar() {
+  var bar = $("previewVersionBar");
+  if (!bar) return;
+  var sel = resolvePreviewViewSelection(state.extensions, state.activeExtViewId, state.userChoseBuiltinPreview);
+  if (sel.mode === "extension") {
+    bar.classList.add("hidden");
+    bar.innerHTML = "";
+    return;
+  }
+  var pSlice = state.wbState && state.wbState.previews;
+  var vers = (pSlice && Array.isArray(pSlice.versions)) ? pSlice.versions : [];
+  if (vers.length === 0) {
+    bar.classList.add("hidden");
+    bar.innerHTML = "";
+    return;
+  }
+  var latestId = resolveLatestPreviewVersionId();
+  var activeVer = resolveEffectivePreviewVersionId();
+  if (activeVer && !state.activePreviewVersionId) state.activePreviewVersionId = activeVer;
+  bar.classList.remove("hidden");
+  var ordered = vers.slice().reverse();
+  bar.innerHTML =
+    '<select class="preview-ver-select" id="previewVersionSelect" aria-label="切换预览版本" title="切换预览版本（共 ' + vers.length + ' 版）">' +
+      ordered.map(function (v) {
+        var vid = String(v.versionId || "");
+        var rawLbl = sanitizePlainCopy(String(v.label || v.title || vid));
+        var text = (vid === latestId ? ("最新 · " + rawLbl) : rawLbl);
+        return '<option value="' + escapeHtml(vid) + '"' + (vid === activeVer ? ' selected' : '') + '>' + escapeHtml(text) + '</option>';
+      }).join("") +
+    '</select>';
+}
+
+function getBuiltinPreviewUrl() {
+  var base = state.daemonOrigin ? (state.daemonOrigin + API + "/preview") : (API + "/preview");
+  var url = withWorkspaceQuery(base);
+  var effectiveVer = resolveEffectivePreviewVersionId();
+  if (effectiveVer) {
+    url += (url.indexOf("?") >= 0 ? "&" : "?") + "versionId=" + encodeURIComponent(effectiveVer);
+  }
+  return url;
+}
+
+function ensurePreviewFrameLoaded(forceReload) {
+  var frame = $("previewFrame");
+  var fallback = $("previewFallback");
+  if (!frame) return;
+  var pSlice = state.wbState && state.wbState.previews;
+  var hasVersions = Boolean(pSlice && Array.isArray(pSlice.versions) && pSlice.versions.length > 0);
+  if (!hasVersions) {
+    frame.style.display = "none";
+    if (fallback) fallback.style.display = "flex";
+    return;
+  }
+  frame.style.display = "block";
+  if (fallback) fallback.style.display = "none";
+  var url = getBuiltinPreviewUrl();
+  if (forceReload || frame.getAttribute("data-loaded-src") !== url) {
+    frame.setAttribute("data-loaded-src", url);
+    frame.onload = function () { postContextToPreviewFrame(); };
+    frame.src = url;
+  }
+}
+
+function loadExtensionViewIntoPreview(ext, forceReload) {
+  var frame = $("previewFrame");
+  var fallback = $("previewFallback");
+  if (!frame || !ext || !ext.url) return;
+  var url = buildExtensionViewUrl(ext);
+  renderExtOfflineBanner(null);
+  var applyFrame = function () {
+    if (state.activeExtViewId !== ext.id) return;
+    frame.style.display = "block";
+    if (fallback) fallback.style.display = "none";
+    if (forceReload || frame.getAttribute("data-loaded-src") !== url) {
+      frame.setAttribute("data-loaded-src", url);
+      frame.onerror = function () {
+        state.extOfflineMap[ext.id] = "连接被拒绝";
+        renderPreviewSwitcher();
+        renderExtOfflineBanner(ext, "连接被拒绝");
+        ensurePreviewFrameLoaded(true);
+      };
+      frame.onload = function () {
+        delete state.extOfflineMap[ext.id];
+        renderPreviewSwitcher();
+        renderExtOfflineBanner(null);
+        postContextToPreviewFrame();
+      };
+      frame.src = url;
+    }
+  };
+  if (typeof fetch === "function") {
+    var done = false;
+    var timer = setTimeout(function () { if (!done) { done = true; applyFrame(); } }, 1200);
+    fetch(ext.url, { mode: "no-cors", cache: "no-store" }).then(function () {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      delete state.extOfflineMap[ext.id];
+      renderPreviewSwitcher();
+      applyFrame();
+    }).catch(function () {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      state.extOfflineMap[ext.id] = "本机扩展服务未启动";
+      renderPreviewSwitcher();
+      renderExtOfflineBanner(ext, "本机扩展服务未启动");
+      ensurePreviewFrameLoaded(true);
+    });
+  } else {
+    applyFrame();
+  }
+}
+
+function refreshActivePreviewSurface(forceReload) {
+  var sel = resolvePreviewViewSelection(state.extensions, state.activeExtViewId, state.userChoseBuiltinPreview);
+  state.activeExtViewId = sel.activeExtId;
+  renderPreviewSwitcher();
+  renderPreviewVersionBar();
+  if (sel.mode === "extension" && sel.activeExt) {
+    loadExtensionViewIntoPreview(sel.activeExt, forceReload);
+  } else {
+    renderExtOfflineBanner(null);
+    ensurePreviewFrameLoaded(forceReload);
+  }
+}
+
+function switchExtensionView(extId, silent) {
+  state.previewMenuOpen = false;
+  var raw = String(extId || "").trim();
+  if (!raw || raw === "__builtin__") {
+    state.userChoseBuiltinPreview = true;
+    state.activeExtViewId = "";
+    renderExtOfflineBanner(null);
+    renderPreviewSwitcher();
+    renderPreviewVersionBar();
+    ensurePreviewFrameLoaded(true);
+    if (!silent) showToast("已切回内置预览");
+    return;
+  }
+  state.userChoseBuiltinPreview = false;
+  state.activeExtViewId = raw;
+  if (state.activeView !== "preview") setActiveView("preview");
+  renderPreviewSwitcher();
+  var hit = (state.extensions || []).find(function (e) { return e && e.id === state.activeExtViewId && e.url; });
+  if (hit) {
+    loadExtensionViewIntoPreview(hit, true);
+    if (!silent) showToast("已切换到扩展视图：" + (hit.name || hit.id));
+  }
+}
+
+function renderExtensionWidgets() {
+  var host = $("extWidgetsHost");
+  if (!host) return;
+  var widgets = (Array.isArray(state.extensions) ? state.extensions : []).filter(function (e) {
+    return e && e.enabled !== false && e.slot === "panel_widget" && !state.hiddenWidgetIds[e.id] && (e.url || e.endpoint);
+  });
+  if (widgets.length === 0) {
+    host.classList.add("hidden");
+    host.innerHTML = "";
+    return;
+  }
+  host.classList.remove("hidden");
+  host.innerHTML = '<div class="ws-grid">' + widgets.map(function (w) {
+    var bodyHtml = w.url
+      ? '<iframe src="' + escapeHtml(buildExtensionViewUrl(w)) + '" title="' + escapeHtml(w.name || w.id) + '" style="width:100%;height:180px;border:none;border-radius:8px;background:var(--exo-bg-canvas)" loading="lazy"></iframe>'
+      : '<div style="font-size:12.5px;color:var(--exo-ink-secondary)">' + escapeHtml((state.extWidgetData[w.id] && state.extWidgetData[w.id].text) || w.description || "已挂载本地小部件") + '</div>';
+    if (!w.url && w.endpoint && !state.extWidgetData[w.id]) {
+      state.extWidgetData[w.id] = { ok: true, text: "正在读取小部件状态…" };
+      setTimeout(function () { refreshExtensionWidgetRpc(w); }, 0);
+    }
+    return '<div class="panel-card" data-panel-widget="' + escapeHtml(w.id) + '">' +
+      '<div class="section-head"><span style="font-size:13px;font-weight:560">' + escapeHtml(w.name || w.id) + '</span>' +
+      '<div style="display:inline-flex;gap:5px">' +
+        (w.endpoint ? '<button type="button" class="btn-mini" data-refresh-widget="' + escapeHtml(w.id) + '">刷新</button>' : '') +
+        '<button type="button" class="btn-mini" data-hide-widget="' + escapeHtml(w.id) + '">收起</button>' +
+      '</div></div>' +
+      bodyHtml +
+    '</div>';
+  }).join("") + '</div>';
+}
+
+function refreshExtensionWidgetRpc(ext) {
+  if (!ext || !ext.id || !ext.endpoint) return;
+  fetchJson("/api/exoskeleton/organ/call", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ organId: ext.id, action: "widget", idempotent: true, workspaceDir: getTargetWorkspaceDir() || undefined })
+  }).then(function (res) {
+    if (res.ok && res.data && res.data.ok !== false) {
+      state.extWidgetData[ext.id] = { ok: true, text: res.data.reply || JSON.stringify(res.data.data || res.data, null, 2) };
+    } else {
+      state.extWidgetData[ext.id] = { ok: false, text: (res.data && res.data.error) || "小部件服务暂未响应" };
+    }
+    renderExtensionWidgets();
+  });
+}

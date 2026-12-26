@@ -4,10 +4,10 @@
  */
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { dirname, join, relative, resolve, sep } from "node:path";
-
-let atomicSeq = 0;
+import { existsSync, mkdirSync, readdirSync, statSync } from "node:fs";
+import { join, relative, resolve, sep } from "node:path";
+import { atomicWriteFile as sharedAtomicWriteFile, atomicWriteJson as sharedAtomicWriteJson } from "../core/shared-fs.mjs";
+import { isPathWithin } from "../core/shared-text-ws.mjs";
 
 /** Normalize a relative POSIX path and reject traversal, absolute paths, or control chars. */
 export function normalizeRelativePath(rawPath) {
@@ -42,10 +42,7 @@ export function resolveWithin(rootDir, rawRelPath) {
   const cleanRel = normalizeRelativePath(rawRelPath);
   const absRoot = resolve(rootDir);
   const absTarget = resolve(absRoot, cleanRel);
-  const cmpRoot = process.platform === "win32" ? absRoot.toLowerCase() : absRoot;
-  const cmpTarget = process.platform === "win32" ? absTarget.toLowerCase() : absTarget;
-  const prefix = cmpRoot.endsWith(sep) ? cmpRoot : `${cmpRoot}${sep}`;
-  if (cmpTarget !== cmpRoot && !cmpTarget.startsWith(prefix)) {
+  if (!isPathWithin(absRoot, absTarget)) {
     throw new Error(`Resolved path escapes root directory: ${rawRelPath}`);
   }
   return { absPath: absTarget, relPath: cleanRel };
@@ -53,29 +50,11 @@ export function resolveWithin(rootDir, rawRelPath) {
 
 /** Atomically write UTF-8 text via temp file + rename (with Windows EPERM/EBUSY fallback). */
 export function atomicWriteFile(filePath, content) {
-  mkdirSync(dirname(filePath), { recursive: true });
-  const payload = typeof content === "string" ? content : String(content ?? "");
-  const tmp = `${filePath}.${process.pid}.${Date.now()}.${++atomicSeq}.tmp`;
-  writeFileSync(tmp, payload, "utf8");
-  try {
-    renameSync(tmp, filePath);
-  } catch (err) {
-    const code = err && typeof err === "object" ? err.code : "";
-    if (code === "EPERM" || code === "EACCES" || code === "EBUSY") {
-      try {
-        writeFileSync(filePath, payload, "utf8");
-      } finally {
-        try { rmSync(tmp, { force: true }); } catch { /* ignore */ }
-      }
-      return;
-    }
-    try { rmSync(tmp, { force: true }); } catch { /* ignore */ }
-    throw err;
-  }
+  sharedAtomicWriteFile(filePath, typeof content === "string" ? content : String(content ?? ""), "utf8");
 }
 
 export function atomicWriteJson(filePath, data) {
-  atomicWriteFile(filePath, `${JSON.stringify(data, null, 2)}\n`);
+  sharedAtomicWriteJson(filePath, data);
 }
 
 export function sha256(input) {

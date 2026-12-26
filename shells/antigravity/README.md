@@ -8,7 +8,7 @@
 - `assets/logo.svg`：单色高对比线性图标。
 - `mcp_config.json`：注册轻量本地 MCP Server（`exoskeleton-shell_bridge`）。
 - `server/mcp-server.mjs`：纯 Node ESM 零依赖薄桥，优先探测并复用 `~/.exoskeleton/runtime.json` 指向的单实例本地中枢；离线时自动静默拉起 `daemon/server.mjs`，并在启动/退出时自动完成宿主注册与注销。
-- `ui/app.html`（源码在 `ui-src/`）：基于 `@modelcontextprotocol/ext-apps` 打包的单文件自包含 MCP App，支持右侧边栏（`aux_pane`）与左侧全局视图（`global`），自动贴合宿主亮暗主题。
+- `ui/bridge.bundle.js`（源码在 `ui-src/bridge.js`）：基于 `@modelcontextprotocol/ext-apps` 打包的极薄 SEP-1865 通信桥；面板 HTML 由运行中的本地中枢通过 `/api/exoskeleton/ui/shell-html?host=antigravity` 实时下发并注入此桥接脚本，中枢离线时自动降级为内置轻量重连壳，不再维护静态全量 HTML 副本。
 - `skills/exoskeleton/SKILL.md`：反重力会话直连手机、我的记忆与预览的使用指引。
 
 ## 本地重建 UI（开发用）

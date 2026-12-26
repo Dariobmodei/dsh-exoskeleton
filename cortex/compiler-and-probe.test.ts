@@ -201,9 +201,10 @@ describe("Wave 2 Memory: offline read-only compiler, Delta tail override, Clean 
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ query: "量子调谐" }),
-    })).json()) as { blindReview: boolean; hits: Array<{ path: string }>; buckets: { tape: unknown[] } };
+    })).json()) as { blindReview: boolean; hits: Array<{ path: string }>; bucketCounts: { tape: number }; buckets?: unknown };
     expect(blindSearch.blindReview).toBe(true);
-    expect(blindSearch.buckets.tape).toEqual([]);
+    expect(blindSearch.buckets).toBeUndefined();
+    expect(blindSearch.bucketCounts.tape).toBe(0);
     expect(blindSearch.hits.some((h) => h.path === "cortex/domains/whitelisted-spec.md")).toBe(true);
     expect(blindSearch.hits.some((h) => h.path.includes("playbooks/"))).toBe(false);
     expect(blindSearch.hits.some((h) => h.path.includes("hidden-domain.md"))).toBe(false);

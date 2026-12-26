@@ -1,3 +1,4 @@
+import { testHostEnv } from "../scripts/test-support/host-env.mjs";
 import { spawn } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -36,7 +37,7 @@ class StdioMcpBridgeClient {
     this.child = spawn(process.execPath, [MCP_BRIDGE_SCRIPT], {
       stdio: ["pipe", "pipe", "pipe"],
       windowsHide: true,
-      env: { ...process.env, EXOSKELETON_NO_AUTO_START: "1", ...env },
+      env: testHostEnv(env.EXOSKELETON_HOME, env),
     });
     this.rl = createInterface({ input: this.child.stdout!, crlfDelay: Infinity });
     this.rl.on("line", (line) => {
@@ -491,7 +492,7 @@ describe("Multi-workspace routing & MCP closure regression matrix (R1–R6 + Che
     const surfGit = (await (await fetch(`${daemon.origin}/api/exoskeleton/surface/state?workspaceDir=${encodeURIComponent(wsGit)}`)).json()) as any;
     const surfPlain = (await (await fetch(`${daemon.origin}/api/exoskeleton/surface/state?workspaceDir=${encodeURIComponent(wsPlain)}`)).json()) as any;
     expect(surfGit.catalog.find((c: any) => c.id === "undo")?.available).toBe(true);
-    expect(surfPlain.catalog.find((c: any) => c.id === "undo")?.available).toBe(false);
+    expect(surfPlain.catalog.find((c: any) => c.id === "undo")?.available).toBe(true);
 
     // 3. exo_organ(list) plain text directly lists parts, core tools (wb_plan/wb_ticket/wb_sync/wb_surface), and hot organs
     const organList = await mcpHttpCall(daemon.origin, "exo_organ", { op: "list", workspaceDir: wsGit }, 3);

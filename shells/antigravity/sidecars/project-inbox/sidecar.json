@@ -1,0 +1,7 @@
+{
+  "command": "node",
+  "args": ["./receiver.mjs"],
+  "restart_policy": "on-failure",
+  "display_name": "外骨骼 · 原会话收件",
+  "description": "应发件人要求提醒已有会话查收，验收邀请附项目指纹和工单号。正文留在项目内。不新建会话，不操作窗口。"
+}

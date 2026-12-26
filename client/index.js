@@ -11,7 +11,7 @@
     id: "dsh-exoskeleton",
     factory: function (require) {
       var React = require("react");
-      var CLIENT_BUNDLE_HASH = "8c1fac33055f";
+      var CLIENT_BUNDLE_HASH = "b80a1ef441e4";
 /* Shared constants, color tokens and pure helpers for the workbench overlay client. */
 var API = (typeof window !== "undefined" && window.__DSH_WORKBENCH_V2_API__) || "/api/workbench-v2";
 var URLS = {
@@ -1827,7 +1827,8 @@ function loadState() {
     if (Array.isArray(b.roles)) { patch.roles = b.roles; patch.rolesLoaded = true; }
     if (typeof b.workspaceDir === "string" && b.workspaceDir) {
       patch.workspaceDir = b.workspaceDir;
-      if (cur.workspaceDir && b.workspaceDir !== cur.workspaceDir) { patch.selectedTicketId = null; patch.miniTicket = null; patch.roleChatTarget = null; }
+      var normWs = function (p) { return String(p || "").trim().replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase(); };
+      if (cur.workspaceDir && normWs(b.workspaceDir) !== normWs(cur.workspaceDir)) { patch.selectedTicketId = null; patch.miniTicket = null; patch.roleChatTarget = null; }
     }
     if (b.tickets && typeof b.tickets === "object" && b.tickets.columns) { patch.ticketsSnapshot = b.tickets; patch.tickets = flattenTicketSnapshot(b.tickets); }
     else if (Array.isArray(b.tickets)) patch.tickets = b.tickets;

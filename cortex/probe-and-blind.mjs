@@ -100,9 +100,9 @@ export function filterSearchResultForBlindReview(result, policy) {
   const allow = (h) => isAllowedInBlindReview(h?.path || h?.locator || "", policy.whitelist);
   const rawHits = Array.isArray(result.hits) ? result.hits : [];
   const keptHits = rawHits.filter(allow);
-  const keptCortex = (Array.isArray(result.buckets?.cortex) ? result.buckets.cortex : []).filter(allow);
+  const { buckets: _dropBuckets, ...rest } = result;
   return {
-    ...result,
+    ...rest,
     blindReview: true,
     blindWhitelist: policy.whitelist,
     shieldedCount: Math.max(0, rawHits.length - keptHits.length),
@@ -110,7 +110,7 @@ export function filterSearchResultForBlindReview(result, policy) {
     ...(keptHits.length === 0 ? { reason: "blind_review_no_match" } : { reason: undefined }),
     count: keptHits.length,
     hits: keptHits,
-    buckets: { cortex: keptCortex, tape: [], archive: [] },
+    bucketCounts: { cortex: keptHits.length, tape: 0, archive: 0 },
   };
 }
 

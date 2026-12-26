@@ -283,33 +283,73 @@ describe("exo-e2ee-v1 cross-platform vector, remote tunnel, 426 guard, pair-uri,
     });
     expect(staleRes.status).toBe(400);
 
-    // 7. Disallowed inner path / traversal returns encrypted 403
-    const badPathEnv = encryptE2eeEnvelope({
-      keyBuf,
-      keyId,
-      plaintextObj: { method: "POST", path: "/api/workbench-v2/tool", body: { name: "wb_plan" } },
-      ts: Date.now(),
-      nonce: "nonce-badpath-1",
+    // 7. Strict E2EE explicit allowlist blocks local-only admin routes (frp, relay/dispatch, extensions, mcp, undo, tool) with encrypted 403
+    for (const [idx, [badMethod, badPath, badBody]] of ([
+      ["POST", "/api/workbench-v2/tool", { name: "wb_plan" }],
+      ["GET", "/api/exoskeleton/remote/frp/server-script", undefined],
+      ["POST", "/api/exoskeleton/mobile/relay/dispatch", { deviceId: "p1", commandType: "ping" }],
+      ["GET", "/api/exoskeleton/extensions", undefined],
+      ["POST", "/api/exoskeleton/mcp", { jsonrpc: "2.0", id: 1, method: "tools/list" }],
+      ["POST", "/api/exoskeleton/undo/revert", {}],
+    ] as const).entries()) {
+      const badPathEnv = encryptE2eeEnvelope({
+        keyBuf,
+        keyId,
+        plaintextObj: badBody !== undefined ? { method: badMethod, path: badPath, body: badBody } : { method: badMethod, path: badPath },
+        ts: Date.now(),
+        nonce: `nonce-badpath-${idx + 1}`,
+      });
+      const badPathRes = await fetch(`${daemon.origin}/api/exoskeleton/v1/e2ee`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${token}`,
+          "x-exo-enc": "aes-256-gcm-v1",
+          "x-exo-key-id": keyId,
+        },
+        body: JSON.stringify(badPathEnv),
+      });
+      expect(badPathRes.status).toBe(200);
+      const badPathDec = decryptE2eeEnvelope({
+        keyBuf,
+        keyId,
+        envelope: (await badPathRes.json()) as Record<string, unknown>,
+        isResponse: true,
+      }) as { status: number; data: { ok: boolean } };
+      expect(badPathDec.status, `E2EE must block ${badPath}`).toBe(403);
+      expect(badPathDec.data.ok).toBe(false);
+    }
+
+    // 7b. /api/exoskeleton/v1/e2ee/ping stays reachable over remote headers & x-real-ip plaintext hits return 426
+    const pingRemote = await fetch(`${daemon.origin}/api/exoskeleton/v1/e2ee/ping`, {
+      headers: { "x-real-ip": "198.51.100.11" },
     });
-    const badPathRes = await fetch(`${daemon.origin}/api/exoskeleton/v1/e2ee`, {
+    expect(pingRemote.status).toBe(200);
+    const blockedRealIp = await fetch(`${daemon.origin}/api/exoskeleton/mobile/status`, {
+      headers: { "x-real-ip": "198.51.100.11", authorization: `Bearer ${token}` },
+    });
+    expect(blockedRealIp.status).toBe(426);
+
+    // 7c. FRP public URL links cleanly into remoteUrls and exo://pair
+    const frpSave = await fetch(`${daemon.origin}/api/exoskeleton/remote/frp/config`, {
       method: "POST",
-      headers: {
-        "content-type": "application/json",
-        authorization: `Bearer ${token}`,
-        "x-exo-enc": "aes-256-gcm-v1",
-        "x-exo-key-id": keyId,
-      },
-      body: JSON.stringify(badPathEnv),
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ enabled: true, serverAddr: "47.100.99.88", serverPort: 7000, remotePort: 18957, localIngressPort: 19858 }),
     });
-    expect(badPathRes.status).toBe(200);
-    const badPathDec = decryptE2eeEnvelope({
-      keyBuf,
-      keyId,
-      envelope: (await badPathRes.json()) as Record<string, unknown>,
-      isResponse: true,
-    }) as { status: number; data: { ok: boolean } };
-    expect(badPathDec.status).toBe(403);
-    expect(badPathDec.data.ok).toBe(false);
+    expect(frpSave.status).toBe(200);
+    const pairWithFrp = (await (await fetch(`${daemon.origin}/api/workbench-v2/mobile/pair-uri`)).json()) as {
+      remoteUrls: string[];
+      pairUri: string;
+    };
+    expect(pairWithFrp.remoteUrls).toContain("http://47.100.99.88:18957");
+    const decodedFrpPair = decodePairUri(pairWithFrp.pairUri) as { remoteUrls: string[] };
+    expect(decodedFrpPair.remoteUrls).toContain("http://47.100.99.88:18957");
+    // Disable frp cleanly before next assertions
+    await fetch(`${daemon.origin}/api/exoskeleton/remote/frp/config`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ enabled: false }),
+    });
 
     // 8. Honest cloudflared uninstalled response + custom https URL persistence
     const cfMissing = await fetch(`${daemon.origin}/api/exoskeleton/remote/tunnel`, {

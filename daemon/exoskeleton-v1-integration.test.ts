@@ -1,3 +1,4 @@
+import { testHostEnv } from "../scripts/test-support/host-env.mjs";
 import { execFile } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import http from "node:http";
@@ -39,7 +40,7 @@ function runHookProcess(
         cwd: join(REPO_ROOT, "shells", "antigravity"),
         timeout: 4000,
         windowsHide: true,
-        env: { ...process.env, ...env },
+        env,
       },
       (err, stdout, stderr) => {
         if (err) {
@@ -285,10 +286,14 @@ describe("Exoskeleton v1.0 closed-loop integration: :8952 cortex gateway, bg_scr
     });
     liveDaemons.push(daemon);
 
-    const hookEnv = {
+    const hookHome = join(root, "hook-home");
+    mkdirSync(join(wsDir, ".workbench"), { recursive: true });
+    mkdirSync(hookHome, { recursive: true });
+    const hookEnv = testHostEnv(hookHome, {
       EXOSKELETON_HOME: exoHome,
       EXOSKELETON_RUNTIME_FILE: runtimeFilePath,
-    };
+      EXOSKELETON_WORKSPACE: wsDir,
+    });
 
     // 1. SessionStart -> strict protojson injectSteps with cortex/00_INDEX.md (< 1600 chars)
     const startRes = await runHookProcess(
@@ -346,7 +351,9 @@ describe("Exoskeleton v1.0 closed-loop integration: :8952 cortex gateway, bg_scr
     expect(denyDirectPort.parsed.decision).toBe("deny");
 
     // 3. PreInvocation & Stop -> parse simulated transcript.jsonl tokens, deduplicate, and report to vitals/telemetry
-    const transcriptPath = join(root, "transcript.jsonl");
+    const transcriptDir = join(hookHome, ".gemini", "antigravity", "brain", "conv-hook-1", ".system_generated", "logs");
+    mkdirSync(transcriptDir, { recursive: true });
+    const transcriptPath = join(transcriptDir, "transcript.jsonl");
     writeFileSync(
       transcriptPath,
       [
@@ -362,6 +369,19 @@ describe("Exoskeleton v1.0 closed-loop integration: :8952 cortex gateway, bg_scr
       ].join("\n") + "\n",
       "utf8",
     );
+
+    // Realistic bytes at an unrelated path must not be attributed to this conversation.
+    const unrelated = join(root, "transcript.jsonl");
+    writeFileSync(unrelated, readFileSync(transcriptPath));
+    const ignored = await runHookProcess(
+      "PreInvocation",
+      { hookEventName: "PreInvocation", conversationId: "conv-hook-1", cwd: wsDir, transcriptPath: unrelated },
+      hookEnv,
+    );
+    expect(ignored.parsed).toEqual({});
+    const emptyVitals = await fetch(daemon.origin + "/api/exoskeleton/vitals");
+    expect(emptyVitals.status).toBe(200);
+    expect((await emptyVitals.json() as { tokenStats: { available: boolean } }).tokenStats.available).toBe(false);
 
     const preInv = await runHookProcess(
       "PreInvocation",

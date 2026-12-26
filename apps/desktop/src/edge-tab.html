@@ -184,21 +184,50 @@
         }
       });
 
-      stage.addEventListener("drop", (e) => {
+      stage.addEventListener("drop", async (e) => {
         e.preventDefault();
         pill.classList.remove("drag-hover");
         if (dragOpenTimer) {
           clearTimeout(dragOpenTimer);
           dragOpenTimer = null;
         }
-        const files = [];
-        if (e.dataTransfer?.files?.length) {
-          for (const f of e.dataTransfer.files) {
-            const p = api.resolveDroppedPath(f);
-            files.push({ name: f.name, path: p || "", size: f.size || 0 });
-          }
-        }
+        const dropped = Array.from(e.dataTransfer?.files || []);
         const text = e.dataTransfer?.getData("text/plain") || "";
+        const files = [];
+        if (dropped.length > 8) {
+          api.openPeekWithDrop({ kind: "drop", files: [{ name: dropped.length + " 个文件", error: "最多 8 件，整批未附上" }] });
+          return;
+        }
+        const formats = { png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", webp: "image/webp", pdf: "application/pdf" };
+        let bytes = 0;
+        for (const f of dropped) {
+          const file = { name: f.name, type: f.type, size: f.size };
+          const ext = /\.([^.]+)$/.exec(f.name)?.[1].toLowerCase();
+          const mime = Object.hasOwn(formats, ext) && formats[ext];
+          if (mime) {
+            file.mimeType = mime;
+            if (f.size > 8 * 1024 * 1024) file.error = "单件上限 8 MiB，未附上";
+            else if ((bytes += f.size) > 12 * 1024 * 1024) file.error = "图片与 PDF 合计上限 12 MiB";
+            else {
+              try {
+                file.dataB64 = await new Promise((resolve, reject) => {
+                  const reader = new FileReader();
+                  reader.onload = () => resolve(String(reader.result).split(",")[1] || "");
+                  reader.onerror = reader.onabort = () => reject(new Error("读取失败"));
+                  reader.readAsDataURL(f);
+                });
+              } catch { file.error = "读取失败，请重新拖入"; }
+            }
+          } else if (!/\.(json|txt|md|csv|js|ts|py|yml|yaml|html|css)$/i.test(f.name) && !/^text\//.test(f.type)) {
+            file.error = "暂不支持，未附上";
+          } else if (f.size > 400000) {
+            file.error = "超过大小限制，未附上";
+          } else {
+            try { file.content = new TextDecoder("utf-8", { fatal: true }).decode(await f.arrayBuffer()); }
+            catch { file.error = "读取失败，请用 UTF-8 文本"; }
+          }
+          files.push(file);
+        }
         api.openPeekWithDrop({ kind: "drop", text, files });
       });
 

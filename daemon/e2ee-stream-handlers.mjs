@@ -1,0 +1,689 @@
+/**
+ * Production business handlers for Full-Duplex E2EE Realtime Stream (`daemon/e2ee-stream-handlers.mjs`).
+ *
+ * Zero fabricated data: wires `session.attach`, `session.send`, `decision.resolve`, `control.action`,
+ * and cross-device `decision.sync` pushes directly into the authoritative daemon kernel, A1 approval
+ * state machine, Session Relay, Safety Guard, and Git Undo endpoints.
+ * Pure Node ESM, zero external dependencies.
+ */
+import { mobileReceiver, receiverHost, mergeMobileSessions, originalRequired, selectedMobileHistory } from "./mobile-project-receiver.mjs";
+import { createMaterialStore, sendMaterialOnce } from "./session-material.mjs";
+import { codexHost, codexPairRequired, codexReadCommand, listMobileCodex, mobileCodexHistory, mobileCodexTurn } from "./mobile-codex-target.mjs";
+import { checkMobileReceipt, mobileReceipt, resolveMobileTarget, sameProject } from "./mobile-session-target.mjs";
+import { duringCatalogRead, duringRead } from "./mobile-workspace-read.mjs";
+import { readMobileTurn, sendMobileTurn, supportsMobileTurns } from "./mobile-turn-route.mjs";
+import { validateStreamSelection, explicitHostReply } from "./host-execution.mjs";
+import { cleanStr as cleanStrShared } from "../core/shared-text-ws.mjs";
+
+const cleanStr = (v, max = 240) => cleanStrShared(v, max);
+
+const MAX_STREAM_VISIBLE_SESSIONS = 60;
+
+function parseSessionTs(raw) {
+  const s = cleanStr(raw, 80);
+  if (!s) return 0;
+  const norm = s.replace(/(\.\d{3})\d+([zZ]|[+-]\d{2}:\d{2})$/, "$1$2");
+  const ms = Date.parse(norm);
+  return Number.isFinite(ms) ? ms : 0;
+}
+
+function sortSessionsByActivity(list) {
+  if (!Array.isArray(list) || list.length <= 1) return Array.isArray(list) ? list.slice() : [];
+  return list
+    .map((item, idx) => ({ item, idx }))
+    .sort((a, b) => {
+      const ar = cleanStr(a.item?.runState, 40).toUpperCase() === "RUN_STATE_RUNNING" ? 1 : 0;
+      const br = cleanStr(b.item?.runState, 40).toUpperCase() === "RUN_STATE_RUNNING" ? 1 : 0;
+      if (ar !== br) return br - ar;
+      const at = parseSessionTs(a.item?.updatedAt || a.item?.updateTime);
+      const bt = parseSessionTs(b.item?.updatedAt || b.item?.updateTime);
+      if (at !== bt) return bt - at;
+      return a.idx - b.idx;
+    })
+    .map((x) => x.item);
+}
+
+function mapTimelineToMessages(timelineTail, limit) {
+  if (!Array.isArray(timelineTail) || timelineTail.length === 0) return [];
+  return timelineTail.slice(-limit).map((ev) => ({
+    id: cleanStr(ev?.id || ev?.eventId, 80),
+    role: ev?.actor && /^human/i.test(String(ev.actor)) ? "user" : "assistant",
+    actor: cleanStr(ev?.actor || "exoskeleton", 80),
+    kind: cleanStr(ev?.kind || "event", 40),
+    topic: cleanStr(ev?.topic, 80),
+    text: cleanStr(ev?.summary || ev?.data?.question || ev?.data?.answer || ev?.data?.text || "", 1200),
+    at: cleanStr(ev?.recordedAt || ev?.at, 60),
+  })).filter((m) => m.text);
+}
+
+function collectPendingDecisions(stateSnap, overview, rows) {
+  const out = [];
+  const seen = new Set();
+  const push = (item) => {
+    const qid = cleanStr(item?.questionId || item?.approvalId || item?.id, 100);
+    const key = JSON.stringify([item?.workspaceDir || "",qid]);
+    if (!qid || seen.has(key)) return;
+    seen.add(key);
+    out.push({
+      questionId: qid,
+      topic: cleanStr(item?.topic || item?.toolName || "待确认事项", 100),
+      question: cleanStr(item?.question || item?.reason || item?.summary || "", 400),
+      options: Array.isArray(item?.options) && item.options.length > 0 ? item.options.slice(0, 6) : ["同意", "拒绝"],
+      ...(item?.artifactVersion ? { artifactVersion: cleanStr(item.artifactVersion, 80) } : {}),
+      ...(item?.workspaceDir ? { workspaceDir: cleanStr(item.workspaceDir, 400) } : {}),
+      ...(item?.createdAt ? { createdAt: cleanStr(item.createdAt, 60) } : {}),
+    });
+  };
+  for (const q of Array.isArray(stateSnap?.questions) ? stateSnap.questions : []) {
+    push({ ...q, workspaceDir: q.workspaceDir || stateSnap.workspaceDir });
+  }
+  for (const a of Array.isArray(stateSnap?.pendingApprovals) ? stateSnap.pendingApprovals : []) push(a);
+  for (const {state,workspaceDir} of rows || []) {
+    for (const q of Array.isArray(state?.questions) ? state.questions : []) push({...q,workspaceDir:q.workspaceDir||workspaceDir});
+    // Unscoped approvals can appear in every kernel. Keep them global.
+    for (const a of Array.isArray(state?.pendingApprovals) ? state.pendingApprovals : []) push(a);
+  }
+  for (const proj of Array.isArray(overview?.needHumanByProject) ? overview.needHumanByProject : []) {
+    for (const q of Array.isArray(proj?.questions) ? proj.questions : []) push({ ...q, workspaceDir: q.workspaceDir || proj.workspaceDir });
+  }
+  return out;
+}
+
+/**
+ * Create the 5 real production handlers for `createE2eeStreamServer` plus a daemon-event
+ * subscriber that mirrors authoritative desktop changes into `decision.sync`.
+ */
+export function createE2eeStreamHandlers(deps = {}) {
+  const {
+    exoHome = "",
+    sessionRelay,
+    projectResume,
+    handoffPack,
+    safety,
+    resolveWorkspaceEntry,
+    getActiveWorkspaceDir,
+    buildWorkspacesPayload,
+    dispatchInternalPostJson,
+    dispatchInternalGetJson,
+    invokeKernelToolForWorkspace,
+    usbIgnite = null,
+    mobileFileShare = null,
+  } = deps;
+
+  // Per-(deviceId, hostId) live conversation continuity for mobile full-duplex chat
+  const liveSessionByDeviceHost = new Map();
+  const store = deps.materialStore || createMaterialStore({ exoHome });
+  const workspaceRows = deps.getAllStateSnapshots ? duringRead(deps.getAllStateSnapshots) : null;
+  const displayCatalog = duringCatalogRead((hostId,workspaceDir) =>
+    sessionRelay.listAllSessions(hostId || workspaceDir ? {hostId,workspaceDir} : {}));
+  const displayCodex = duringCatalogRead((_,workspaceDir) => listMobileCodex(deps.codexMobile,workspaceDir));
+
+  async function onSessionAttach({ deviceId, paired = false, hostId, sessionId, workspaceDir, tailLimit = 40 }) {
+    const filterHost = hostId && hostId !== "auto" ? hostId : "";
+    const api = paired && deviceId ? deps.codexMobile : null;
+    if (filterHost === "codex" && !api) throw new Error(codexPairRequired().error);
+    const [catalog, codex, receiver] = await Promise.all([
+      sessionRelay && filterHost !== "codex"
+        ? (sessionId ? displayCatalog() : displayCatalog(filterHost,workspaceDir)).catch(() => null) : null,
+      api && (!filterHost || filterHost === "codex") ? displayCodex("codex",sessionId ? "" : workspaceDir) : null,
+      paired && deviceId && (!filterHost || filterHost === "antigravity") ? mobileReceiver(deps.projectReceiver, sessionId ? "" : workspaceDir) : null,
+    ]);
+    if (filterHost === "codex" && !codex?.ok) throw new Error(codex?.error || "无法读取 Codex 对话。");
+    const hosts = (Array.isArray(catalog?.hosts) ? catalog.hosts : []).filter(h => h?.hostId !== "codex");
+    const sessions = sortSessionsByActivity(
+      mergeMobileSessions((Array.isArray(catalog?.sessions) ? catalog.sessions : []).filter(s => s?.hostId !== "codex"), receiver),
+    );
+    const ag = hosts.find(h => h.hostId === "antigravity");
+    if (receiver && (ag || receiver.ready || receiver.sessions.length)) {
+      const info = receiverHost(ag, receiver, !!ag?.supportsCreateLive);
+      if (ag) hosts[hosts.indexOf(ag)] = info;
+      else hosts.push(info);
+    }
+    const codexList = sortSessionsByActivity(codex?.sessions || []);
+    // Keep automatic selection on legacy hosts. Only an explicit choice can target Codex.
+    const visibleSessions = sortSessionsByActivity([...sessions, ...codexList]).slice(0, MAX_STREAM_VISIBLE_SESSIONS);
+    if (codex?.ok) hosts.push(codexHost(codexList));
+    const liveHostIds = new Set(
+      hosts.filter((h) => h && !["codex", "antigravity"].includes(h.hostId) && (h.supportsCreateLive || h.supportsExistingDirect)).map((h) => h.hostId),
+    );
+
+    const selected = resolveMobileTarget({ hostId, sessionId, workspaceDir }, visibleSessions);
+    if (!selected.ok) throw new Error(selected.error);
+    if (sessionId && !selected.picked) throw new Error("所选对话不在电脑当前列表中，请刷新后确认。");
+    let picked = selected.picked || null;
+    if (!picked && filterHost) picked = sessions.find((s) => s.hostId === filterHost) || null;
+    if (!picked && !filterHost) {
+      picked = sessions.find((s) => liveHostIds.has(s.hostId)) || null;
+    }
+    const defaultLiveHost = !filterHost ? hosts.find((h) => liveHostIds.has(h.hostId)) : null;
+    if (!picked && !filterHost && !defaultLiveHost && sessions.length > 0) picked = sessions[0];
+
+    const isCodex = picked?.hostId === "codex" || filterHost === "codex";
+    const isStandaloneSession = Boolean(sessionId && picked && !picked.workspaceDir && !workspaceDir);
+    const targetWs = cleanStr(workspaceDir || picked?.workspaceDir || ((isCodex || isStandaloneSession) ? "" : getActiveWorkspaceDir?.()) || "", 400);
+    const resolvedWs = (isCodex || isStandaloneSession) ? null : targetWs && resolveWorkspaceEntry
+      ? await resolveWorkspaceEntry({ workspaceDir: targetWs }).catch(() => null)
+      : (resolveWorkspaceEntry ? await resolveWorkspaceEntry({}).catch(() => null) : null);
+    if (targetWs && resolvedWs?.ok && !sameProject(targetWs, resolvedWs.workspaceDir)) {
+      throw new Error("当前项目与所选项目不同，请刷新后确认。");
+    }
+    const activeWsDir = isStandaloneSession ? "" : (resolvedWs?.ok ? resolvedWs.workspaceDir : targetWs);
+    const rows = workspaceRows ? await workspaceRows() : undefined;
+    const overviewWsDir = activeWsDir || cleanStr(getActiveWorkspaceDir?.(), 400);
+    const main = rows?.find(item=>item?.workspaceDir && sameProject(item.workspaceDir,overviewWsDir));
+    const stateSnap = resolvedWs?.ok ? (main?.state ?? resolvedWs.kernel?.getState?.() ?? null) : (main?.state ?? null);
+    const overview = projectResume?.buildWorkspacesOverview ? projectResume.buildWorkspacesOverview(rows) : null;
+    const wsPayload = buildWorkspacesPayload ? buildWorkspacesPayload(rows) : null;
+
+    const draftList = Array.isArray(stateSnap?.blueprint?.scratchpad) ? stateSnap.blueprint.scratchpad : [];
+    const pendingDecisions = collectPendingDecisions({ ...stateSnap, workspaceDir: overviewWsDir }, overview, rows);
+    const previews = Array.isArray(stateSnap?.previews?.versions) ? stateSnap.previews.versions : [];
+    let messages = isStandaloneSession ? [] : mapTimelineToMessages(stateSnap?.timelineTail, tailLimit);
+    let historyInfo;
+    if (paired && deviceId && sessionId && deps.sessionHistory && ["antigravity", "dsh"].includes(picked?.hostId)) {
+      if (targetWs || picked?.hostId === "antigravity") {
+        const actual = await selectedMobileHistory(deps.sessionHistory, { hostId: picked.hostId, sessionId, workspaceDir: targetWs });
+        if (actual.ok) {
+          messages = actual.messages.slice(-tailLimit);
+          historyInfo = { scope: actual.scope || "unavailable", notice: actual.notice || "" };
+        } else if (!targetWs) {
+          messages = [];
+          historyInfo = { scope: "standalone", notice: "独立会话（未绑定工作区），可直接发送消息并唤醒原会话。" };
+        } else {
+          messages = [];
+          historyInfo = { scope: actual.scope || "unavailable", notice: actual.notice || actual.error || "" };
+        }
+        if (!messages.length && historyInfo.notice && targetWs) {
+          messages.push({ id: "session-history-notice", role: "system", kind: "notice", text: historyInfo.notice });
+        }
+      } else {
+        historyInfo = { scope: "standalone", notice: "独立会话（未绑定工作区），可直接发送消息并唤醒原会话。" };
+      }
+    }
+    if (isCodex && sessionId) {
+      const history = await mobileCodexHistory(api, { deviceId, sessionId, workspaceDir: targetWs });
+      if (history.ok) {
+        messages.push(...history.messages.slice(-tailLimit));
+      } else {
+        const last = await mobileCodexTurn(api, { deviceId, sessionId, workspaceDir: targetWs, read: true, allowLast: true });
+        if (last.ok) messages.push({ id: last.deliveryId, role: "assistant", actor: "Codex", kind: "reply",
+          requestId: last.requestId, deliveryId: last.deliveryId, text: last.reply, completed: last.completed });
+      }
+    }
+
+    const workspaceSummary = cleanStr(overview?.summaryLine, 240)
+      || (activeWsDir ? `当前工作区：${activeWsDir.split(/[\\/]+/).filter(Boolean).pop()}` : "工作区就绪");
+
+    const pickedHostObj = picked ? hosts.find((h) => h && h.hostId === picked.hostId) : null;
+    const exposePickedSessionId = Boolean(sessionId) || (picked?.hostId !== "antigravity" && Boolean(pickedHostObj?.supportsExistingDirect));
+
+    return {
+      hostId: picked?.hostId || filterHost || defaultLiveHost?.hostId || hosts[0]?.hostId || "exoskeleton",
+      sessionId: exposePickedSessionId ? (picked?.id || sessionId || "") : "",
+      workspaceDir: activeWsDir,
+      workspaceSummary,
+      title: picked?.title || (activeWsDir ? activeWsDir.split(/[\\/]+/).filter(Boolean).pop() : "桌面外骨骼"),
+      runState: picked?.runState || "RUN_STATE_IDLE",
+      hosts: hosts.map((h) => ({
+        hostId: h.hostId,
+        hostName: h.hostName,
+        online: Boolean(h.online),
+        callable: Boolean(h.supportsCreateLive || h.supportsExistingDirect),
+        status: h.status || ((h.supportsCreateLive || h.supportsExistingDirect) ? "在线 · 可直连" : (h.online ? "在线 · 仅留信" : "离线")),
+        supportsCreateLive: Boolean(h.supportsCreateLive),
+        supportsExistingDirect: Boolean(h.supportsExistingDirect),
+        models: Array.isArray(h.models) ? h.models.slice(0, 12) : [],
+        sessionCount: Array.isArray(h.sessions) ? h.sessions.length : 0,
+      })),
+      sessions: visibleSessions.filter(s => !filterHost || s.hostId === filterHost).slice(0, MAX_STREAM_VISIBLE_SESSIONS),
+      workspaces: Array.isArray(wsPayload?.workspaces) ? wsPayload.workspaces : [],
+      activeWorkspaceDir: wsPayload?.activeWorkspaceDir || activeWsDir,
+      blueprintDraftCount: draftList.length,
+      blueprintDrafts: draftList.slice(0, 12).map((d) => ({
+        draftId: cleanStr(d?.id || d?.draftId, 80),
+        topic: cleanStr(d?.topic, 80),
+        summary: cleanStr(d?.summary, 240),
+        at: cleanStr(d?.recordedAt || d?.at, 60),
+      })),
+      questions: pendingDecisions,
+      pendingDecisions,
+      recentPreviews: previews.slice(-6).map((v) => ({
+        versionId: cleanStr(v?.versionId, 80),
+        label: cleanStr(v?.label, 120),
+        kind: cleanStr(v?.kind, 32),
+        filePath: cleanStr(v?.filePath, 240),
+      })),
+      safety: safety?.getStatus ? safety.getStatus() : null,
+      overviewSummary: workspaceSummary,
+      ...historyInfo,
+      ...(paired && deviceId && supportsMobileTurns(sessionRelay,picked?.hostId || filterHost) ? {receiptSupported:true} : {}),
+      messages,
+    };
+  }
+
+  async function onSessionSend(input) {
+    const { deviceId, paired = false, requestId, hostId, sessionId, workspaceDir, inputMode, attachments, model, provider, mode, autoActivateIdle = true, queueOnly = false, emitDelta=()=>{}, action, deliveryId, explicitTarget=true }=input;
+    let text=input.text;
+    const problem=validateStreamSelection(input,{hostId,sessionId,requestId});
+    if (problem) return problem;
+    if (action==="receipt") {
+      if (!explicitTarget) return {ok:false,status:400,error:"请明确指定要查收的原会话。"};
+      return readMobileTurn(sessionRelay,paired?deviceId:null,{requestId,hostId,sessionId,workspaceDir,mode,text,attachments,deliveryId});
+    }
+    if (action && action!=="send") return {ok:false,status:400,error:"无法识别本次对话动作，未发送。"};
+    let material;
+    if (attachments != null && (!Array.isArray(attachments) || attachments.length)) {
+      if (!paired || !deviceId || !sessionId || !hostId || hostId === "auto" || (mode && mode !== "existing") || queueOnly ||
+          !Array.isArray(attachments) || attachments.some(f=>f?.slot != null))
+        return { ok:false, error:"请先通过配对通道明确选择要接收附件的原会话。" };
+      try {
+        material = store.prepare({ deviceId, requestId, hostId, sessionId, workspaceDir, text, attachments });
+        text = material.message;
+      } catch (e) {
+        return { ok:false, error: e?.code ? "无法核实附件原件，整批未投递。" : e.message };
+      }
+    }
+    if (cleanStr(hostId, 80) === "codex") {
+      if (!paired || !deviceId || !deps.codexMobile) return codexPairRequired();
+      const read = codexReadCommand(text);
+      emitDelta?.({ kind: "stage", stage: "dispatched", text: read ? "正在查询原对话回复…" : "正在交给选中的 Codex 原对话…" });
+      const turn = await mobileCodexTurn(deps.codexMobile, {
+        deviceId, sessionId, workspaceDir, mode, text, requestId: read ? "" : requestId,
+        timeoutMs: 102000, read, allowLast: true, queueOnly,
+      });
+      if (turn.completed || turn.partial) emitDelta?.({ kind: "token", stage: turn.partial ? "progress" : "reply", text: turn.reply, delta: turn.reply, done: false });
+      emitDelta?.({ kind: "done", stage: turn.completed ? "completed" : turn.ok ? (turn.partial ? "progress" : turn.deliveryStatus || "queued") : "failed",
+        ok: turn.ok, done: true, summary: cleanStr(turn.reply || turn.error, 180),
+        deliveryStatus: turn.deliveryStatus, deliveryId: turn.deliveryId, queued: turn.queued, error: turn.error });
+      return turn.ok && material ? { ...turn, ...material.receipt } : turn;
+    }
+    const cat = sessionRelay ? await sessionRelay.listAllSessions({}).catch(() => null) : null;
+    const receiver = paired && deviceId && (!hostId || hostId === "auto" || hostId === "antigravity")
+      ? await mobileReceiver(deps.projectReceiver) : null;
+    const target = resolveMobileTarget({ hostId, sessionId, workspaceDir, mode },
+      mergeMobileSessions(Array.isArray(cat?.sessions) ? cat.sessions : [], receiver));
+    if (!target.ok) return target;
+    if (material && !target.picked)
+      return {ok:false,reason:"material_target_not_found",error:"无法核实所选原会话，附件未投递。请刷新对话列表。"};
+    if (target.sessionId && !sessionRelay) {
+      return { ok: false, reason: "missing_relay", error: "电脑未启用指定对话投递，未发送。" };
+    }
+    if (receiver && target.hostId === "antigravity" && !target.sessionId &&
+        (mode !== "new" || !cat?.hosts?.some(h => h.hostId === "antigravity" && h.supportsCreateLive))) return originalRequired();
+    const savedAttachments = material?.saved || [];
+    const messageText = (text || (inputMode === "voice" ? "[语音输入]" : "[附件消息]")).trim();
+    const targetWs = target.workspaceDir || (target.sessionId ? "" : cleanStr(getActiveWorkspaceDir?.(), 400));
+    const catHosts = Array.isArray(cat?.hosts) ? cat.hosts : [];
+    const liveHost = catHosts.find(h => h && h.hostId !== "codex" && (h.supportsCreateLive || h.supportsExistingDirect));
+    const resolvedHost = target.hostId || liveHost?.hostId || "";
+    if (resolvedHost === "codex") return { ok: false, error: "请明确选择 Codex 原对话。" };
+    const host = catHosts.find(h => h?.hostId === resolvedHost);
+    const key = JSON.stringify([deviceId, resolvedHost, targetWs]);
+    const remembered = !target.sessionId && target.mode !== "new" && host?.supportsExistingDirect
+      && resolvedHost !== "antigravity" ? liveSessionByDeviceHost.get(key) : "";
+    const resolvedSessionId = target.sessionId || remembered || "";
+    const resolvedMode = resolvedSessionId ? "existing" : "new";
+    const destination=validateStreamSelection(input,{hostId:resolvedHost,sessionId:resolvedSessionId,requestId});
+    if (destination) return destination;
+    if (queueOnly && !resolvedSessionId &&
+        (!resolvedHost || resolvedHost==="antigravity" || host?.supportsCreateLive || host?.supportsExistingDirect))
+      return {ok:false,status:400,reason:"creation_queue_conflict",error:"只留信不能启动新会话，请指定原会话。"};
+    const configured=!!(model || provider || material || resolvedSessionId || target.hostId || queueOnly);
+    if (!sessionRelay && configured)
+      return {ok:false,reason:"missing_relay",error:"无法按指定目标和要求转发，未改投。"};
+    emitDelta({
+      kind: "stage",
+      stage: "dispatched",
+      text: resolvedHost ? `已送达电脑端，正在发往 ${resolvedHost}…` : "已送达电脑端，正在交给在线宿主处理…",
+      ...(savedAttachments.length ? { attachmentCount: savedAttachments.length } : {}),
+    });
+
+    let result = null;
+    const tracked = paired && deviceId && explicitTarget && sessionId && targetWs && supportsMobileTurns(sessionRelay,hostId);
+    if (sessionRelay) {
+      const sendPayload = {
+        ...(resolvedHost ? { targetHostId: resolvedHost } : {}),
+        ...(resolvedSessionId ? { sessionId: resolvedSessionId } : {}),
+        ...(targetWs ? { workspaceDir: targetWs } : {}),
+        ...(model ? { model } : {}),
+        ...(resolvedHost==="antigravity" && model && !resolvedSessionId ? {requireNativeCreation:true} : {}),
+        ...(provider ? { provider } : {}),
+        ...(resolvedMode ? { mode: resolvedMode } : {}),
+        message: messageText,
+        waitForReply: true,
+        autoActivateIdle: autoActivateIdle !== false && queueOnly !== true,
+        ...(queueOnly === true ? { queueOnly: true } : {}),
+        fromHost: tracked ? "shellmind:stream" : `shellmind:${deviceId}`,
+        idempotencyKey: requestId,
+      };
+      result = tracked
+        ? await sendMobileTurn(sessionRelay,deviceId,target,sendPayload,{material,legacyHint:true})
+        : checkMobileReceipt(await sendMaterialOnce(material,()=>sessionRelay.sendToSession(sendPayload)),
+            {hostId:resolvedHost,sessionId:resolvedSessionId,workspaceDir:targetWs});
+      if (material && result.ok && !result.deliveryId)
+        result = {ok:false,reason:"missing_receipt",error:"电脑未返回附件投递号，请查原对话。"};
+      // Never recreate a failed turn. An implicit, expired session can be forgotten for the next user action.
+      if (remembered && !result.ok && /not.?found|不存在|找不到|invalid.?session|404/i.test(result.reason || result.error || "")) {
+        liveSessionByDeviceHost.delete(key);
+      }
+      if (!target.sessionId && result.ok && result.targetSessionId && resolvedHost !== "antigravity"
+        && result.targetHostId === resolvedHost && ["created_live", "sent_live"].includes(result.deliveryStatus)) {
+        liveSessionByDeviceHost.set(key, cleanStr(result.targetSessionId, 120));
+      }
+    }
+
+    const effectiveSessionId = resolvedSessionId;
+
+    if (!configured && (!result || result.reason === "no_target_host")) {
+      if (dispatchInternalPostJson) {
+        const fb = await dispatchInternalPostJson("/api/exoskeleton/mobile/chat", {
+          targetHostId: resolvedHost || "auto",
+          text: messageText,
+        });
+        const d = fb?.data || {};
+        result = {
+          ok: fb?.status >= 200 && fb.status < 300 && d.ok === true,
+          hostId: d.hostId || resolvedHost || "exoskeleton",
+          sessionId: d.conversationId || effectiveSessionId || `ws:${targetWs || "default"}`,
+          deliveryStatus: d.queued ? "queued_timeline" : "sent_live",
+          reply: explicitHostReply(d),
+          ...(d.error ? { error: d.error } : {}),
+        };
+      }
+    }
+
+    const ok = result?.ok === true;
+    const outHostId = cleanStr(result?.targetHostId || result?.hostId || resolvedHost || "exoskeleton", 80);
+    const outSessionId = cleanStr(result?.targetSessionId || result?.sessionId || effectiveSessionId || `ws:${targetWs || "default"}`, 120);
+    const { detail, reply } = tracked
+      ? {detail:{...mobileReceipt(result).detail,queued:result.queued,receiptSupported:true,state:result.state,
+          workspaceDir:targetWs,conversationId:target.sessionId,completed:result.completed===true,
+          readConfirmed:result.readConfirmed===true},reply:result.reply}
+      : mobileReceipt(result);
+
+    const finalAnswer=!!(ok && !detail.queued && (tracked ? result.completed : explicitHostReply(result)));
+    if (ok && finalAnswer && reply) {
+      emitDelta({
+        kind: "token",
+        stage: "reply",
+        hostId: outHostId,
+        sessionId: outSessionId,
+        text: reply,
+        delta: reply,
+        summary: reply.slice(0, 180),
+        done: false,
+        ...detail,
+      });
+    }
+
+    let artifacts = [];
+    if (finalAnswer && targetWs && resolveWorkspaceEntry) {
+      try {
+        const ws = await resolveWorkspaceEntry({ workspaceDir: targetWs });
+        const versions = ws?.ok ? ws.kernel?.getState?.()?.previews?.versions : null;
+        if (Array.isArray(versions) && versions.length > 0) {
+          artifacts = versions.slice(-3).map((v) => ({
+            versionId: cleanStr(v?.versionId, 80),
+            label: cleanStr(v?.label, 120),
+            kind: cleanStr(v?.kind, 32),
+            filePath: cleanStr(v?.filePath, 240),
+          }));
+        }
+      } catch { /* best-effort artifacts snapshot */ }
+    }
+
+    emitDelta({
+      kind: "done",
+      stage: ok ? (tracked && !result.completed ? result.state : detail.queued ? "queued" : finalAnswer ? "completed" : "accepted") : "failed",
+      ok,
+      done: true,
+      hostId: outHostId,
+      sessionId: outSessionId,
+      summary: ok ? (reply ? reply.slice(0, 180) : detail.note || "已受理，等待正式答复") : cleanStr(result?.error || "宿主发送失败", 180),
+      ...detail,
+      ...(artifacts.length ? { artifacts, artifact: artifacts[artifacts.length - 1] } : {}),
+      ...(ok ? {} : { error: cleanStr(result?.error || "宿主发送失败", 300) }),
+    });
+
+    if (tracked) return {...result,activatedLive:!result.queued && result.deliveryStatus==="sent_live",...(artifacts.length ? {artifacts} : {})};
+    return {
+      ok,
+      hostId: outHostId,
+      sessionId: outSessionId,
+      workspaceDir: targetWs,
+      ...detail,
+      activatedLive: ok && !detail.queued && result?.deliveryStatus === "sent_live",
+      ...(ok && !detail.queued && !finalAnswer ? {completed:false,state:result?.deliveryStatus==="sent_live"?"delivered":"accepted"} : {}),
+      ...(reply ? { reply } : {}),
+      ...(artifacts.length ? { artifacts } : {}),
+      ...(ok && material ? { workspaceDir:targetWs, ...material.receipt } : {}),
+      ...(ok ? {} : { error: cleanStr(result?.error || result?.message || "宿主发送失败", 300) }),
+    };
+  }
+
+  async function onDecisionResolve({ deviceId, questionId, choice, note, workspaceDir, override, currentArtifactVersion, seenArtifactVersion, artifactVersion, confirmVersionChange }) {
+    if (!dispatchInternalPostJson) {
+      return { ok: false, httpStatus: 500, status: "error", resolved: false, matched: false, error: "缺少内部审批派发器" };
+    }
+    const resp = await dispatchInternalPostJson("/api/exoskeleton/mobile/approve", {
+      questionId,
+      choice,
+      ...(note ? { note } : {}),
+      ...(workspaceDir ? { workspaceDir } : {}),
+      ...(override ? { override: true } : {}),
+      ...(currentArtifactVersion ? { currentArtifactVersion: cleanStr(currentArtifactVersion, 80) } : {}),
+      ...(seenArtifactVersion || artifactVersion ? { seenArtifactVersion: cleanStr(seenArtifactVersion || artifactVersion, 80) } : {}),
+      ...(confirmVersionChange ? { confirmVersionChange: true } : {}),
+      actor: `human:mobile:${cleanStr(deviceId, 48) || "stream"}`,
+    });
+    const d = resp?.data && typeof resp.data === "object" ? resp.data : {};
+    const httpStatus = Number(resp?.status || 500);
+    const authoritativeOk = httpStatus >= 200 && httpStatus < 300 && d.ok === true && d.resolved === true && d.matched === true;
+    return {
+      ...d,
+      httpStatus,
+      ok: authoritativeOk,
+      status: cleanStr(d.status, 40) || (authoritativeOk ? "applied" : (httpStatus === 404 ? "not_found" : (httpStatus === 409 ? "conflict" : "error"))),
+      resolved: authoritativeOk,
+      matched: Boolean(d.matched),
+    };
+  }
+
+  async function onControlAction({ deviceId, action, payload = {} }) {
+    const act = cleanStr(action, 64).toLowerCase();
+    const actor = `human:mobile:${cleanStr(deviceId, 48) || "stream"}`;
+    const targetWs = cleanStr(payload.workspaceDir || getActiveWorkspaceDir?.() || "", 400);
+
+    if (act === "switch_workspace" || act === "workspace.switch") {
+      const ws = cleanStr(payload.workspaceDir, 400);
+      if (!ws) return { ok: false, error: "缺少目标工作区路径 workspaceDir" };
+      const r = await dispatchInternalPostJson("/api/workbench-v2/workspaces/active", { workspaceDir: ws });
+      return { ok: r.status >= 200 && r.status < 300 && r.data?.ok !== false, httpStatus: r.status, ...(r.data || {}) };
+    }
+
+    if (act === "safety_stop" || act === "emergency_stop" || act === "stop") {
+      const stopFn = safety?.stop || safety?.triggerStop;
+      if (typeof stopFn !== "function") return { ok: false, error: "安全急停模块未挂载" };
+      const out = await stopFn({ reason: cleanStr(payload.reason, 200) || "手机端一键急停", actor });
+      return { ok: true, ...(out || {}) };
+    }
+
+    if (act === "safety_resume" || act === "emergency_resume" || act === "resume") {
+      const resumeFn = safety?.resume || safety?.triggerResume;
+      if (typeof resumeFn !== "function") return { ok: false, error: "安全急停模块未挂载" };
+      const out = resumeFn({ actor, resetSessionBudget: payload.resetSessionBudget === true });
+      return { ok: true, ...(out || {}) };
+    }
+
+    if (act === "undo_revert" || act === "undo_snapshot" || act === "revert" || act === "undo") {
+      const refHash = cleanStr(payload.hash || payload.commitHash, 80);
+      let snapshotId = cleanStr(payload.snapshotId, 120);
+      let mode = cleanStr(payload.mode, 40);
+      if (act === "undo_snapshot") {
+        if (!cleanStr(payload.workspaceDir, 400)) {
+          return { ok: false, error: "先同步并选定需要撤回的电脑项目，避免误改其他项目。" };
+        }
+        // ShellMind sends only the selected workspace for "undo last". Pin the
+        // actual ordinary-folder snapshot before dispatching the restore.
+        if (!refHash && !snapshotId && !mode && dispatchInternalGetJson) {
+          const listed = await dispatchInternalGetJson("/api/exoskeleton/undo/list?workspaceDir=" + encodeURIComponent(targetWs));
+          if (listed.status !== 200 || !listed.data?.ok) {
+            return { ok: false, error: listed.data?.error || "无法核对项目的可撤回记录。" };
+          }
+          if (listed.data.isGitRepo === false) {
+            snapshotId = cleanStr(listed.data.snapshots?.[0]?.snapshotId, 120);
+            if (!snapshotId) return { ok: false, error: "这个项目还没有可恢复的本地备份。" };
+            mode = "local_snapshot";
+          }
+        }
+      }
+      const r = await dispatchInternalPostJson("/api/exoskeleton/undo/revert", {
+        ...(targetWs ? { workspaceDir: targetWs } : {}),
+        ...(mode ? { mode } : {}),
+        ...(snapshotId ? { snapshotId } : {}),
+        ...(refHash ? { hash: refHash, commitHash: refHash } : {}),
+      });
+      return { ok: r.status >= 200 && r.status < 300 && r.data?.ok !== false, httpStatus: r.status, ...(r.data || {}) };
+    }
+
+    if (act === "undo_list" && dispatchInternalGetJson) {
+      const q = targetWs ? `?workspaceDir=${encodeURIComponent(targetWs)}` : "";
+      const r = await dispatchInternalGetJson(`/api/exoskeleton/undo/list${q}`);
+      return { ok: r.status >= 200 && r.status < 300 && r.data?.ok !== false, httpStatus: r.status, ...(r.data || {}) };
+    }
+
+    if (
+      act === "blueprint_draft" || act === "blueprint_adopt" || act === "blueprint_discard"
+      || act === "adopt_draft" || act === "discard_draft" || act === "unadopt_draft"
+    ) {
+      if (!invokeKernelToolForWorkspace) return { ok: false, error: "缺少内核蓝图工具调用器" };
+      const op = act === "blueprint_adopt"
+        ? "adopt_draft"
+        : (act === "blueprint_discard"
+          ? "discard_draft"
+          : (act === "blueprint_draft" ? cleanStr(payload.op || payload.action || "adopt_draft", 40) : act));
+      if (!["adopt_draft", "discard_draft", "unadopt_draft"].includes(op)) {
+        return { ok: false, error: `不支持的蓝图草稿动作：${op}` };
+      }
+      let draftId = cleanStr(payload.draftId, 100);
+      if (!draftId && resolveWorkspaceEntry) {
+        const ws = await resolveWorkspaceEntry({ workspaceDir: targetWs || undefined }).catch(() => null);
+        const list = ws?.ok ? ws.kernel?.getState?.()?.blueprint?.scratchpad : null;
+        if (Array.isArray(list) && list.length > 0) {
+          draftId = cleanStr(list[list.length - 1]?.id || list[list.length - 1]?.draftId, 100);
+        }
+      }
+      if (!draftId) return { ok: false, error: "当前工作区没有可操作的待定蓝图草稿" };
+      const toolArgs = {
+        action: op,
+        draftId,
+        ...(payload.nodeId ? { nodeId: cleanStr(payload.nodeId, 100) } : {}),
+        ...(payload.mode ? { mode: cleanStr(payload.mode, 24) } : {}),
+      };
+      const out = await invokeKernelToolForWorkspace(targetWs, "wb_plan", toolArgs, { actor, role: "coordinator" });
+      return { ok: out?.ok !== false, action: op, draftId, data: out };
+    }
+
+    if (act === "workspaces_overview" && projectResume?.buildWorkspacesOverview) {
+      return { ok: true, overview: projectResume.buildWorkspacesOverview() };
+    }
+
+    if (act === "handoff_pack" && handoffPack?.buildHandoffPack) {
+      return { ok: true, pack: handoffPack.buildHandoffPack(targetWs) };
+    }
+
+    if (act === "usb_ignite_bg_display" || act === "usb_ignite") {
+      if (!usbIgnite?.ignite) {
+        return { ok: false, status: "unavailable", error: "当前桌面中枢未启用 USB 免 Wi-Fi 副屏点火模块" };
+      }
+      return await usbIgnite.ignite({
+        serial: cleanStr(payload.serial, 96),
+        enableTcpip5555: payload.enableTcpip5555 !== false,
+        allowPackages: Array.isArray(payload.allowPackages) ? payload.allowPackages : undefined,
+      });
+    }
+
+    if (act === "list_recent_files") {
+      if (!mobileFileShare?.listRecentFiles) {
+        return { ok: false, error: "当前桌面中枢未启用文件直传共享模块" };
+      }
+      return mobileFileShare.listRecentFiles({
+        query: cleanStr(payload.query, 120),
+        kind: cleanStr(payload.kind, 40),
+        limit: Number(payload.limit) || 24,
+      });
+    }
+
+    if (act === "download_file") {
+      if (!mobileFileShare?.readFileForMobile) {
+        return { ok: false, error: "当前桌面中枢未启用文件直传共享模块" };
+      }
+      return mobileFileShare.readFileForMobile({
+        fileId: cleanStr(payload.fileId, 80),
+        filePath: cleanStr(payload.filePath, 400),
+      });
+    }
+
+    return { ok: false, error: `不支持的控制指令：${act || "(空)"}` };
+  }
+
+  function forwardDaemonEventToStream(e2eeStream, eventName, payload) {
+    if (!e2eeStream || !payload || typeof payload !== "object") return;
+    if (eventName === "question.opened") {
+      e2eeStream.pushDecisionSync("*", {
+        action: "opened",
+        questionId: cleanStr(payload.questionId || payload.eventId, 100),
+        topic: cleanStr(payload.topic, 100),
+        question: cleanStr(payload.question || payload.summary, 400),
+        ...(payload.artifactVersion ? { artifactVersion: cleanStr(payload.artifactVersion, 80) } : {}),
+        options: Array.isArray(payload.options) ? payload.options.slice(0, 6) : ["同意", "拒绝"],
+        ...(payload.workspaceDir ? { workspaceDir: cleanStr(payload.workspaceDir, 400) } : {}),
+      });
+    } else if (eventName === "question.resolved") {
+      e2eeStream.pushDecisionSync("*", {
+        action: "resolved",
+        questionId: cleanStr(payload.questionId, 100),
+        choice: cleanStr(payload.answer || payload.choice, 120),
+        ...(payload.workspaceDir ? { workspaceDir: cleanStr(payload.workspaceDir, 400) } : {}),
+        resolvedBy: cleanStr(payload.actor || "desktop", 80),
+        status: "applied",
+        resolved: true,
+        matched: true,
+      });
+    } else if (eventName === "mobile.approval" && payload.resolved === true && payload.matched === true) {
+      e2eeStream.pushDecisionSync("*", {
+        action: "resolved",
+        questionId: cleanStr(payload.questionId, 100),
+        choice: cleanStr(payload.choice, 120),
+        ...(payload.workspaceDir ? { workspaceDir: cleanStr(payload.workspaceDir, 400) } : {}),
+        resolvedBy: cleanStr(payload.resolvedBy || "mobile", 80),
+        status: cleanStr(payload.status || "applied", 40),
+        resolved: true,
+        matched: true,
+      });
+    } else if (eventName === "safety.stopped" || eventName === "safety.resumed") {
+      e2eeStream.pushDecisionSync("*", {
+        action: eventName,
+        halted: eventName === "safety.stopped",
+        reason: cleanStr(payload.reason, 200),
+      });
+    } else if (eventName === "handoff.ready") {
+      e2eeStream.pushDecisionSync("*", {
+        action: "handoff_ready",
+        handoffId: cleanStr(payload.handoffId, 100),
+        projectName: cleanStr(payload.projectName, 120),
+        summary: cleanStr(payload.summary, 300),
+      });
+    }
+  }
+
+  // An older send-only transport callback must never receive a query.
+  onSessionSend.supportsMobileReceipts = true;
+  return {
+    onSessionAttach,
+    onSessionSend,
+    onDecisionResolve,
+    onControlAction,
+    forwardDaemonEventToStream,
+  };
+}

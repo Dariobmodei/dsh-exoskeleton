@@ -23,6 +23,7 @@ import {
   runContextHygiene,
 } from "./context-hygiene.mjs";
 import { atomicWriteFile, atomicWriteJson, ensureGitRepo, listFilesRecursive, normalizeRelativePath, resolveWithin, tryGitAutoCommit } from "./fs-utils.mjs";
+import { createPreferenceStore } from "./preferences.mjs";
 import {
   filterSearchResultForBlindReview,
   getBlindReviewState,
@@ -80,6 +81,7 @@ export function createExocortex({ homeDir, legacyMemoryDir } = {}) {
   }
 
   const spine = createSearchSpine({ homeDir: rootDir, cortexDir, tapeDir, cacheDir });
+  const prefStore = createPreferenceStore(rootDir);
 
   function readProposals() {
     if (!existsSync(proposalsPath)) return [];
@@ -295,47 +297,116 @@ export function createExocortex({ homeDir, legacyMemoryDir } = {}) {
     };
   }
 
+  function searchPreferences(opts = {}, qTerms = []) {
+    const rawQuery = typeof opts.query === "string" ? opts.query.trim().toLowerCase() : "";
+    const extraQueries = Array.isArray(opts.queries) ? opts.queries.filter((q) => typeof q === "string" && q.trim()).map((q) => q.trim().toLowerCase()) : [];
+    const filterDomain = typeof opts.domain === "string" && opts.domain.trim() ? opts.domain.trim().toLowerCase() : "";
+    if (filterDomain && filterDomain !== "preferences" && filterDomain !== "general") return [];
+    const terms = qTerms.length > 0
+      ? qTerms
+      : [...new Set([rawQuery, ...extraQueries].filter(Boolean).flatMap(extractQueryTerms).map((t) => t.toLowerCase()))];
+    if (terms.length === 0 && !rawQuery) return [];
+    const activePrefs = prefStore.listPreferences({ includeInactive: false }).preferences || [];
+    const out = [];
+    for (const p of activePrefs) {
+      if (!p || p.active === false) continue;
+      const title = String(p.title || "");
+      const rules = Array.isArray(p.rules) ? p.rules : [];
+      const applies = Array.isArray(p.appliesTo) ? p.appliesTo : ["*"];
+      const blob = `${title} ${rules.join(" ")} ${applies.join(" ")} ${p.category || ""}`.toLowerCase();
+      let matchScore = 0;
+      if (rawQuery && blob.includes(rawQuery)) matchScore += 0.05;
+      for (const q of extraQueries) {
+        if (q && blob.includes(q)) matchScore += 0.04;
+      }
+      for (const t of terms) {
+        if (t && t.length >= 2 && blob.includes(t)) matchScore += 0.02;
+      }
+      if (matchScore <= 0) continue;
+      const relPath = `cortex/preferences/${p.id}.json`;
+      const snippetText = `${title}${rules.length ? `：${rules.join("；")}` : ""}（适用：${applies.join("、")}）`;
+      out.push({
+        locator: relPath,
+        path: relPath,
+        headingPath: `preferences > ${title || p.id}`,
+        lineStart: 1,
+        lineEnd: 1,
+        bucket: "cortex",
+        status: "preference",
+        domain: "preferences",
+        stale: false,
+        utilityQ: 0.85,
+        snippet: snippetText.length > 240 ? `${snippetText.slice(0, 239)}…` : snippetText,
+        score: Number(Math.min(0.95, 0.03 + matchScore).toFixed(5)),
+        via: ["preferences"],
+      });
+    }
+    return out.sort((a, b) => b.score - a.score);
+  }
+
   function searchMemory(opts = {}) {
     const blind = resolveBlindPolicy(rootDir, opts);
     if (blind.active) {
       return filterSearchResultForBlindReview(spine.search({ ...opts, includeTape: false, includeArchive: false }), blind);
     }
     const base = spine.search(opts);
-    const hasCompiledView = existsSync(join(viewsDir, "compiler-cursor.json")) || existsSync(join(viewsDir, "compiled-view.json"));
-    if (opts.includeTape === false || (!hasCompiledView && opts.includeCompiledDelta !== true)) return base;
-    const qTerms = [...new Set([opts.query, ...(Array.isArray(opts.queries) ? opts.queries : [])].filter(Boolean).flatMap(extractQueryTerms).map((t) => t.toLowerCase()))];
-    if (qTerms.length === 0) return base;
-    const view = readCompiledWithDelta(rootDir, { domain: opts.domain, maxDeltaEvents: 80 });
-    const matchFact = (f) => {
-      const low = String(f.text || "").toLowerCase();
-      return qTerms.some((t) => t && low.includes(t));
-    };
-    const matchedDelta = view.delta.filter(matchFact);
-    const matchedCompiled = view.compiled.filter(matchFact);
-    if (matchedDelta.length === 0 && matchedCompiled.length === 0) return base;
     const topK = Math.max(1, Math.min(50, Number(opts.topK) || 10));
-    const existingLocs = new Set((base.hits || []).map((h) => h.locator));
-    const toCard = (f, score, via) => ({
-      locator: f.sourceRef, path: f.filePath, headingPath: `${f.isDelta ? "delta" : "compiled"}/${f.domain}`,
-      lineStart: f.lineNumber, lineEnd: f.lineNumber, bucket: "tape", status: f.isDelta ? "delta" : "compiled",
-      domain: f.domain, stale: false, utilityQ: f.isDelta ? 0.8 : 0.65, snippet: f.summary,
-      score: Number(score.toFixed(5)), via: [via], isDelta: Boolean(f.isDelta),
-    });
+    const qTerms = [...new Set([opts.query, ...(Array.isArray(opts.queries) ? opts.queries : [])].filter(Boolean).flatMap(extractQueryTerms).map((t) => t.toLowerCase()))];
+    const prefCards = searchPreferences(opts, qTerms);
+    const hasCompiledView = existsSync(join(viewsDir, "compiler-cursor.json")) || existsSync(join(viewsDir, "compiled-view.json"));
     const baseHits = Array.isArray(base.hits) ? base.hits : [];
-    const cortexHits = baseHits.filter((h) => h.bucket === "cortex");
+    const existingLocs = new Set(baseHits.map((h) => h.locator));
+    const newPrefCards = prefCards.filter((c) => !existingLocs.has(c.locator));
+
+    let deltaCards = [];
+    let compiledCards = [];
+    let compiledMeta = null;
+    if (opts.includeTape !== false && (hasCompiledView || opts.includeCompiledDelta === true) && qTerms.length > 0) {
+      const view = readCompiledWithDelta(rootDir, { domain: opts.domain, maxDeltaEvents: 80 });
+      const matchFact = (f) => {
+        const low = String(f.text || "").toLowerCase();
+        return qTerms.some((t) => t && low.includes(t));
+      };
+      const matchedDelta = view.delta.filter(matchFact);
+      const matchedCompiled = view.compiled.filter(matchFact);
+      if (matchedDelta.length > 0 || matchedCompiled.length > 0) {
+        const toCard = (f, score, via) => ({
+          locator: f.sourceRef, path: f.filePath, headingPath: `${f.isDelta ? "delta" : "compiled"}/${f.domain}`,
+          lineStart: f.lineNumber, lineEnd: f.lineNumber, bucket: "tape", status: f.isDelta ? "delta" : "compiled",
+          domain: f.domain, stale: false, utilityQ: f.isDelta ? 0.8 : 0.65, snippet: f.summary,
+          score: Number(score.toFixed(5)), via: [via], isDelta: Boolean(f.isDelta),
+        });
+        const nonCortexHits = baseHits.filter((h) => h.bucket !== "cortex");
+        const topNonCortexScore = nonCortexHits[0]?.score || 0.02;
+        deltaCards = matchedDelta.slice(0, 4).filter((f) => !existingLocs.has(f.sourceRef))
+          .map((f, idx) => toCard(f, topNonCortexScore + 0.015 - idx * 0.001, "delta"));
+        compiledCards = matchedCompiled.slice(0, 3).filter((f) => !existingLocs.has(f.sourceRef))
+          .map((f, idx) => toCard(f, Math.max(0.005, topNonCortexScore - 0.002 - idx * 0.001), "compiled"));
+        compiledMeta = { deltaCount: matchedDelta.length, compiledCount: matchedCompiled.length };
+      }
+    }
+
+    if (newPrefCards.length === 0 && deltaCards.length === 0 && compiledCards.length === 0) {
+      return base;
+    }
+
+    const cortexHits = [...baseHits.filter((h) => h.bucket === "cortex"), ...newPrefCards]
+      .sort((a, b) => b.score - a.score);
     const nonCortexHits = baseHits.filter((h) => h.bucket !== "cortex");
-    const topNonCortexScore = nonCortexHits[0]?.score || 0.02;
-    const deltaCards = matchedDelta.slice(0, 4).filter((f) => !existingLocs.has(f.sourceRef))
-      .map((f, idx) => toCard(f, topNonCortexScore + 0.015 - idx * 0.001, "delta"));
-    const compiledCards = matchedCompiled.slice(0, 3).filter((f) => !existingLocs.has(f.sourceRef))
-      .map((f, idx) => toCard(f, Math.max(0.005, topNonCortexScore - 0.002 - idx * 0.001), "compiled"));
     const mergedHits = [...cortexHits, ...deltaCards, ...nonCortexHits, ...compiledCards].slice(0, topK);
+    const prevCounts = base.bucketCounts || { cortex: 0, tape: 0, archive: 0 };
     return {
       ...base,
       abstained: mergedHits.length === 0,
+      ...(mergedHits.length > 0 ? { reason: undefined } : {}),
       count: mergedHits.length,
       hits: mergedHits,
-      compiledDelta: { deltaCount: matchedDelta.length, compiledCount: matchedCompiled.length },
+      bucketCounts: {
+        cortex: Number(prevCounts.cortex || 0) + newPrefCards.length,
+        tape: Number(prevCounts.tape || 0) + deltaCards.length + compiledCards.length,
+        archive: Number(prevCounts.archive || 0),
+      },
+      ...(compiledMeta ? { compiledDelta: compiledMeta } : {}),
     };
   }
 
@@ -381,6 +452,11 @@ export function createExocortex({ homeDir, legacyMemoryDir } = {}) {
     getBlindReview: () => getBlindReviewState(rootDir),
     setBlindReview: (o) => setBlindReviewState(rootDir, o),
     probeHistory: (o) => probeMemoryHistory(rootDir, o),
+    savePreference: (o) => prefStore.savePreference(o),
+    revokePreference: (o) => prefStore.revokePreference(o),
+    listPreferences: (o) => prefStore.listPreferences(o),
+    saveEphemeralFacts: (o) => prefStore.saveEphemeralFacts(o),
+    recallRecipe: (o) => prefStore.recallRecipe(o),
     recordFeedback: (loc, outcome) => spine.recordFeedback(loc, outcome),
     syncIndex: (force) => spine.syncIndex(force),
     rebuildCache: () => spine.rebuildCache(),

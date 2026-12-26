@@ -53,7 +53,7 @@ const blueprintBoardMount = (chassis: WorkbenchChassis, env: PartEnv): void => {
     ...blueprint.load(),
     scratchpad: collectOpenDrafts(chassis.timeline),
   }));
-  chassis.contributeState?.("previews", () => blueprint.loadPreview());
+  chassis.contributeState?.("previews", () => blueprint.loadLivePreview());
   chassis.contributeState?.("questions", () => projectPendingQuestions(chassis.timeline));
   chassis.registerRoute?.("/preview", createPreviewRouteHandler(env.workspaceDir, blueprint), { kind: "prefix" });
   chassis.registerRoute?.(
@@ -72,7 +72,7 @@ const blueprintBoardMount = (chassis: WorkbenchChassis, env: PartEnv): void => {
       "管理活的设计蓝图（总纲与红线 overview / 分节 commit / 删除 remove / 批注 annotate）、关联草稿（draft / adopt_draft / discard_draft）与原型沙盘（preview）。",
     roles: ["coordinator"],
     parameters: {
-      action: { type: "string", description: "操作类型：overview | draft | commit | remove | annotate | adopt_draft | discard_draft | preview", required: true },
+      action: { type: "string", description: "操作类型：overview | draft | commit | remove | annotate | adopt_draft | unadopt_draft | discard_draft | preview", required: true },
       id: { type: "string", description: "蓝图章节 ID（commit / remove / annotate / adopt_draft 可选使用）。" },
       nodeId: { type: "string", description: "目标蓝图章节 ID。" },
       parentId: { type: "string", description: "可选：父蓝图章节 ID，用于多级分节拆解。" },
@@ -127,10 +127,15 @@ const blueprintBoardMount = (chassis: WorkbenchChassis, env: PartEnv): void => {
       extraNote: { type: "string", description: "可选：附在工单末尾的一两句补充前提。" },
       reuseFrom: { type: "string", description: "可选：传前序工单号（如 T-0001）或 \"last\"，复用热备执行代理原槽位与上下文续跑新分支。" },
       hold: { type: "boolean", description: "可选：设为 true 时暂存进待派池，不立即启动执行代理（待人类开闸 release 后统一启动）。" },
+      executionMode: { type: "string", description: "写 participants 表示现有参与者接手，无需新建执行和验收会话。仅适用于 dispatch 和 start，仍须独立验收。" },
       urgent: { type: "boolean", description: "可选：设为 true 时标记为⚡急单，豁免峰谷限流立即派发。" },
       skipQa: { type: "boolean", description: "可选：设为 true 时免除黑盒 QA 验收，调 wb_submit 直接进入 done（worker.errand 默认 true）。" },
       tier: { type: "string", description: "可选分层等级：standard | errand_no_qa（外勤轻骑直结层）。" },
       dependsOn: { type: "array", description: "可选：前置依赖工单 ID 数组（全部进入 done 后才自动解锁启动）。", items: { type: "string" } },
+      autoReworkOnFail: { type: "boolean", description: "可选：独立验收 fail 时是否自动退回返工（达到 maxReworkRounds 才请人拍板）。" },
+      maxReworkRounds: { type: "number", description: "可选：自动返工最大轮次（默认 3，仅在 autoReworkOnFail 时生效）。" },
+      autoContinueOnPass: { type: "boolean", description: "可选：独立验收通过后是否自动解锁放行依赖它的下一张待派工单。" },
+      requireHumanDecision: { type: "boolean", description: "可选：标记该事项客观验收之外仍须人类本人做主观拍板。" },
       ticketId: { type: "string", description: "既有工单主键（release 可选；start / rework / intervene 必填；defer 可选关联）。" },
       reason: { type: "string", description: "退回返工原因（rework 时必填）。" },
       prefix: { type: "string", description: "可选：追加干预前缀标记（intervene 时使用，默认 \"用户追加\"）。" },
@@ -140,6 +145,10 @@ const blueprintBoardMount = (chassis: WorkbenchChassis, env: PartEnv): void => {
       options: { type: "array", description: "可选：供人类参考的候选选项列表（defer 时使用）。", items: { type: "string" } },
       questionId: { type: "string", description: "待裁决问题主键（resolve_question 时必填）。" },
       answer: { type: "string", description: "人类的裁决答案文本（resolve_question 时必填）。" },
+      override: { type: "boolean", description: "可选：当问题已有生效决定且提交不同答案时，显式传 true 才会变更并保留原决定追溯。" },
+      artifactVersion: { type: "string", description: "可选：将待决问题绑定到具体产物版本号/哈希（defer 时使用）。" },
+      currentArtifactVersion: { type: "string", description: "可选：裁决时核对当前产物版本是否与提问时一致（resolve_question 时使用）。" },
+      confirmVersionChange: { type: "boolean", description: "可选：产物版本已变时，显式传 true 确认针对新版作决定。" },
       batches: { type: "array", description: "微批次规划数组（batch_plan 时必填，每项含 id/label 及可选 items）。", items: { type: "object" } },
       batchId: { type: "string", description: "微批次编号（batch_checkpoint 时必填，如 B1）。" },
       status: { type: "string", description: "微批次状态（batch_checkpoint 时必填：pending | done | failed）。" },
@@ -153,6 +162,7 @@ const blueprintBoardMount = (chassis: WorkbenchChassis, env: PartEnv): void => {
       if (action === "dispatch") {
         return board.dispatch({
           nodeId: text(args, "nodeId"),
+          ...(args.executionMode === "participants" ? { executionMode: "participants" as const } : {}),
           roleId: optional(args, "roleId") || "worker.dev",
           title: optional(args, "title"),
           task: raw(args, "task") || undefined,
@@ -163,6 +173,10 @@ const blueprintBoardMount = (chassis: WorkbenchChassis, env: PartEnv): void => {
           ...(typeof args.skipQa === "boolean" ? { skipQa: args.skipQa } : {}),
           ...(args.tier === "errand_no_qa" ? { tier: "errand_no_qa" as const } : {}),
           dependsOn: deps,
+          ...(args.autoReworkOnFail === true ? { autoReworkOnFail: true } : {}),
+          ...(typeof args.maxReworkRounds === "number" ? { maxReworkRounds: args.maxReworkRounds } : {}),
+          ...(args.autoContinueOnPass === true ? { autoContinueOnPass: true } : {}),
+          ...(args.requireHumanDecision === true ? { requireHumanDecision: true } : {}),
           actor,
         });
       }
@@ -179,11 +193,15 @@ const blueprintBoardMount = (chassis: WorkbenchChassis, env: PartEnv): void => {
           ...(typeof args.skipQa === "boolean" ? { skipQa: args.skipQa } : {}),
           ...(args.tier === "errand_no_qa" ? { tier: "errand_no_qa" as const } : {}),
           dependsOn: deps,
+          ...(args.autoReworkOnFail === true ? { autoReworkOnFail: true } : {}),
+          ...(typeof args.maxReworkRounds === "number" ? { maxReworkRounds: args.maxReworkRounds } : {}),
+          ...(args.autoContinueOnPass === true ? { autoContinueOnPass: true } : {}),
+          ...(args.requireHumanDecision === true ? { requireHumanDecision: true } : {}),
           actor,
         });
       }
       if (action === "release") return board.release(optional(args, "ticketId"), actor);
-      if (action === "start") return board.start(text(args, "ticketId"), actor);
+      if (action === "start") return board.start(text(args, "ticketId"), actor, args.executionMode === "participants" ? "participants" : undefined);
       if (action === "rework") return board.rework(text(args, "ticketId"), raw(args, "reason") || raw(args, "text"), actor);
       if (action === "intervene") return board.intervene(text(args, "ticketId"), raw(args, "text") || raw(args, "note"), optional(args, "prefix"));
       if (action === "batch_plan") {
@@ -214,13 +232,38 @@ const blueprintBoardMount = (chassis: WorkbenchChassis, env: PartEnv): void => {
       }
       if (action === "defer" || action === "open_question") {
         return deferQuestion(chassis.timeline, chassis.emit, {
-          topic: args.topic, question: raw(args, "question") || raw(args, "text"),
-          options: args.options, ticketId: args.ticketId, actor, workspaceDir: env.workspaceDir,
+          topic: args.topic,
+          question: raw(args, "question") || raw(args, "text"),
+          options: args.options,
+          ticketId: args.ticketId,
+          artifactVersion: args.artifactVersion,
+          runId: args.runId,
+          workflowId: args.workflowId,
+          goal: args.goal,
+          previousDecision: args.previousDecision,
+          changeSummary: args.changeSummary,
+          waitingImpact: args.waitingImpact,
+          actor,
+          workspaceDir: env.workspaceDir,
         });
       }
       if (action === "resolve_question") {
+        const previewState = blueprint.loadPreview();
+        const latestRegistered = previewState.versions.length > 0
+          ? previewState.versions[previewState.versions.length - 1]?.versionId
+          : undefined;
+        const authoritativeArtifactVersion =
+          previewState.currentVersionId || latestRegistered || previewState.approvedVersionId || undefined;
         return resolveQuestion(chassis.timeline, chassis.emit, {
-          questionId: args.questionId, answer: raw(args, "answer") || raw(args, "text"), actor, workspaceDir: env.workspaceDir,
+          questionId: args.questionId,
+          answer: raw(args, "answer") || raw(args, "text"),
+          actor,
+          workspaceDir: env.workspaceDir,
+          override: args.override === true,
+          currentArtifactVersion: args.currentArtifactVersion,
+          authoritativeArtifactVersion,
+          seenArtifactVersion: args.seenArtifactVersion,
+          confirmVersionChange: args.confirmVersionChange === true,
         });
       }
       if (action === "snapshot") return board.getSnapshot();
@@ -237,9 +280,26 @@ const blueprintBoardMount = (chassis: WorkbenchChassis, env: PartEnv): void => {
     parameters: {
       ticketId: { type: "string", description: "既有工单主键。", required: true },
       usageGuide: { type: "string", description: "完整的 Markdown 使用与验证说明。", required: true },
+      deliveryVersion: { type: "string", description: "可选：显式指定交付版本号（默认自动递增 v1 / v2 / ...）。" },
+      deliverables: { type: "array", description: "可选：本次交付的真实文件或成品入口清单。", items: { type: "string" } },
+      dispatchStatus: { type: "string", description: '可选：交付形态；外部工具仅返回已接单时尚未出成品时传 "accepted_only"，将留在执行中不误入成品验收。' },
+      actor: { type: "string", description: "可选：显式声明开发交付者身份（供独立验收防自签核验）。" },
     },
     async execute(args, callCtx) {
-      return board.submit(text(args, "ticketId"), raw(args, "usageGuide"), callCtx.actor?.trim() || "worker");
+      const ctxActor = callCtx.actor?.trim() || "";
+      const explicitActor = optional(args, "actor");
+      const actor = (ctxActor && ctxActor !== "exo_organ" && ctxActor !== "mcp-http" && ctxActor !== "coordinator")
+        ? ctxActor
+        : (explicitActor || ctxActor || "worker");
+      const deliverables = Array.isArray(args.deliverables)
+        ? (args.deliverables as unknown[]).filter((x): x is string => typeof x === "string" && x.trim().length > 0)
+        : undefined;
+      const dispatchStatus = args.dispatchStatus === "accepted_only" ? "accepted_only" : undefined;
+      return board.submit(text(args, "ticketId"), raw(args, "usageGuide"), actor, {
+        deliveryVersion: optional(args, "deliveryVersion"),
+        deliverables,
+        ...(dispatchStatus ? { dispatchStatus } : {}),
+      });
     },
   });
 };

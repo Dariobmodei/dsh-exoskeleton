@@ -503,10 +503,10 @@
       <div class="dsh-logo">外</div>
       <span>外骨骼工作台</span>
       <span class="dsh-badge hide-in-shot">在线交互预览</span>
-      <span class="dsh-badge hide-in-shot">v0.7.0</span>
+      <span class="dsh-badge hide-in-shot">v0.8.0</span>
     </div>
     <div class="dsh-top-actions">
-      <button type="button" class="demo-btn demo-btn-accent hide-in-shot" id="btn-first-run-demo" title="回到初始留白态，重新体验 AI 一键点亮第一张真卡片">新手首次体验</button>
+      <button type="button" class="demo-btn demo-btn-accent hide-in-shot" id="btn-first-run-demo" title="回到初始静谧留白态，体验新手引导">新手首次体验</button>
       <button type="button" class="demo-btn hide-in-shot hide-mobile" id="btn-auto-reveal-demo" title="体验有新预览生成时自动展开右侧边栏">自动展开演示</button>
       <button type="button" class="demo-btn hide-in-shot hide-mobile" id="btn-view-preview">多类型预览</button>
       <button type="button" class="demo-btn hide-in-shot hide-mobile" id="btn-view-vault">我的资料库</button>
@@ -530,7 +530,7 @@
         <div class="side-item active" data-ws="open-cli-toolkit">• open-cli-toolkit</div>
         <div class="side-item" data-ws="lab-data-pipeline">• lab-data-pipeline</div>
         <div class="side-note">
-          当前演示纯静态运行，还原了「初始留白 → 一键让 AI 带我试一次 → 现场长出第一张真卡片」的完整体验。v0.7.0 提供免环境 Windows 双击安装包（自带离线论文去 AI 味教具、贴边悬浮小窗与右下角确认弹窗），也支持任意桌面 AI 共用记忆与手机加密直连。
+          当前演示纯静态运行，模拟外骨骼挂在桌面 AI 旁边的协作体验。v0.8.0 提供免环境 Windows 双击安装包（支持反重力一层侧栏嵌入、多 AI 协同群聊、免 Git 本地轻量备份、手机 5G 加密直连看原图与电脑文件，以及免联网离线教具）。
         </div>
         <div class="side-tip">
           直接点右侧「让左边的 AI 带我试一次」体验首次破冰，或点顶栏「多类型预览」「我的资料库」「手机联动」体验完整工作台。
@@ -549,7 +549,7 @@
         <div class="dsh-chat-box" id="chat-box">
           <div class="msg-ai">
             <div class="msg-ai-head">桌面 AI 对话区 · 外骨骼已就绪</div>
-            刚装好外骨骼时，右侧面板保持干净留白、绝不堆杂乱按钮。点右侧的 <b>「让左边的 AI 带我试一次」</b>，我会先问一句你平时最常用的场景，当场替你办成第一件小事，并在右边亲手点亮对应的第一张真卡片。
+            刚装好外骨骼时，右侧面板保持安静留白、不堆杂乱按钮。点右侧的 <b>「让左边的 AI 带我试一次」</b>，可以先选一个常用场景，现场试一下共享工作台的响应流程。
           </div>
         </div>
       </div>
@@ -593,41 +593,41 @@
 <div class="modal-backdrop" id="about-modal" role="dialog" aria-modal="true" aria-labelledby="about-title">
   <div class="modal-card">
     <div class="modal-head">
-      <h2 id="about-title">关于外骨骼（dsh-exoskeleton · v0.7.0）</h2>
+      <h2 id="about-title">关于外骨骼（dsh-exoskeleton · v0.8.0）</h2>
       <button type="button" class="demo-btn" id="btn-close-about">关闭</button>
     </div>
     <p style="margin-top:0;">
-      <b>外骨骼（dsh-exoskeleton）</b>是免费的开源本机 AI 协作桌面软件与独立服务（MIT 协议），不绑死任何一家 AI 软件。支持直接双击安装 Windows 桌面版（内置完整运行环境、侧边悬浮小标签、右下角确认弹窗与离线论文去 AI 味儿教具，不用装 Node.js 也不用翻墙），同时也兼容 Antigravity、<a href="https://github.com/deepseek-ai/deepseek-harness" target="_blank" rel="noopener">DeepSeek Harness（DSH）</a>、Cursor、Claude Code 等多款 AI 软件共用同一份记忆、工具与流程。
+      <b>外骨骼（dsh-exoskeleton）</b>是免费的开源本机 AI 协作桌面软件与独立服务（MIT 协议），挂在现有 AI 软件旁边一起干活、不取代原软件。支持直接双击安装 Windows 桌面版（内置完整运行环境、反重力原生侧栏嵌入、贴边悬浮小标签与免联网离线教具，不用装 Node.js），同时兼容 Antigravity、Codex、<a href="https://github.com/deepseek-ai/deepseek-harness" target="_blank" rel="noopener">DeepSeek Harness（DSH）</a>与浏览器网页 AI 协同群聊、共享记忆与免 Git 本地轻量备份。
     </p>
     <div class="highlight-grid">
       <div class="highlight-card">
-        <span class="highlight-kicker">v0.7.0 · 桌面本体与离线教具</span>
-        <div class="highlight-title">双击安装即用，断网也能看教具测文稿</div>
-        <div class="highlight-desc">自带无边框主窗、屏幕侧边小标签与角落确认小弹窗，首次打开自动认出本机已装 AI 一键接通；内置完整 5 篇论文去 AI 味指南、离线测稿脚本与音场调节模板。</div>
+        <span class="highlight-kicker">v0.8.0 · 侧栏嵌入与多 AI 群聊</span>
+        <div class="highlight-title">反重力一层侧栏 + 方案对比拍板</div>
+        <div class="highlight-desc">支持直接嵌入反重力原生侧栏或独立打开，把多款本机 AI 拉进同一项目群分工复查，分歧依据并排对比由你拍板；自带贴边浮窗与离线教具。</div>
       </div>
       <div class="highlight-card">
-        <span class="highlight-kicker">v0.7.0 · 共享记忆与备份</span>
-        <div class="highlight-title">纯文本记忆、屏蔽旧思路与循环流程</div>
-        <div class="highlight-desc">电脑上多款 AI 共用同一份透明纯文本记忆，支持屏蔽旧思路客观复查、带自动备份的循环流程，以及顶栏急停与一键撤销修改。</div>
+        <span class="highlight-kicker">v0.8.0 · 免 Git 备份与共享记忆</span>
+        <div class="highlight-title">普通文件夹轻量备份与屏蔽旧思路</div>
+        <div class="highlight-desc">论文、PPT 与普通目录无需 Git 即可改前自动留底、一键恢复；多款 AI 共用本机纯文本记忆，支持开启「屏蔽旧思路」客观复查与顶栏急停。</div>
       </div>
       <div class="highlight-card">
-        <span class="highlight-kicker">v0.7.0 · 手机加密直连</span>
-        <div class="highlight-title">一码全包加密直连与跨软件发指令</div>
-        <div class="highlight-desc">复制配对链接或输 6 位连接码即可同时配好局域网、热点与出门加密通道，在手机竖屏界面直接给电脑上在线的 AI 发指令并拍板。</div>
+        <span class="highlight-kicker">v0.8.0 · 手机 5G 加密直连</span>
+        <div class="highlight-title">直连原会话、看原图与翻电脑文件</div>
+        <div class="highlight-desc">配套 ShellMind 支持 5G 端到端加密直连电脑原会话、回看多模态原图，以及按「图片 / PDF / 文档」直连浏览电脑近期文件并机内翻页看 PDF。</div>
       </div>
     </div>
     <div class="qa-item">
       <b>双端开源联动（可单独用，也可手机电脑配合）</b>
-      • <a href="https://github.com/WeiQiLuo-HIAS/dsh-exoskeleton" target="_blank" rel="noopener"><b>dsh-exoskeleton（外骨骼本机核心）</b></a>：宿主中立的独立本地服务——共享记忆、通用循环工作流、跨软件互借工具、多类型预览验收与一键撤销。<br/>
-      • <a href="https://github.com/WeiQiLuo-HIAS/ShellMind" target="_blank" rel="noopener"><b>ShellMind（随身手机端）</b></a>：开源安卓手机端——一码全包配对局域网与加密远程通道，出门在外也能直接切换电脑在线 AI 发指令、看进度与拍照传电脑预览。
+      • <a href="https://github.com/WeiQiLuo-HIAS/dsh-exoskeleton" target="_blank" rel="noopener"><b>dsh-exoskeleton（外骨骼本机核心）</b></a>：宿主中立的独立本地服务——反重力侧栏嵌入、多 AI 协同群聊、免 Git 本地轻量备份、共享纯文本记忆与多类型预览验收。<br/>
+      • <a href="https://github.com/WeiQiLuo-HIAS/ShellMind" target="_blank" rel="noopener"><b>ShellMind（随身手机端）</b></a>：开源安卓手机端——扫码配对自动打通局域网与 5G 端到端加密通道，出门也能直连电脑原会话、回看原图与翻看电脑文件。
     </div>
     <div class="qa-item">
       <b>在本页面可以直接点着玩</b>
-      点击右侧「让左边的 AI 带我试一次」体验初始留白到现场长出真卡片的完整闭环；也可以点击顶栏「多类型预览」「我的资料库」「协作关系图」「桌面让路」「谷价」「手机联动」体验完整工作台。
+      点击右侧「让左边的 AI 带我试一次」体验静谧留白与按需引导；也可以点击顶栏「多类型预览」「我的资料库」「协作关系图」「桌面让路」「谷价」「手机联动」体验完整工作台。
     </div>
     <div class="qa-item">
       <b>方式 1 · 最省事：直接下载 Windows 双击安装包（免环境，自带离线论文去 AI 味教具）</b>
-      前往 <a href="https://github.com/WeiQiLuo-HIAS/dsh-exoskeleton/releases/latest" target="_blank" rel="noopener"><b>GitHub Releases 下载页</b></a> 下载 <code>Exoskeleton-Setup-0.7.0.exe</code>（或免安装绿色便携 <code>.zip</code>），双击 10 秒装好即可用，不用自己装 Node.js，没梯子断网也能直接在软件里打开完整去 AI 味儿教程和离线测稿。
+      前往 <a href="https://github.com/WeiQiLuo-HIAS/dsh-exoskeleton/releases/latest" target="_blank" rel="noopener"><b>GitHub Releases 下载页</b></a> 下载 <code>Exoskeleton-Setup-0.8.0.exe</code>（或免安装绿色便携 <code>.zip</code>），双击 10 秒装好即可用，不用自己装 Node.js，断网也能直接在软件里打开离线去 AI 味教程和本地测稿。
     </div>
     <div class="copy-row">
       <b>方式 2 · 已有桌面 AI 软件：复制这句话发给它自动装好</b>
@@ -986,7 +986,7 @@
       chatHtml: '<div class="msg-user">帮我给 `open-cli-toolkit` 加一个报表导出命令：支持超大数据流式读取、自动生成趋势图，并做黑盒验收。</div>'
         + '<div class="msg-ai"><div class="msg-ai-head">主控代理 · 已接入 DSH 原生右侧边栏</div>'
         + '已将需求拆解成 3 个章节并生成网页原型预览，结果直接呈现在右侧 DSH 原生边栏里；首次打开顶部提供一次性轻引导卡，点右上角 <b>⇥</b> 即可收起还原全宽聊天。'
-        + '<div class="msg-step">小贴士：点顶栏「新手首次体验」可回到初始留白态重走 AI 一键点亮第一张真卡片的体验，或点「多类型预览」「我的资料库」「手机联动」查看各模块。</div></div>'
+        + '<div class="msg-step">小贴士：点顶栏「新手首次体验」可回到初始留白态，或点「多类型预览」「我的资料库」「手机联动」查看各模块。</div></div>'
     },
     "lab-data-pipeline": {
       sessionId: "demo-session-lab-data",
@@ -1643,7 +1643,7 @@
     }
     if (u.indexOf("/api/workbench-v2/manual") >= 0) {
       var manualSections = [
-        { id: "quickstart", title: "30 秒看懂外骨骼工作台", summary: "侧栏平时干净留白不挡聊天，首次点击由当前 AI 带你试出第一张真卡片，之后按需自动亮出。", steps: ["点右侧边栏右上角可随时收起，有需要时会自动弹出对应卡片。", "小事直接聊天，大工程先看预览拍板再分批推进。"] },
+        { id: "quickstart", title: "30 秒看懂外骨骼工作台", summary: "侧栏平时干净留白不挡聊天，有需要拍板或交付成果时再按需呈现。", steps: ["点右侧边栏右上角可随时收起，有需要时会自动弹出对应面板。", "小事直接聊天，大工程先看预览拍板再分批推进。"] },
         { id: "blueprint-sandbox", title: "同源预览台与活蓝图", summary: "支持网页、图集、数据表格与验收稿件多类型预览，支持版本左右对比与一键提意见。", steps: ["在「作品预览验收台」查看成果，点「拍板定稿」或「提修改意见」。", "点看板任意工单卡片即可与对应执行代理或黑盒 QA 对话。"] },
         { id: "offpeak", title: "夜间谷价错峰与急单插队", summary: "自动把批量重活排队到夜间半价时段，急事随时点「急单」放行。", steps: ["在设置页或顶栏切换「谷价: 开闸」，强模型主控与 QA 白天照常工作。"] },
         { id: "mobile-remote", title: "手机 1 步配对与加密直连", summary: "电脑与手机支持一码全包配对链接、6 位直连码与加密通道，换热点也能自动重连。", steps: ["打开「手机联动」复制配对链接或 6 位连接码，在手机 ShellMind 粘贴即可连上。", "出门在外也可经加密通道远程查看进度并一键拍板。"] },
@@ -1658,7 +1658,7 @@
         tools: ["wb_surface", "wb_plan", "wb_ticket", "wb_sync", "wb_review", "wb_remote"],
         roles: mockState.roles.map(function (r) { return r.id; }),
         panels: mockState.panels.map(function (p) { return p.title; }),
-        markdown: "# DSH 外骨骼工作台 · 简明活说明书\n\n- 当前工作区：" + mockState.workspaceDir + "\n- 核心流程：初始留白破冰 → 现场长出真卡片 → 预览拍板与一键撤销。\n- 手机遥控：打开「手机联动」复制配对链接或 6 位码即可随时查看进度和下指令。",
+        markdown: "# DSH 外骨骼工作台 · 简明活说明书\n\n- 当前工作区：" + mockState.workspaceDir + "\n- 核心流程：静谧留白 → 多 AI 协同对比 → 预览拍板与免 Git 本地轻量备份撤回。\n- 手机遥控：打开「手机联动」扫码或复制配对链接即可随时查看进度、翻电脑文件和下指令。",
         generatedAt: new Date().toISOString()
       });
     }
@@ -2538,15 +2538,15 @@
       }
       if (/记忆|过时|偏好|资料|知识库|样板|资产卡/.test(text)) {
         appendChatBubble("ai", "日常使用指南 · 本地记忆与资料库",
-          "已在右侧边栏为你打开「我的资料库」。v0.7.0 支持多款桌面 AI 共用同一份本地纯文本记忆，毫秒级精确搜索且不用下载大模型权重；可随时开启「屏蔽旧思路」、点「整理最近记录」提炼要点，或配置同步盘/私有 Git 一键备份。");
+          "已在右侧边栏为你打开「我的资料库」。v0.8.0 支持多款桌面 AI 共用同一份本地纯文本记忆，毫秒级精确搜索且不用下载大模型权重；可随时开启「屏蔽旧思路」、点「整理最近记录」提炼要点，或配置同步盘/私有 Git 一键备份。");
         openInNativeSidebar(mod, "knowledge-vault");
       } else if (/手机|配对|扫码|远程|4G|5G|回呼|ShellMind/i.test(text)) {
-        appendChatBubble("ai", "日常使用指南 · 手机加密直连与跨软件操控",
-          "已在右侧边栏为你打开「手机联动」。v0.7.0 支持一码全包配对链接与 6 位连接码，一次同步局域网、热点与加密通道，手机竖屏界面还能直接切换电脑上在线的 AI 软件发指令并拍板。");
+        appendChatBubble("ai", "日常使用指南 · 手机加密直连与电脑文件",
+          "已在右侧边栏为你打开「手机联动」。v0.8.0 支持扫码配对与 5G 端到端加密直连电脑原会话、回看多模态原图，并可在手机「电脑文件」里按图片、PDF 和文档直接浏览电脑近期文件。");
         openInNativeSidebar(mod, "remote-commander");
       } else if (/指挥面|监控|撤销|后悔药|状态|急停|工作流|音场/.test(text)) {
-        appendChatBubble("ai", "日常使用指南 · 独立桌面控制台与循环工作流",
-          "v0.7.0 自带清爽的独立桌面控制台与手机竖屏自适应，顶栏常驻「急停」按钮，支持把音场调节、改长稿等反复试错做成带自动备份与随时回退的循环工作流，改错了点一下即可无损撤销。");
+        appendChatBubble("ai", "日常使用指南 · 独立桌面控制台与免 Git 备份",
+          "v0.8.0 支持反重力原生侧栏嵌入与独立桌面窗口，顶栏常驻「急停」按钮；普通文件夹无需 Git 即可改前自动留底与一键撤销，也支持把音场调节、论文改稿做成带备份的循环流程。");
       } else if (/桌面|让路|鼠标|键盘|离桌/.test(text)) {
         appendChatBubble("ai", "日常使用指南 · 桌面自动让路",
           "点顶栏或右侧边栏的「桌面让路」按钮，可在「礼貌让路」「已暂停」「离桌值守」三态之间一键切换。");

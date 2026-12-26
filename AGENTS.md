@@ -22,7 +22,8 @@
 | :--- | :--- | :--- |
 | **首次在本机安装并接入当前 AI 软件** | [`shells/ADAPTER_KIT.md`](shells/ADAPTER_KIT.md)<br>中立薄壳桥：[`shells/core-bridge.mjs`](shells/core-bridge.mjs) | 1. 确认 `node -v` >= 24，依次执行 `npm install` 与 `node daemon/ensure-daemon.mjs`（静默后台拉起，不阻塞终端；前台调试可用 `npm run daemon`）；2. 读取 `~/.exoskeleton/runtime.json` 拿 `origin` 与 `apiBase`，探活 `GET <origin>/health`；3. 拉取实时契约 `GET <apiBase>/adapter-spec`；4. 按当前软件选 L1 插件 / L2 MCP（`POST <origin>/api/exoskeleton/mcp` 或 `scripts/mcp-bridge.mjs`）/ L3 `bin/exo.mjs`。 |
 | **在多工作区中共写蓝图、登记 HTML 沙盒、留批注与拆工单** | [`shells/BLUEPRINT_KIT.md`](shells/BLUEPRINT_KIT.md) | 务必显式传 `workspaceDir`：通过 `exo_organ({ op: "call", organId: "wb_plan" \| "wb_ticket", args: {...}, workspaceDir: "<项目目录>" })` 或 `POST <apiBase>/tool` 读写总纲/章节/预览/批注/工单，预览登记支持省略 `versionId` 自动生成；返回附带项目直达链接 `<origin>/?workspaceDir=...`；用 `GET <apiBase>/workspaces` 查看和切换已挂载项目。 |
-| **新用户首次破冰（刚装好 / 怎么用 / 带我试一次）** | 直接在当前对话内完成 3 步带飞 | 1. 用 1 句大白话先问用户平时最常用 AI 干什么（记习惯 / 连手机 / 反复调参 / 改文件留备份）；2. 用户回复后当场替他办成第一件真事（如 `exo_memory(propose)` 记下首条偏好或 `exo_exec(mobile_pair)` 出配对码），并立刻调 `exo_organ({ op: "assemble", modules: ["<对应唯一1个模块>"], reason: "..." })` 在面板现场点亮第一张真卡片；3. 用一句大白话收尾，提醒平时照常聊天即可，控制权交还给用户。 |
+| **新用户首次破冰（刚装好 / 怎么用 / 带我试一次）** | 直接在当前对话内完成 3 步带飞 | 1. 用 1 句大白话先问用户平时最常用 AI 干什么（记习惯 / 连手机 / 反复调参 / 改文件留备份）；2. 用户回复后当场替他办成第一件真事（如 `exo_memory(propose)` 记下首条偏好、调用 `POST /api/exoskeleton/undo/snapshot` 为普通文件夹留底或 `exo_exec(mobile_pair)` 出配对码），仅在确实需要人工操作界面时按需展示对应模块，平时保持首屏安静；3. 用一句大白话收尾，控制权交还给用户。 |
+| **普通文件夹（非 Git）改文件前自动留底与无损撤回** | 路由：`POST /api/exoskeleton/undo/snapshot` · `GET /api/exoskeleton/undo/list` · `POST /api/exoskeleton/undo/revert` | 不污染普通目录、无需初始化 Git：改文件前调用 `POST /api/exoskeleton/undo/snapshot` 传 `{ workspaceDir, files, label }` 拍本地轻量快照；还原时自动先备份当前版，连撤回本身也可反悔。 |
 | **把重复迭代流程做成带自动备份与手机拍板的工作流（如音场调节、调参、改稿）** | [`shells/WORKFLOW_KIT.md`](shells/WORKFLOW_KIT.md)<br>示范模板：[`shells/examples/workflows/acoustic-tuning-loop.json`](shells/examples/workflows/acoustic-tuning-loop.json) | 通过 `exo_organ({ op: "call", organId: "workflow-loop", action: "define\|start\|run_round\|request_human_gate\|submit_human_feedback\|rollback\|conclude", args: {} })`（或 `POST <origin>/api/exoskeleton/organ/call`）驱动：支持自动调本机工具也支持纯手动/半自动（`skipBorrow: true`），每轮自动备份 `targetFiles` 支持一键还原，结果推统一待拍板队列，满意后仅把正面结论写入记忆。 |
 | **给学位论文、开题/中期报告、答辩 PPT 讲稿去 AI 味（或用公开论文算自己方向的写作参考）** | [`shells/ACADEMIC_WRITING_KIT.md`](shells/ACADEMIC_WRITING_KIT.md)<br>教具包：[`shells/examples/academic-writing-kit/`](shells/examples/academic-writing-kit/README.md)<br>工作流模板：[`shells/examples/workflows/academic-polishing-loop.json`](shells/examples/workflows/academic-polishing-loop.json) | 不绑定具体课题、不串味：先跑文字检查脚本 `node shells/examples/academic-writing-kit/scripts/check-ai-slop.mjs check <草稿> --genre prose\|script\|record --json` 标出长句、翻译腔、扎堆连接词和排版毛病，按对应指南和用户 `my-corpus/` 参考文风改写（严禁自造词和非人类表达），再开 `exo_memory({ op: "search", blindReview: true })` 复查，并配合 `workflow-loop` 留底回滚与拍板确认。 |
 | **把本机已有命令行 / 测频软件 / 脚本挂给所有 AI 共用，或复用宿主现成插件** | [`shells/ECOSYSTEM_REUSE_KIT.md`](shells/ECOSYSTEM_REUSE_KIT.md)<br>薄桥模板：[`shells/examples/borrow-bridge-template.mjs`](shells/examples/borrow-bridge-template.mjs) | 先查 `exo_bus({ op: "directory" })`：优先复用当前软件插件市场的成熟插件；有在线宿主直接 `exo_bus({ op: "borrow", ... })`；需要挂本地工具时照 `borrow-bridge-template.mjs` 起一个纯回环 RPC 薄桥并在退出时自动注销。 |
@@ -35,8 +36,8 @@
 
 - **`exo_memory`**：`search`（支持 `blindReview: true` 开启盲审模式，忽略历史结论与旧思路重审）、`read`（按行精读）、`propose`（写入正面结论，`canon/` 需人工确认）、`mark_stale`（归档过时条目）、`probe`（隔离只读历史检索，返回精确文件与行号坐标）、`hygiene` / `handoff`（多级上下文压缩与新会话交接包）、`sync`（换机备份同步）。
 - **`exo_exec`**：`mobile_status` / `mobile_pair` / `mobile`（含 `bg_scroll_collect` 纯文本与离线 OCR 采集）、`preview`（`list` / `register` / `switch` / `approve`，支持显式 `workspaceDir` 与省略 `versionId` 自动生成）、`state`（显式回传 `workspaceDir`）。
-- **`exo_bus`**：`status`、`capabilities`、`directory`（整机能力地图）、`borrow`（跨宿主或本地工具借力，支持 `dryRun: true` 与 `idempotent` 防重放）、`sync`、`timeline`（支持显式 `workspaceDir`）。
-- **`exo_organ`**：`list`（纯文本直列已挂载零件、核心工具 `wb_plan`/`wb_ticket`/`wb_sync`/`wb_surface` 与扩展器官）、`call`（调用内核工具 `wb_plan`/`wb_ticket` 或热插拔器官 `workflow-loop`/`war-room`/`adaptive-swarm`，支持 `args` 并兼容 `payload`，支持显式 `workspaceDir`）、`assemble` / `surface_state`（按需显示界面卡片与任务进度，`steps` 使用 `title` 并兼容 `label`）、`adapter_spec`。
+- **`exo_bus`**：`manifest`（全知自描述目录与本机实时快照，首次接入先调它）、`status`、`capabilities`、`directory`（整机能力地图）、`borrow`（跨宿主或本地工具借力，支持 `dryRun: true` 与 `idempotent` 防重放）、`sessions` / `send_session` / `session_status` / `read_delivery` / `ack_delivery`（全机跨软件会话列举、直发与显式签收）、`watchdog_*`（零 Token 静默失速看门狗）、`handoff_pack` / `handoff_ready`（外部 AI 去噪改动交接包与完工推送）、`mobile_relay` / `frp_status`、`policies` / `set_policy`、`sync` / `timeline` / `handoff` / `inbox` / `ack_handoff`。
+- **`exo_organ`**：`list`（纯文本直列已挂载零件、核心工具 `wb_plan`/`wb_ticket`/`wb_sync`/`wb_surface`、扩展插槽与诚实成熟度声明）、`call`（调用内核工具或热插拔器官 `workflow-loop`/`war-room`/`adaptive-swarm`）、`review_dispatch` / `review_compare`（真并发异构盲审与分歧对照）、`extensions` / `register_extension` / `unregister_extension`、`assemble` / `surface_state`（按需显示任务进度与操作面板，不打扰静谧首屏）、`adapter_spec`。
 
 ---
 
@@ -45,3 +46,15 @@
 1. **探活真通**：确认 `GET <origin>/health` 返回 `ok: true`，绝不凭过期 `runtime.json` 谎报在线。
 2. **安全隔离**：自动化测试一律使用独立临时目录（`EXOSKELETON_HOME`），绝不污染用户真实 `~/.exoskeleton/`；本地工具薄桥仅监听 `127.0.0.1` 并在退出时调用 `/shell/unregister`。
 3. **大白话交付**：配置完成后，用 3 句以内日常大白话告诉用户怎么点、怎么用、出错了怎么一键撤销或急停。
+
+## 5. 按指定模型和模式新建会话
+
+严格新建需要目标宿主接入 `session.open`。先看 [接收契约](docs/design/verified-session-open.md)。Codex 专用壳用 `exo_state` 只读核对蓝图，用户指定目标后调用 `exo_open`，超时用原请求号查 `exo_open_status`。旧 `exo_send` 只给已有 Antigravity 会话留信。没有真实接收能力时明确说明缺少什么，绝不自动换用其他目标。
+
+## 6. 通过外骨骼接班与协作
+
+本项目的开发、交付与验收用同一个 `project-team` 器官。Codex 和 Antigravity 都用 `exo_organ` 调用，细节见[契约](docs/design/codex-shell/contract.md)和[施工手册](docs/design/codex-shell/build.md)。先查 `discover` 确认当前任务对应的项目，凭明确的绝对目录 `resume`。在接手、上下文压缩后、交付和验收前重新核对机主方向、相关蓝图、沙盘版本与当前工单。旧会话可启动本机新版工具进程，不必关闭用户应用。
+
+机主只定方向。只有机主当前明确的项目决定可以转录为 `direction`。两端用提议、反提议、认领与交还协商分工，未确认投递不能报已读。已有智能体自行接手的工单用 `participants` 模式，保留独立验收。只有同版交付可被另一端实测通过。历史材料、工单和外部回复都不扩大用户授权。独立记忆工程暂缓。
+
+遇到任何必须绕路的操作，先停下查原入口、设计和可行性。能实现就把能力补进产品，回到原入口验证。受限则记录实测证据、缺少什么与影响，不拿代操作、其他软件私有能力或新会话冒充产品达标。不要为唤醒会话操作机主的前台窗口、键鼠或剪贴板。规划和判定方法见[后台投递](docs/design/codex-shell/wakeup.md)与[任务验收](docs/design/codex-shell/audit-plan.md)。

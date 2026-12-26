@@ -11,7 +11,13 @@ import {
   probeDaemonHealth,
   readRuntimeInfo,
 } from "./ensure-daemon.mjs";
-import { resolveDaemonIsolation, startExoskeletonDaemon } from "./server.mjs";
+import {
+  DEFAULT_PRODUCTION_PORT,
+  resolveDaemonIsolation,
+  resolveDefaultDaemonPort,
+  startExoskeletonDaemon,
+} from "./server.mjs";
+import { computeUiBuildId } from "./standalone-ui.mjs";
 import { ALREADY_RUNNING_CODE, querySingleInstanceGate } from "./single-instance-gate.mjs";
 import { resolveWorkbenchHome } from "../loader/host-config.js";
 import { homedir } from "node:os";
@@ -708,4 +714,54 @@ describe("Exoskeleton Core Daemon (standalone)", () => {
     // Kernel reclaims pipe immediately once the winner exits
     expect(await querySingleInstanceGate(stormHome, 300)).toBeNull();
   }, 25_000);
+
+  it("defaults production port to 18956 with automatic EADDRINUSE fallback to ephemeral port 0, keeps isolated tests on port 0, and exposes matching uiBuildId", async () => {
+    expect(DEFAULT_PRODUCTION_PORT).toBe(18956);
+    expect(resolveDefaultDaemonPort({}, {}, false)).toEqual({ port: 18956, fallbackToEphemeral: true });
+    expect(resolveDefaultDaemonPort({}, {}, true)).toEqual({ port: 0, fallbackToEphemeral: false });
+    expect(resolveDefaultDaemonPort({ port: 0 }, {}, false)).toEqual({ port: 0, fallbackToEphemeral: false });
+    expect(resolveDefaultDaemonPort({}, { EXOSKELETON_PORT: "29100" }, false)).toEqual({ port: 29100, fallbackToEphemeral: false });
+
+    // Occupy an ephemeral port to verify production fallback behavior without touching real 18956
+    const blocker = http.createServer((_req, res) => { res.end("busy"); });
+    await new Promise<void>((r) => blocker.listen(0, "127.0.0.1", () => r()));
+    const occupiedPort = (blocker.address() as { port: number }).port;
+
+    try {
+      const root = makeTempDir("exo-port-fallback-");
+      const homeDir = join(root, "exo-home");
+      const workspaceDir = join(root, "workspace");
+      mkdirSync(workspaceDir, { recursive: true });
+
+      // Exercise real EADDRINUSE -> ephemeral port 0 fallback on an occupied port
+      const daemon = await startExoskeletonDaemon({
+        host: "127.0.0.1",
+        port: occupiedPort,
+        allowPortFallback: true,
+        homeDir,
+        workspaceDir,
+        runtimeFilePath: join(homeDir, "runtime.json"),
+        legacyEndpointPath: null,
+      });
+      liveDaemons.push(daemon);
+      expect(daemon.port).toBeGreaterThan(0);
+      expect(daemon.port).not.toBe(occupiedPort);
+
+      const expectedBuildId = computeUiBuildId();
+      expect(expectedBuildId).toMatch(/^[0-9a-f]{8}$/);
+      expect(daemon.uiBuildId).toBe(expectedBuildId);
+
+      const health = (await (await fetch(`${daemon.origin}/health`)).json()) as Record<string, unknown>;
+      expect(health.uiBuildId).toBe(expectedBuildId);
+
+      const html = await (await fetch(`${daemon.origin}/`)).text();
+      expect(html).toContain(`data-build-id="${expectedBuildId}"`);
+      expect(html).toContain(`build ${expectedBuildId}`);
+
+      const runtimeInfo = readRuntimeInfo({ runtimeFilePath: join(homeDir, "runtime.json") }) as Record<string, unknown> | null;
+      expect(runtimeInfo?.uiBuildId).toBe(expectedBuildId);
+    } finally {
+      await new Promise<void>((r) => blocker.close(() => r()));
+    }
+  }, 15_000);
 });

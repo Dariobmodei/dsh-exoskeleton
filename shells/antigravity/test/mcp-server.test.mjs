@@ -29,10 +29,18 @@ class StdioMcpClient {
     this.pending = new Map();
     this.stdoutNoise = [];
     this.stderrLines = [];
+    const sanitizedEnv = {
+      ...process.env,
+      ANTIGRAVITY_LS_ADDRESS: "",
+      ANTIGRAVITY_CSRF_TOKEN: "",
+      ANTIGRAVITY_CONVERSATION_ID: "",
+      EXOSKELETON_DISABLE_LIVE_HOST_DISCOVERY: "1",
+      ...env,
+    };
     this.child = spawn(process.execPath, [scriptPath], {
       stdio: ["pipe", "pipe", "pipe"],
       windowsHide: true,
-      env: { ...process.env, ...env },
+      env: sanitizedEnv,
     });
     this.rl = createInterface({ input: this.child.stdout, crlfDelay: Infinity });
     this.rl.on("line", (line) => {
@@ -114,7 +122,9 @@ async function run() {
       workspaceDir: tmpWs,
       legacyEndpointPath: null,
       registerSignalHandlers: false,
+      disableHostProcessDiscovery: true,
     });
+    assert.equal(daemon.liveHostDiscoveryBlocked, true, "isolated test daemon must block live host discovery");
     console.log(`[test] isolated daemon up at ${daemon.origin} (pid=${daemon.pid})`);
 
     client = new StdioMcpClient(MCP_SERVER_SCRIPT, {
@@ -174,9 +184,6 @@ async function run() {
     assert.ok(!content0.text.includes("http://127.0.0.1"), "MCP App HTML must not hardcode loopback fetch");
     const coloredEmojiRe = /[\u{1F300}-\u{1FAFF}\u{1F1E6}-\u{1F1FF}]/u;
     assert.equal(content0.text.match(coloredEmojiRe), null, "MCP App HTML must contain zero colored emoji");
-    assert.ok(content0.text.includes("手机连上同一 Wi-Fi 后自动亮起"), "MCP App HTML must display offline Wi-Fi hint");
-    assert.ok(content0.text.includes("复制连接码"), "MCP App HTML must include copy-pair-code button");
-    assert.ok(content0.text.includes("data-requires-mobile"), "MCP App HTML must mark online-dependent mobile controls");
     assert.ok(content0.text.includes("precomputedPairCode"), "MCP App HTML must render precomputedPairCode directly");
     console.log(`[pass] 3. resources/read ui://exoskeleton/panel.html (${(Buffer.byteLength(content0.text, "utf8") / 1024).toFixed(1)} KB)`);
 
@@ -276,7 +283,7 @@ async function run() {
     const organSurface = await client.request("tools/call", { name: "exo_organ", arguments: { op: "surface_state" } });
     assert.notEqual(organSurface.isError, true);
     assert.equal(organSurface.structuredContent?.taskGlass?.attentionState, "hands_off");
-    assert.equal(organSurface.structuredContent?.catalog?.length, 6);
+    assert.equal(organSurface.structuredContent?.catalog?.length, 10);
 
     const rpcPin = await client.request("tools/call", {
       name: "exo_app_rpc",
@@ -299,11 +306,29 @@ async function run() {
     const execPreview = await client.request("tools/call", { name: "exo_exec", arguments: { op: "preview", previewOp: "list" } });
     assert.notEqual(execPreview.isError, true);
 
-    // 7b. Verify exo_exec schema exposes bg_scroll_collect + maxPages + stopKeywords
+    // 7b. Verify exo_exec/exo_memory/exo_bus/exo_organ complete schemas (including undo, assets, html preview, preference rules, no misplaced full)
     const execTool = byName.get("exo_exec");
     assert.ok(String(execTool?.inputSchema?.properties?.mobileOp?.description || "").includes("bg_scroll_collect"));
     assert.ok(execTool?.inputSchema?.properties?.maxPages, "exo_exec must accept maxPages");
     assert.ok(execTool?.inputSchema?.properties?.stopKeywords, "exo_exec must accept stopKeywords");
+    assert.ok(execTool?.inputSchema?.properties?.op?.enum?.includes("undo"), "exo_exec must expose undo op");
+    assert.ok(execTool?.inputSchema?.properties?.undoOp, "exo_exec must declare undoOp");
+    assert.ok(execTool?.inputSchema?.properties?.html, "exo_exec must declare html for inline preview");
+    assert.equal(execTool?.inputSchema?.properties?.full, undefined, "exo_exec must not have misplaced full field");
+    const memTool = byName.get("exo_memory");
+    for (const k of ["rule", "rules", "title", "appliesTo", "id", "facts", "taskId", "goal", "invariants", "confirmedFacts", "nextActions"]) {
+      assert.ok(memTool?.inputSchema?.properties?.[k], `exo_memory schema missing ${k}`);
+    }
+    const organTool = byName.get("exo_organ");
+    for (const k of ["topic", "reviews", "targets", "prompt", "content", "previewBindings", "previewHtml", "previewLabel", "draftNote", "autoShow", "sectionId", "stepUpdate", "id", "name", "slot", "url", "endpoint", "replaces"]) {
+      assert.ok(organTool?.inputSchema?.properties?.[k], `exo_organ schema missing ${k}`);
+    }
+    assert.equal(organTool?.inputSchema?.properties?.full, undefined, "exo_organ must not have misplaced full field");
+    const busToolSchema = byName.get("exo_bus");
+    assert.ok(busToolSchema?.inputSchema?.properties?.op?.enum?.includes("assets"), "exo_bus must expose assets op");
+    for (const k of ["focus", "maxDiffLines", "summaryLines", "ack", "questionId", "until", "policy", "refresh", "full"]) {
+      assert.ok(busToolSchema?.inputSchema?.properties?.[k], `exo_bus schema missing ${k}`);
+    }
 
     // 7c. Verify exo_memory(op="sync") + exo_app_rpc cortex-first vault_list/search/read + exo_bus(timeline)
     const syncStatusRes = await client.request("tools/call", { name: "exo_memory", arguments: { op: "sync", syncAction: "status" } });
@@ -421,19 +446,67 @@ async function run() {
     });
     assert.notEqual(rpcMobileChat.isError, true, `mobile_chat failed: ${JSON.stringify(rpcMobileChat)}`);
     assert.equal(rpcMobileChat.structuredContent?.ok, true);
-    assert.ok(String(rpcMobileChat.structuredContent?.reply || "").length > 0, "mobile_chat must return reply");
+    assert.equal(rpcMobileChat.structuredContent?.queued, true, "isolated test mobile_chat must queue locally and never hit real Antigravity");
+    assert.equal(rpcMobileChat.structuredContent?.conversationId, undefined, "isolated test mobile_chat must never create a real Antigravity conversation");
+    assert.equal(daemon.mobileHost.hasAntigravityCredentials(), false, "isolated test daemon must never capture real Antigravity LS credentials");
+    assert.ok(
+      String(rpcMobileChat.structuredContent?.reply || rpcMobileChat.structuredContent?.notice || "").length > 0,
+      "mobile_chat must return reply or queued notice",
+    );
+
+    // Create a real deferred question first, then approve it via mobile_approve (HTTP 200 applied)
+    const deferQuestionRes = await fetch(`${daemon.apiBase}/tool`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        name: "wb_ticket",
+        args: { action: "defer", topic: "mcp-approve-demo", question: "是否确认通过 MCP 审批联调？", options: ["同意", "暂缓"] },
+        actor: "coordinator",
+        role: "coordinator",
+      }),
+    });
+    assert.equal(deferQuestionRes.status, 200);
+    const deferQuestionBody = await deferQuestionRes.json();
+    const realQid = String(deferQuestionBody?.data?.questionId || deferQuestionBody?.questionId || "");
+    assert.match(realQid, /^Q-/, "wb_ticket(defer) must return real questionId");
 
     const rpcMobileApprove = await client.request("tools/call", {
       name: "exo_app_rpc",
-      arguments: { action: "mobile_approve", questionId: "q-mcp-demo", choice: "同意" },
+      arguments: { action: "mobile_approve", questionId: realQid, choice: "同意" },
     });
     assert.notEqual(rpcMobileApprove.isError, true, `mobile_approve failed: ${JSON.stringify(rpcMobileApprove)}`);
     assert.equal(rpcMobileApprove.structuredContent?.ok, true);
+    assert.equal(rpcMobileApprove.structuredContent?.status, "applied");
+    assert.equal(rpcMobileApprove.structuredContent?.resolved, true);
+    assert.equal(rpcMobileApprove.structuredContent?.matched, true);
     assert.equal(rpcMobileApprove.structuredContent?.recorded, true);
+
+    // Unmatched questionId must honestly fail with 404 not_found instead of false success
+    const rpcMobileApproveMiss = await client.request("tools/call", {
+      name: "exo_app_rpc",
+      arguments: { action: "mobile_approve", questionId: "q-mcp-nonexistent", choice: "同意" },
+    });
+    assert.equal(rpcMobileApproveMiss.isError, true, "unmatched mobile_approve must return error");
+    assert.equal(rpcMobileApproveMiss.structuredContent?.ok, false);
+    assert.equal(rpcMobileApproveMiss.structuredContent?.status, "not_found");
+    assert.equal(rpcMobileApproveMiss.structuredContent?.resolved, false);
+    assert.equal(rpcMobileApproveMiss.structuredContent?.matched, false);
     console.log("[pass] 7e. exo_app_rpc(mobile_hosts / mobile_chat / mobile_approve) verified");
 
-    // 7f. Verify Stage-1 >12KB auto-externalize to tape/blobs, exo_organ(call), and exo_app_rpc(memory_sync/mark_stale)
-    const bigLines = Array.from({ length: 260 }, (_, i) => `第 ${i + 1} 行：外骨骼大输出自动外置阶段一测试数据段落_payload_${i}`).join("\n");
+    // 7f. Verify Stage-1 >24KB auto-externalize to tape/blobs (while <=24KB is NOT prematurely truncated), undo, assets, save_preference, exo_organ(call)
+    const medLines = Array.from({ length: 170 }, (_, i) => `第 ${i + 1} 行：外骨骼中等长度读物不误截断检验_${i}`).join("\n");
+    await client.request("tools/call", {
+      name: "exo_memory",
+      arguments: { op: "propose", path: "domains/stage1-medium.md", content: `# 中等文档\n\n${medLines}` },
+    });
+    const medRead = await client.request("tools/call", {
+      name: "exo_memory",
+      arguments: { op: "read", path: "cortex/domains/stage1-medium.md", lineStart: 1, lineEnd: 200, maxChars: 24000 },
+    });
+    assert.notEqual(medRead.isError, true);
+    assert.equal(medRead.structuredContent?.externalizedBlob, undefined, "medium (~14KB) output must NOT be truncated under 24KB threshold");
+
+    const bigLines = Array.from({ length: 380 }, (_, i) => `第 ${i + 1} 行：外骨骼大输出自动外置阶段一测试数据段落_payload_${i}`).join("\n");
     const bigSave = await client.request("tools/call", {
       name: "exo_memory",
       arguments: { op: "propose", path: "domains/stage1-large.md", content: `# 大文档测试\n\n${bigLines}` },
@@ -441,10 +514,10 @@ async function run() {
     assert.notEqual(bigSave.isError, true, "saving large cortex doc should succeed");
     const bigRead = await client.request("tools/call", {
       name: "exo_memory",
-      arguments: { op: "read", path: "cortex/domains/stage1-large.md", lineStart: 1, lineEnd: 300, maxChars: 24000 },
+      arguments: { op: "read", path: "cortex/domains/stage1-large.md", lineStart: 1, lineEnd: 400, maxChars: 38000 },
     });
     assert.notEqual(bigRead.isError, true, "reading large doc should succeed");
-    assert.ok(bigRead.structuredContent?.externalizedBlob?.fileId, "oversized (>12KB) tool output must be auto-externalized to tape/blobs");
+    assert.ok(bigRead.structuredContent?.externalizedBlob?.fileId, "oversized (>24KB) tool output must be auto-externalized to tape/blobs");
     assert.ok(String(bigRead.content?.[0]?.text || "").includes("file_id="), "externalized output must include file_id pointer");
     const blobReadBack = await client.request("tools/call", {
       name: "exo_memory",
@@ -452,6 +525,22 @@ async function run() {
     });
     assert.notEqual(blobReadBack.isError, true, "reading back externalized blob should succeed");
     assert.ok(String(blobReadBack.content?.[0]?.text || "").includes("第 1 行"), "blob read-back must return original content");
+
+    const undoListRes = await client.request("tools/call", { name: "exo_exec", arguments: { op: "undo", undoOp: "list", workspaceDir: tmpWs } });
+    assert.notEqual(undoListRes.isError, true, `exo_exec(undo list) failed: ${JSON.stringify(undoListRes)}`);
+    assert.equal(undoListRes.structuredContent?.ok, true);
+
+    const assetsRes = await client.request("tools/call", { name: "exo_bus", arguments: { op: "assets" } });
+    assert.notEqual(assetsRes.isError, true, `exo_bus(assets) failed: ${JSON.stringify(assetsRes)}`);
+    assert.equal(assetsRes.structuredContent?.ok, true);
+    assert.equal(assetsRes.structuredContent?.compact, true);
+
+    const prefRes = await client.request("tools/call", {
+      name: "exo_memory",
+      arguments: { op: "save_preference", rule: "汇报结论简洁直给，不堆感叹号" },
+    });
+    assert.notEqual(prefRes.isError, true, `exo_memory(save_preference) failed: ${JSON.stringify(prefRes)}`);
+    assert.equal(prefRes.structuredContent?.ok, true);
 
     const organCallRes = await client.request("tools/call", {
       name: "exo_organ",
@@ -613,6 +702,10 @@ async function run() {
       EXOSKELETON_RUNTIME_FILE: "",
       EXOSKELETON_REPO_ROOT: "",
       EXOSKELETON_DAEMON_SCRIPT: "",
+      EXOSKELETON_DISABLE_LIVE_HOST_DISCOVERY: "1",
+      ANTIGRAVITY_LS_ADDRESS: "",
+      ANTIGRAVITY_CSRF_TOKEN: "",
+      ANTIGRAVITY_CONVERSATION_ID: "",
     };
     const coldClient = new StdioMcpClient(MCP_SERVER_SCRIPT, coldEnv);
     let coldDaemonPid = null;

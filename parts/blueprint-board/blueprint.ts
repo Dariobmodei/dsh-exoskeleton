@@ -1,5 +1,5 @@
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
-import { basename, dirname, isAbsolute, relative, resolve } from "node:path";
+import { existsSync } from "node:fs";
+import { basename, dirname, isAbsolute, resolve } from "node:path";
 import {
   WORKBENCH_DIR_NAME,
   resolveBlueprintPath,
@@ -7,118 +7,47 @@ import {
   type TimelineEvent,
   type TimelineReaderWriter,
 } from "../../core/contracts.ts";
-import { adoptDraftIntoStore, collectClosedDraftIds, discardDraftInTimeline } from "./blueprint-drafts.ts";
-import { buildDefaultPreviewVersionId, preparePreviewRegistration, type PreviewItem, type PreviewKind } from "./preview-gallery.ts";
+import { adoptDraftIntoStore, collectClosedDraftIds, discardDraftInTimeline, listOpenDraftsForTopic, unadoptDraftInStore } from "./blueprint-drafts.ts";
+import {
+  NODE_FIELDS,
+  readJson,
+  sanitizeStringList,
+  validateNode,
+  writeJsonAtomic,
+  type AdoptDraftInput,
+  type Blueprint,
+  type BlueprintNode,
+  type BlueprintNote,
+  type BlueprintStoreOptions,
+  type CommitDraftInput,
+  type ManagePreviewInput,
+  type PreviewOp,
+  type PreviewState,
+  type PreviewVersion,
+  type SetOverviewInput,
+} from "./blueprint-helpers.ts";
+import { buildDefaultPreviewVersionId, preparePreviewRegistration } from "./preview-gallery.ts";
+
+export {
+  NODE_FIELDS,
+  validateNode,
+  type AdoptDraftInput,
+  type Blueprint,
+  type BlueprintNode,
+  type BlueprintNote,
+  type BlueprintStoreOptions,
+  type CommitDraftInput,
+  type ManagePreviewInput,
+  type PreviewOp,
+  type PreviewState,
+  type PreviewVersion,
+  type SetOverviewInput,
+};
 
 /**
  * Living sectioned design blueprint (overview, principles, sections, notes).
  * Progress is never stored here: `.workbench/tickets/` directories remain the single status source.
  */
-export interface BlueprintNote { id: string; text: string; author?: string; at: string; }
-export interface BlueprintNode {
-  id: string;
-  title: string;
-  parentId?: string;
-  summary?: string;
-  form?: string;
-  scenario?: string;
-  capability?: string;
-  previewVersionId?: string;
-  dependsOn?: string[];
-  notes?: BlueprintNote[];
-}
-export interface Blueprint {
-  version: number;
-  updatedAt: string;
-  title?: string;
-  overview?: string;
-  principles?: string[];
-  previewVersionId?: string;
-  nodes: BlueprintNode[];
-}
-export interface SetOverviewInput { title?: string; overview?: string; principles?: string[]; previewVersionId?: string; }
-export interface AdoptDraftInput { draftId: string; nodeId?: string; mode?: "merge" | "note" | "new"; title?: string; actor?: string; }
-export interface CommitDraftInput { draftId?: string; node: BlueprintNode; whyChanged: string; actor: string; }
-export interface PreviewVersion { versionId: string; filePath: string; label: string; registeredAt: string; approvedAt?: string; kind?: PreviewKind; items?: PreviewItem[]; }
-export interface PreviewState { currentVersionId: string | null; approvedVersionId: string | null; versions: PreviewVersion[]; }
-export type PreviewOp = "register" | "switch" | "approve";
-export interface ManagePreviewInput { op: PreviewOp; versionId?: string; filePath?: string; label?: string; kind?: PreviewKind; items?: Array<string | PreviewItem>; }
-export interface BlueprintStoreOptions { workspaceDir?: string; root?: string; blueprintPath?: string; filePath?: string; }
-
-export const NODE_FIELDS = ["id", "title", "form", "scenario", "capability"] as const;
-const TEXT_OPT_FIELDS = ["parentId", "summary", "form", "scenario", "capability", "previewVersionId"] as const;
-const DESC_FIELDS = ["summary", "form", "scenario", "capability"] as const;
-
-function sanitizeNotes(rawNotes: unknown): BlueprintNote[] | undefined {
-  if (!Array.isArray(rawNotes) || rawNotes.length === 0) return undefined;
-  const out: BlueprintNote[] = [];
-  for (const item of rawNotes) {
-    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
-    const rec = item as Record<string, unknown>;
-    const text = typeof rec.text === "string" ? rec.text.trim() : "";
-    if (!text) continue;
-    const id = typeof rec.id === "string" && rec.id.trim() ? rec.id.trim() : `N-${out.length + 1}`;
-    const at = typeof rec.at === "string" && rec.at.trim() ? rec.at.trim() : new Date().toISOString();
-    const author = typeof rec.author === "string" && rec.author.trim() ? rec.author.trim() : undefined;
-    out.push({ id, text, ...(author ? { author } : {}), at });
-  }
-  return out.length > 0 ? out : undefined;
-}
-
-function sanitizeStringList(value: unknown): string[] | undefined {
-  if (!Array.isArray(value)) return undefined;
-  const seen = new Set<string>();
-  const out: string[] = [];
-  for (const item of value) {
-    const s = typeof item === "string" ? item.trim() : "";
-    if (s && !seen.has(s)) { seen.add(s); out.push(s); }
-  }
-  return out.length > 0 ? out : undefined;
-}
-
-/** Validate a blueprint section; omits empty/unknown keys (`status` is never persisted). */
-export function validateNode(value: unknown): BlueprintNode {
-  if (!value || typeof value !== "object" || Array.isArray(value)) {
-    throw new TypeError("蓝图节点必须是 JSON 对象");
-  }
-  const raw = value as Record<string, unknown>;
-  const id = typeof raw.id === "string" ? raw.id.trim() : "";
-  const title = typeof raw.title === "string" ? raw.title.trim() : "";
-  if (!id) throw new Error('蓝图节点缺少非空字段 "id"');
-  if (!title) throw new Error('蓝图节点缺少非空字段 "title"');
-  const node: BlueprintNode = { id, title };
-  for (const field of TEXT_OPT_FIELDS) {
-    const text = raw[field];
-    if (typeof text === "string" && text.trim().length > 0) {
-      node[field] = field === "parentId" || field === "previewVersionId" ? text.trim() : text;
-    }
-  }
-  if (!DESC_FIELDS.some((f) => typeof node[f] === "string" && node[f]!.trim().length > 0)) {
-    throw new Error("蓝图节点缺少描述内容（至少填写 summary 或 form/scenario/capability 之一）");
-  }
-  const deps = sanitizeStringList(raw.dependsOn);
-  if (deps) node.dependsOn = deps.filter((d) => d !== id);
-  if (node.dependsOn && node.dependsOn.length === 0) delete node.dependsOn;
-  const notes = sanitizeNotes(raw.notes);
-  if (notes) node.notes = notes;
-  return node;
-}
-
-function writeJsonAtomic(path: string, value: unknown): void {
-  mkdirSync(dirname(path), { recursive: true });
-  const temp = `${path}.${process.pid}.${Date.now()}.tmp`;
-  writeFileSync(temp, `${JSON.stringify(value, null, 2)}\n`, "utf8");
-  renameSync(temp, path);
-}
-
-function readJson(path: string): unknown {
-  try {
-    return JSON.parse(readFileSync(path, "utf8")) as unknown;
-  } catch {
-    return undefined;
-  }
-}
-
 export class BlueprintStore {
   readonly workspaceDir: string;
   readonly blueprintPath: string;
@@ -227,7 +156,7 @@ export class BlueprintStore {
     const id = typeof nodeId === "string" ? nodeId.trim() : "";
     const clean = typeof text === "string" ? text.trim() : "";
     if (!id) throw new Error("annotateNode 需要非空的 nodeId");
-    if (!clean) throw new Error("批注内容不能为空");
+    if (!clean) throw new Error("批注内容不能为空，请传 text 字段");
     const current = this.load();
     const idx = current.nodes.findIndex((n) => n.id === id);
     if (idx < 0) throw new Error(`未知的蓝图节点：${id}`);
@@ -245,18 +174,48 @@ export class BlueprintStore {
     return { node: updated, note };
   }
 
-  /** Promote draft into blueprint and auto-close any open drafts with matching topic. */
+  removeNote(nodeId: string, noteId?: string, textFallback?: string): BlueprintNode | undefined {
+    const id = typeof nodeId === "string" ? nodeId.trim() : "";
+    if (!id) return undefined;
+    const current = this.load();
+    const idx = current.nodes.findIndex((n) => n.id === id);
+    if (idx < 0) return undefined;
+    const prev = current.nodes[idx];
+    const notes = prev.notes ?? [];
+    let removed = false;
+    const nextNotes = notes.filter((n) => {
+      if (!removed && noteId && n.id === noteId) { removed = true; return false; }
+      if (!removed && !noteId && textFallback && n.text.trim() === textFallback.trim()) { removed = true; return false; }
+      return true;
+    });
+    if (!removed) return prev;
+    const updated: BlueprintNode = { ...prev };
+    if (nextNotes.length > 0) updated.notes = nextNotes;
+    else delete updated.notes;
+    const nodes = [...current.nodes];
+    nodes[idx] = updated;
+    this.save({ ...current, version: current.version + 1, updatedAt: new Date().toISOString(), nodes });
+    return updated;
+  }
+
+  /** Commit a blueprint section revision without closing unrelated open drafts sharing the same topic. */
   commitDraft(timeline: TimelineReaderWriter, input: CommitDraftInput): TimelineEvent {
     const node = validateNode(input.node);
     this.addNode(node);
     const whyChanged = typeof input.whyChanged === "string" ? input.whyChanged.trim() : "";
     const explicitDraftId = typeof input.draftId === "string" && input.draftId.trim() ? input.draftId.trim() : undefined;
-    const events = timeline.readAll();
+    const explicitCloseIds = Array.isArray(input.closeDraftIds)
+      ? input.closeDraftIds.filter((id): id is string => typeof id === "string" && id.trim().length > 0).map((id) => id.trim())
+      : [];
+    const requestedCloseSet = new Set<string>([...(explicitDraftId ? [explicitDraftId] : []), ...explicitCloseIds]);
+    const events = timeline.readView?.() ?? timeline.readAll();
     const closed = collectClosedDraftIds(events);
-    const matchingIds = events
-      .filter((ev) => ev.kind === "draft" && !closed.has(ev.id) && (ev.topic === node.id || ev.id === explicitDraftId))
-      .map((ev) => ev.id);
-    const draftId = explicitDraftId ?? (matchingIds.length === 1 ? matchingIds[0] : undefined);
+    const closingIds = requestedCloseSet.size > 0
+      ? events
+          .filter((ev) => ev.kind === "draft" && !closed.has(ev.id) && requestedCloseSet.has(ev.id))
+          .map((ev) => ev.id)
+      : [];
+    const draftId = explicitDraftId ?? (closingIds.length === 1 ? closingIds[0] : undefined);
     return timeline.append({
       kind: "decision",
       topic: node.id,
@@ -269,9 +228,15 @@ export class BlueprintStore {
         title: node.title,
         ...(node.summary ? { summary: node.summary } : {}),
         ...(node.previewVersionId ? { previewVersionId: node.previewVersionId } : {}),
-        ...(matchingIds.length > 0 ? { closedDraftIds: matchingIds } : {}),
+        ...(closingIds.length > 0 ? { closedDraftIds: closingIds } : {}),
       },
     });
+  }
+
+  listOpenDraftsForNode(timeline: TimelineReaderWriter, nodeId: string): TimelineEvent[] {
+    const events = timeline.readView?.() ?? timeline.readAll();
+    const rows = listOpenDraftsForTopic(events, nodeId);
+    return Object.isFrozen(events) ? structuredClone(rows) : rows;
   }
 
   adoptDraft(
@@ -279,6 +244,13 @@ export class BlueprintStore {
     input: AdoptDraftInput,
   ): { node: BlueprintNode; draftId: string; mode: "merge" | "note" | "new"; event: TimelineEvent } {
     return adoptDraftIntoStore(this, timeline, input);
+  }
+
+  unadoptDraft(
+    timeline: TimelineReaderWriter,
+    input: { draftId: string; actor?: string; reopenOnly?: boolean },
+  ): ReturnType<typeof unadoptDraftInStore> {
+    return unadoptDraftInStore(this, timeline, input);
   }
 
   discardDraft(timeline: TimelineReaderWriter, draftId: string, actor = "human"): { discarded: true; draftId: string; event: TimelineEvent } {
@@ -293,6 +265,26 @@ export class BlueprintStore {
       approvedVersionId: typeof raw.approvedVersionId === "string" ? raw.approvedVersionId : null,
       versions: Array.isArray(raw.versions) ? raw.versions : [],
     };
+  }
+
+  /** Read preview state filtered to entries whose local target file/dir exists on disk. */
+  loadLivePreview(): PreviewState {
+    const raw = this.loadPreview();
+    const liveVersions = raw.versions.filter((v) => {
+      const rawPath = typeof v?.filePath === "string" ? v.filePath.trim() : "";
+      if (!rawPath) return false;
+      if (/^https?:\/\//i.test(rawPath)) return true;
+      const target = isAbsolute(rawPath) ? resolve(rawPath) : resolve(this.workspaceDir, rawPath);
+      return existsSync(target);
+    });
+    const liveIds = new Set(liveVersions.map((v) => v.versionId));
+    const currentVersionId = raw.currentVersionId && liveIds.has(raw.currentVersionId)
+      ? raw.currentVersionId
+      : (liveVersions.at(-1)?.versionId ?? null);
+    const approvedVersionId = raw.approvedVersionId && liveIds.has(raw.approvedVersionId)
+      ? raw.approvedVersionId
+      : null;
+    return { currentVersionId, approvedVersionId, versions: liveVersions };
   }
 
   /** Register, switch, or approve a prototype preview version. */

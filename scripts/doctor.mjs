@@ -12,6 +12,8 @@ import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { isPidAlive } from "../core/shared-runtime.mjs";
+import { normalizeWorkspaceKey } from "../core/shared-text-ws.mjs";
 
 /** 底板标配的 16 个零耦合零件；少一个就说明装载层的清单被改坏了。 */
 export const EXPECTED_PARTS = [
@@ -63,20 +65,9 @@ export function defaultEndpointFile(homeDir = homedir()) {
   return join(dshRoot, "workbench-v2", "runtime-endpoint.json");
 }
 
-function isPidAlive(pid) {
-  if (typeof pid !== "number" || !Number.isInteger(pid) || pid <= 0) return false;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (err) {
-    return Boolean(err && typeof err === "object" && err.code === "EPERM");
-  }
-}
-
 function normalizeWsKey(dir) {
   if (typeof dir !== "string" || !dir.trim()) return "";
-  const norm = resolve(dir.trim()).replace(/\\/g, "/").replace(/\/+$/, "");
-  return process.platform === "win32" ? norm.toLowerCase() : norm;
+  return normalizeWorkspaceKey(resolve(dir.trim()));
 }
 
 function isEligibleEndpointEntry(entry) {

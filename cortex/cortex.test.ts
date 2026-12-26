@@ -259,12 +259,15 @@ describe("Three-track vectorless retrieval spine (FTS5 + Tree + Sparse PPR + Mem
     const normal = ctx.search({ query: "重型 Docker 向量数据库" });
     expect(normal.hits.some((h: any) => h.bucket === "archive")).toBe(false);
 
-    // Historical provenance channel surfaces archive when requested
+    // Historical provenance channel surfaces archive when requested (no duplicate buckets array)
     const withArchive = ctx.search({ query: "重型 Docker 向量数据库", includeArchive: true });
     expect(withArchive.abstained).toBe(false);
-    expect(withArchive.buckets.archive.length).toBeGreaterThanOrEqual(1);
-    expect(withArchive.buckets.archive[0].status).toBe("archived");
-    expect(withArchive.buckets.archive[0].path).toBe("cortex/archive/domains/old-vector-plan.md");
+    expect((withArchive as any).buckets).toBeUndefined();
+    expect(withArchive.bucketCounts.archive).toBeGreaterThanOrEqual(1);
+    const archivedHits = withArchive.hits.filter((h: any) => h.bucket === "archive");
+    expect(archivedHits.length).toBeGreaterThanOrEqual(1);
+    expect(archivedHits[0].status).toBe("archived");
+    expect(archivedHits[0].path).toBe("cortex/archive/domains/old-vector-plan.md");
 
     const archivedText = ctx.readRange({ path: archived.archivePath });
     expect(archivedText.content).toContain("supersededBy: cortex/domains/new-spine-plan.md");

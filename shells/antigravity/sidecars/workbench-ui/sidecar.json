@@ -1,0 +1,20 @@
+{
+  "command": "node",
+  "args": [
+    "proxy.mjs"
+  ],
+  "restart_policy": "always",
+  "display_name": "外骨骼",
+  "description": "本机外骨骼独立工作台原生同源侧边面板：1 层直连中枢状态、原生 SSE 实时推送、项目群聊、协作进度与手机 ShellMind。",
+  "has_web_ui": true,
+  "ui_config": {
+    "display_name": "外骨骼",
+    "views": [
+      {
+        "title": "外骨骼",
+        "path": "/",
+        "entrypoint": "SIDECAR_UI_ENTRYPOINT_AUX_PANE"
+      }
+    ]
+  }
+}

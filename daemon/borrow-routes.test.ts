@@ -156,8 +156,8 @@ describe("Cross-host capability borrow bus (daemon/borrow-routes.mjs)", () => {
     expect(regBody.shell.callable).toBe(false);
     expect(regBody.shell.provides).toEqual([]);
 
-    // Remote proxy header on plaintext route is rejected with 426 Upgrade Required (exo-e2ee-v1),
-    // and non-tunnel spoofed proxy header (x-real-ip) is rejected with 403 by checkLocalDaemonAccess.
+    // Remote proxy headers (including x-real-ip) on plaintext route are rejected with 426 Upgrade Required (exo-e2ee-v1),
+    // and cross-origin local requests are rejected with 403 by checkLocalDaemonAccess.
     const proxyRes = await fetch(`${daemon.apiBase}/capabilities/directory`, {
       headers: { "x-forwarded-for": "203.0.113.10" },
     });
@@ -165,7 +165,11 @@ describe("Cross-host capability borrow bus (daemon/borrow-routes.mjs)", () => {
     const realIpRes = await fetch(`${daemon.apiBase}/capabilities/directory`, {
       headers: { "x-real-ip": "203.0.113.10" },
     });
-    expect(realIpRes.status).toBe(403);
+    expect(realIpRes.status).toBe(426);
+    const crossOriginRes = await fetch(`${daemon.apiBase}/capabilities/directory`, {
+      headers: { origin: "http://evil.example" },
+    });
+    expect(crossOriginRes.status).toBe(403);
   });
 
   it("forwards command-mode borrow with Bearer token, prevents self-borrow loops, handles honest degradation, and emits bus.borrow SSE", async () => {

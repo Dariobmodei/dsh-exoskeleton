@@ -31,6 +31,7 @@ import { createCoreManager, resolveDesktopIsolation } from "./core-manager.mjs";
 import { renderAppIconPng } from "./icons.mjs";
 import { createDesktopSettingsStore, normalizeShortcut } from "./settings-store.mjs";
 import { checkForDesktopUpdate } from "./updater.mjs";
+import { createDecisionIslandManager } from "./decision-island-manager.mjs";
 
 const SRC_DIR = dirname(fileURLToPath(import.meta.url));
 const DESKTOP_ROOT = resolve(SRC_DIR, "..");
@@ -182,6 +183,7 @@ let mainWindow = null;
 let edgeTabWindow = null;
 let peekWindow = null;
 let cornerWindow = null;
+let decisionIsland = null;
 let tray = null;
 
 let isQuitting = false;
@@ -272,6 +274,7 @@ function broadcastThemeChange() {
     }
   }
   pushEdgeTabState();
+  decisionIsland?.updateTheme?.(getThemeName());
 }
 
 function computeEdgeTabBounds(yRatio = settingsStore.get().edgeTabYRatio) {
@@ -735,38 +738,53 @@ async function copyMobilePairInfo() {
 }
 
 async function toggleEmergencyStop() {
-  const endpoint = liveState.emergencyStopped
-    ? "/api/exoskeleton/safety/resume"
-    : "/api/exoskeleton/safety/stop";
-  const payload = liveState.emergencyStopped
-    ? { actor: "desktop-tray" }
-    : { actor: "desktop-tray", reason: "用户通过桌面托盘触发全部停下" };
+  if (liveState.safetyBusy) return;
+  liveState.safetyBusy = true;
+  const stop = !liveState.emergencyStopped;
+  const endpoint = stop ? "/api/exoskeleton/safety/stop" : "/api/exoskeleton/safety/resume";
+  const payload = stop
+    ? { actor: "desktop-tray", reason: "用户通过桌面托盘触发全部停下" }
+    : { actor: "desktop-tray" };
   try {
-    await coreManager.fetchCoreJson(endpoint, { method: "POST", body: payload, timeoutMs: 4000 });
+    const receipt = await coreManager.fetchCoreJson(endpoint, { method: "POST", body: payload, timeoutMs: 4000 });
+    if (!receipt?.ok || receipt.data?.ok !== true || receipt.data.halted !== stop) {
+      showSimpleNotification("外骨骼", stop ? "未确认暂停，请立即检查主窗口。" : "未确认恢复，请检查主窗口。");
+      return;
+    }
+    // A failed status poll must not turn a confirmed stop into a resume.
+    liveState.safetyRevision = (liveState.safetyRevision || 0) + 1;
+    liveState.emergencyStopped = stop;
+    liveState.status = stop ? "stopped" : (liveState.pendingCount ? "pending" : (liveState.busy ? "busy" : "idle"));
+    updateTrayAppearance();
+    pushEdgeTabState();
     await pollCoreStatusOnce();
-    showSimpleNotification(
-      "外骨骼",
-      liveState.emergencyStopped ? "已暂停全部自动执行，你可以随时恢复运行。" : "已恢复正常运行。",
-    );
+    const message = liveState.emergencyStopped !== stop
+      ? "运行状态已变化，请打开主窗口核对。"
+      : (stop ? "已暂停自动执行，你可以随时恢复运行。" : "已恢复自动执行。");
+    showSimpleNotification("外骨骼", message);
   } catch {
-    showSimpleNotification("外骨骼", "操作未能送达本地核心，请打开主窗口查看。");
+    showSimpleNotification("外骨骼", "操作结果未确认，请打开主窗口核对。");
+  } finally {
+    liveState.safetyBusy = false;
   }
 }
 
 async function pollCoreStatusOnce() {
   if (!coreManager.getCoreOrigin()) return;
+  const revision = liveState.safetyRevision;
   try {
     const [mobRes, safetyRes] = await Promise.all([
       coreManager.fetchCoreJson("/api/exoskeleton/mobile/status", { timeoutMs: 3000 }).catch(() => null),
       coreManager.fetchCoreJson("/api/exoskeleton/safety/status", { timeoutMs: 3000 }).catch(() => null),
     ]);
 
-    const mobData = mobRes?.ok ? mobRes.data : null;
-    const safetyData = safetyRes?.ok ? safetyRes.data : null;
-
-    const emergencyStopped = detectEmergencyStopped(safetyData);
-    const pendingIds = extractPendingItems(mobData);
-    const busy = detectBusyFromMobileStatus(mobData);
+    if (revision !== liveState.safetyRevision) return;
+    const mobData = mobRes?.ok && mobRes.data?.ok !== false ? mobRes.data : null;
+    const safetyData = safetyRes?.ok && safetyRes.data?.ok !== false ? safetyRes.data : null;
+    const known = typeof safetyData?.halted === "boolean" || typeof safetyData?.emergencyStopped === "boolean";
+    const emergencyStopped = known ? detectEmergencyStopped(safetyData) : liveState.emergencyStopped;
+    const pendingIds = mobData ? extractPendingItems(mobData) : cornerPendingIds;
+    const busy = mobData ? detectBusyFromMobileStatus(mobData) : liveState.busy;
 
     const nextStatus = emergencyStopped
       ? "stopped"
@@ -787,6 +805,7 @@ async function pollCoreStatusOnce() {
       pushEdgeTabState();
     }
 
+    if (!mobData) return;
     // Corner decision auto-show on new IDs, auto-hide when resolved everywhere
     const prevSet = new Set(cornerPendingIds);
     cornerPendingIds = pendingIds;
@@ -806,7 +825,7 @@ async function pollCoreStatusOnce() {
     }
 
     const hasFreshUndismissed = pendingIds.some((id) => !dismissedPendingIds.has(id) && !prevSet.has(id));
-    if (hasFreshUndismissed) {
+    if (hasFreshUndismissed && !decisionIsland?.isActive?.()) {
       showCornerDecisionWindow();
     }
   } catch {
@@ -926,6 +945,12 @@ function registerIpcHandlers() {
     return { ok: true };
   });
 
+  ipcMain.handle("exo:window:quit", () => {
+    isQuitting = true;
+    setImmediate(() => app.quit());
+    return { ok: true };
+  });
+
   ipcMain.handle("exo:window:open-main", () => {
     createMainWindow();
     return { ok: true };
@@ -1040,6 +1065,12 @@ function performGracefulShutdown(exitCode = 0) {
   } catch {
     // ignore
   }
+  try {
+    decisionIsland?.dispose?.();
+  } catch {
+    // ignore
+  }
+  decisionIsland = null;
   for (const win of [cornerWindow, peekWindow, edgeTabWindow, mainWindow]) {
     if (win && !win.isDestroyed()) {
       try {
@@ -1405,6 +1436,7 @@ app.whenReady().then(async () => {
     if (cornerWindow && !cornerWindow.isDestroyed() && cornerWindow.isVisible()) {
       cornerWindow.setBounds(computeCornerBounds());
     }
+    decisionIsland?.reposition?.();
   });
 
   const core = await coreManager.ensureCoreStarted();
@@ -1442,6 +1474,18 @@ app.whenReady().then(async () => {
   }
   registerPeekShortcut(settings.shortcut || "Alt+Space");
   startStatusPolling();
+  decisionIsland = createDecisionIslandManager({
+    BrowserWindow,
+    clipboard,
+    ipcMain,
+    nativeTheme,
+    screen,
+    coreManager,
+    openMainWindow: () => createMainWindow(),
+    resourcesPath: process.resourcesPath,
+    disabled: IS_SMOKE_MODE || IS_CAPTURE_MODE || IS_E2E_MODE,
+  });
+  void decisionIsland.start();
 
   const silentStart = process.argv.includes("--silent-start");
   if (!silentStart) {

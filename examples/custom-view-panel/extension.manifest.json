@@ -1,0 +1,19 @@
+{
+  "id": "custom-view-panel",
+  "name": "实时文件分类预览面板",
+  "slot": "view",
+  "replaces": "preview",
+  "url": "http://127.0.0.1:4179/",
+  "passWorkspaceParam": true,
+  "description": "零依赖本地文件分类与实时预览面板示例：自动按文档/代码/图表/配置/其他分组，支持毫秒级纯文本/Markdown/JSON/图片离线预览，可直接套壳替换外骨骼默认基础预览。",
+  "maturity": "external_plugin",
+  "author": "exoskeleton-community",
+  "version": "1.0.0",
+  "capabilities": [
+    "preview.classify",
+    "preview.markdown",
+    "preview.json",
+    "preview.image"
+  ],
+  "enabled": true
+}

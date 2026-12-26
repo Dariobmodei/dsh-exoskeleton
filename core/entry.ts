@@ -433,7 +433,9 @@ export async function bootKernel(opts: BootKernelOptions): Promise<WorkbenchKern
       sessionActivity: getLiveActivity(contributed),
       pendingApprovals: listPendingMobileApprovals(opts.workspaceDir),
       coordinatorSessionId: orchestrator?.snapshot().hostSessionId ?? null,
-      timelineTail: chassis.timeline.readAll().slice(-40),
+      timelineTail: chassis.timeline.readView
+        ? structuredClone(chassis.timeline.readView().slice(-40))
+        : chassis.timeline.readAll().slice(-40),
     };
   };
 

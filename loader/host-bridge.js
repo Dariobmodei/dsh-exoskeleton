@@ -451,6 +451,41 @@ export function createHostBridge({
     }
   }
 
+  function listLiveSessions() {
+    const agentsSvc = resolveAgentsService();
+    if (!agentsSvc || typeof agentsSvc.list !== "function") return [];
+    let list = [];
+    try { list = agentsSvc.list(); } catch { return []; }
+    if (!Array.isArray(list)) return [];
+    const out = [];
+    const seen = new Set();
+    for (const a of list) {
+      const s = a?.session;
+      const id = typeof s?.id === "string" ? s.id.trim() : "";
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      const cwd = typeof (s?.cwd ?? s?.header?.cwd) === "string" ? String(s.cwd ?? s.header.cwd).trim() : "";
+      const title = typeof (s?.title ?? s?.header?.title) === "string" && String(s.title ?? s.header.title).trim()
+        ? String(s.title ?? s.header.title).trim()
+        : (cwd ? cwd.split(/[\\/]+/).filter(Boolean).pop() || id : id);
+      const modelRaw = s?.model ?? s?.header?.model ?? a?.model;
+      const model = typeof modelRaw === "string" ? modelRaw : (typeof modelRaw?.model === "string" ? modelRaw.model : "");
+      const roleId = sessionRoleCache.get(id) || "";
+      const turnState = getHostSessionTurnState(id);
+      out.push({
+        id,
+        title,
+        workspaceDir: cwd,
+        ...(roleId ? { roleId } : {}),
+        ...(model ? { model } : {}),
+        running: Boolean(turnState?.busy),
+        runState: turnState?.busy ? "RUN_STATE_RUNNING" : "RUN_STATE_IDLE",
+        updatedAt: new Date().toISOString(),
+      });
+    }
+    return out;
+  }
+
   function findLiveAgent(sidHint) {
     const agentsSvc = resolveAgentsService();
     if (!agentsSvc || typeof agentsSvc.list !== "function") return null;
@@ -928,6 +963,7 @@ export function createHostBridge({
     resolveSessionController,
     resolveModelController,
     probeRoleConfinement,
+    listLiveSessions,
     findLiveAgent,
     applyConfinementOnce,
     confineAgentWhenReady,

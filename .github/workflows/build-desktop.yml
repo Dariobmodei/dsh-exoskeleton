@@ -73,4 +73,9 @@ jobs:
         run: |
           $assets = @(Get-ChildItem -Path apps/desktop/dist -File | Where-Object { $_.Name -like '*.exe' -or $_.Name -like '*.zip' -or $_.Name -eq 'SHA256SUMS.txt' } | ForEach-Object { $_.FullName })
           if ($assets.Count -eq 0) { throw "No release artifacts found" }
-          gh release upload "$env:TARGET_TAG" @assets --clobber
+          gh release view "$env:TARGET_TAG" *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload "$env:TARGET_TAG" @assets --clobber
+          } else {
+            gh release create "$env:TARGET_TAG" @assets --target "$env:GITHUB_SHA" --title "外骨骼桌面版 $env:TARGET_TAG" --generate-notes --latest
+          }

@@ -5,6 +5,7 @@ export default {
       "**/dist/**",
       "**/.worktrees/**",
       "shells/antigravity/test/**",
+      "apps/desktop/test/**",
     ],
   },
 };

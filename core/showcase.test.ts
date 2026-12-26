@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -11,6 +11,7 @@ import {
   WORKSPACE_PLACEHOLDER,
   buildSanitizerContext,
   curateWorkbenchShowcase,
+  formatCurationReport,
   listShowcaseFiles,
   sanitizeShowcaseText,
 } from "../scripts/curate-showcase.mjs";
@@ -125,29 +126,32 @@ describe("curateWorkbenchShowcase (showcase hardening)", () => {
     expect(() => execFileSync(process.execPath, ["--check", script], { stdio: ["ignore", "pipe", "pipe"] })).not.toThrow();
   });
 
-  it("writes the precise layered ignore rules that separate living showcase from transient runtime", () => {
-    const dir = makeWorkspace();
-    seedWorkspace(dir);
-    writeFileSync(join(dir, ".gitignore"), "node_modules/\ndist/\n.workbenches/\n", "utf8");
-
-    const summary = curateWorkbenchShowcase(dir, { homeDir: FAKE_HOME });
-
-    expect(summary.gitignoreChanged).toBe(true);
-    expect(readFileSync(join(dir, ".gitignore"), "utf8")).toBe(SHOWCASE_GITIGNORE);
-    // 逐条语义：排除瞬态，再放行活体示范，再排除取证目录
-    for (const rule of [".workbench/*", "!.workbench/blueprint.json", "!.workbench/preview/", "!.workbench/tickets/", ".workbench/tickets/*", "!.workbench/tickets/done/", ".workbench/tickets/done/*/evidence/"]) {
-      expect(SHOWCASE_GITIGNORE).toContain(rule);
-    }
-    // 放行必须紧跟排除，顺序即语义
-    expect(SHOWCASE_GITIGNORE.indexOf("!.workbench/blueprint.json")).toBeGreaterThan(SHOWCASE_GITIGNORE.indexOf(".workbench/*"));
-    expect(SHOWCASE_GITIGNORE.indexOf("!.workbench/tickets/done/")).toBeGreaterThan(SHOWCASE_GITIGNORE.indexOf(".workbench/tickets/*"));
+  it("keeps source documents and user ignore rules unchanged by default and during export", () => {
+    const source = makeWorkspace();
+    seedWorkspace(source);
+    const ignore = "node_modules/\ncustom-private/\n";
+    writeFileSync(join(source, ".gitignore"), ignore);
+    const before = readTextAssets(source);
+    const preview = curateWorkbenchShowcase(source, { homeDir: FAKE_HOME });
+    expect(preview.dryRun).toBe(true);
+    expect(preview.gitignoreChanged).toBe(false);
+    expect(preview.filesCopied).toBe(0);
+    expect(formatCurationReport(preview)).not.toContain(source);
+    const outputDir = join(makeWorkspace(), "review");
+    const applied = curateWorkbenchShowcase(source, { homeDir: FAKE_HOME, outputDir });
+    expect(applied.filesCopied).toBe(preview.filesScanned);
+    expect(readFileSync(join(outputDir, ".gitignore"), "utf8")).toBe(SHOWCASE_GITIGNORE);
+    expect(readFileSync(join(source, ".gitignore"), "utf8")).toBe(ignore);
+    expect(readTextAssets(source)).toEqual(before);
+    expect(() => curateWorkbenchShowcase(source, { outputDir })).toThrow();
+    expect(() => curateWorkbenchShowcase(source, { outputDir: join(source, "other") })).toThrow();
   });
 
-  it("clears 100% of Windows/POSIX privacy paths across blueprint, preview and done tickets", () => {
-    const dir = makeWorkspace();
-    seedWorkspace(dir);
-
-    const summary = curateWorkbenchShowcase(dir, { homeDir: FAKE_HOME });
+  it("clears Windows and POSIX profile paths from the review copy only", () => {
+    const source = makeWorkspace();
+    seedWorkspace(source);
+    const dir = join(makeWorkspace(), "review");
+    const summary = curateWorkbenchShowcase(source, { homeDir: FAKE_HOME, outputDir: dir });
 
     expect(summary.blockedFiles).toEqual([]);
     expect(summary.filesChanged).toBeGreaterThan(0);
@@ -157,7 +161,7 @@ describe("curateWorkbenchShowcase (showcase hardening)", () => {
     const targets = new Set(listShowcaseFiles(join(dir, ".workbench")).map((path) => relative(dir, path).replaceAll("\\", "/")));
     const assets = readTextAssets(dir).filter((asset) => targets.has(asset.path));
     expect(assets.length).toBeGreaterThan(0);
-    const forbidden = [dir, dir.replaceAll("\\", "/"), FAKE_HOME, FAKE_HOME.replaceAll("\\", "/"), "/home/bob", "/Users/carol"];
+    const forbidden = [source, source.replaceAll("\\", "/"), FAKE_HOME, FAKE_HOME.replaceAll("\\", "/"), "/home/bob", "/Users/carol"];
     for (const asset of assets) {
       for (const needle of forbidden) {
         expect(asset.text, `${asset.path} 仍残留隐私路径 ${needle}`).not.toContain(needle);
@@ -204,45 +208,49 @@ describe("curateWorkbenchShowcase (showcase hardening)", () => {
     expect(statSync(join(dir, snapshot.columns.done[0].ticketPath)).isFile()).toBe(true);
   });
 
-  it("versions the curated truth in git while transient runtime and evidence/ stay ignored", () => {
+  it("ignores all new workspace records without touching a Git index", () => {
     const dir = makeWorkspace();
     seedWorkspace(dir);
-    curateWorkbenchShowcase(dir, { homeDir: FAKE_HOME });
-
-    git(dir, ["init"]);
-    git(dir, ["config", "user.email", "showcase@workbench.local"]);
-    git(dir, ["config", "user.name", "showcase"]);
-    git(dir, ["add", "-A"]);
-    const tracked = git(dir, ["status", "--porcelain"])
-      .split(/\r?\n/)
-      .filter(Boolean)
-      .map((line) => line.slice(3).replaceAll("\\", "/"));
-
-    // 活体示范：定稿蓝图 / 原型 / done 文本资产
-    expect(tracked).toContain(".gitignore");
-    expect(tracked).toContain(".workbench/blueprint.json");
-    expect(tracked).toContain(".workbench/preview/versions.json");
-    expect(tracked).toContain(".workbench/tickets/done/T-0001/meta.json");
-    expect(tracked).toContain(".workbench/tickets/done/T-0001/ticket.md");
-    expect(tracked).toContain(".workbench/tickets/done/T-0001/review.md");
-    expect(tracked).toContain(".workbench/tickets/done/T-0002/ticket.md");
-
-    // 瞬态运行态与取证目录：一张都不能进
-    expect(tracked).not.toContain(".workbench/sessions.json");
-    expect(tracked).not.toContain(".workbench/watch-cursor.json");
-    expect(tracked).not.toContain(".workbench/timeline.jsonl");
-    expect(tracked.filter((path) => path.includes("/in-progress/"))).toEqual([]);
-    expect(tracked.filter((path) => path.includes("/evidence/"))).toEqual([]);
-    expect(tracked.filter((path) => path.endsWith(".png"))).toEqual([]);
+    writeFileSync(join(dir, ".gitignore"), readFileSync(join(process.cwd(), ".gitignore")));
+    writeFileSync(join(dir, ".workbench", "preview", "private.html"), "未发布的原型");
+    git(dir, ["init", "--quiet"]);
+    const visible = git(dir, ["--no-optional-locks", "ls-files", "-oz", "--exclude-standard"]).split("\0").filter(Boolean);
+    expect(visible).toEqual([".gitignore"]);
+    expect(existsSync(join(dir, ".git", "index"))).toBe(false);
   });
 
-  it("is idempotent and honors dry-run without touching disk", () => {
+  it("records only registered previews, and blocks incomplete JSON exports", () => {
     const dir = makeWorkspace();
     seedWorkspace(dir);
-    const first = curateWorkbenchShowcase(dir, { homeDir: FAKE_HOME });
-    expect(first.filesChanged).toBeGreaterThan(0);
+    const preview = join(dir, ".workbench", "preview");
+    const content = "<p>" + encodeURIComponent(FAKE_HOME + "\\local") + "</p>";
+    writeFileSync(join(preview, "approved.html"), content);
+    writeFileSync(join(preview, "other.html"), content);
+    const versions = join(preview, "versions.json");
+    writeFileSync(versions, JSON.stringify({ versions: [
+      { filePath: ".workbench/preview/approved.html" },
+      { filePath: ".workbench/preview/../blueprint.json" },
+    ] }));
+    const dest = join(makeWorkspace(), "review");
+    curateWorkbenchShowcase(dir, { homeDir: FAKE_HOME, outputDir: dest });
+    expect(readFileSync(join(dest, ".workbench", "preview", "approved.html"), "utf8")).not.toContain("alice");
+    expect(readFileSync(join(preview, "approved.html"), "utf8")).toBe(content);
+    expect(existsSync(join(dest, ".workbench", "preview", "other.html"))).toBe(false);
+    expect(existsSync(join(dest, ".workbench", "tickets", "done", "T-0001", "evidence"))).toBe(false);
+    writeFileSync(versions, '{"versions":');
+    const blocked = join(makeWorkspace(), "bad");
+    const report = curateWorkbenchShowcase(dir, { homeDir: FAKE_HOME, outputDir: blocked });
+    expect(report.blockedFiles).toEqual([".workbench/preview/versions.json"]);
+    expect(existsSync(blocked)).toBe(false);
+  });
 
-    const second = curateWorkbenchShowcase(dir, { homeDir: FAKE_HOME });
+  it("is idempotent on exported copies and honors dry-run without touching disk", () => {
+    const dir = makeWorkspace();
+    seedWorkspace(dir);
+    const outputDir = join(makeWorkspace(), "review");
+    const first = curateWorkbenchShowcase(dir, { homeDir: FAKE_HOME, outputDir });
+    expect(first.filesChanged).toBeGreaterThan(0);
+    const second = curateWorkbenchShowcase(outputDir, { homeDir: FAKE_HOME });
     expect(second.filesChanged).toBe(0);
     expect(second.replacements).toBe(0);
     expect(second.gitignoreChanged).toBe(false);
@@ -256,7 +264,7 @@ describe("curateWorkbenchShowcase (showcase hardening)", () => {
     expect(readFileSync(join(fresh, ".workbench", "blueprint.json"), "utf8")).toBe(before);
   });
 
-  it("only lists blueprint, preview/versions.json and done/ text assets as curation targets", () => {
+  it("only lists standard showcase documents and omits private QA material", () => {
     const dir = makeWorkspace();
     seedWorkspace(dir);
     const targets = listShowcaseFiles(join(dir, ".workbench")).map((path) => relative(dir, path).replaceAll("\\", "/")).sort();
@@ -264,7 +272,6 @@ describe("curateWorkbenchShowcase (showcase hardening)", () => {
     expect(targets).toEqual([
       ".workbench/blueprint.json",
       ".workbench/preview/versions.json",
-      ".workbench/tickets/done/T-0001/evidence/http-report.json",
       ".workbench/tickets/done/T-0001/meta.json",
       ".workbench/tickets/done/T-0001/review.md",
       ".workbench/tickets/done/T-0001/ticket.md",
@@ -285,5 +292,25 @@ describe("curateWorkbenchShowcase (showcase hardening)", () => {
     expect(text).not.toContain("alice");
     expect(replacements).toBe(3);
     expect(text.match(new RegExp(WORKSPACE_PLACEHOLDER, "g"))?.length).toBe(3);
+  });
+
+  it("removes private drive folders and loopback origins while retaining filenames and public examples", () => {
+    const data = { other: "D:\\Local Workspace\\Review\\test.md", urls: [
+      "http://localhost:9988/project", "http://127.0.0.1:8090/api", "https://example.org/demo",
+    ] };
+    const { text } = sanitizeShowcaseText(JSON.stringify(data), buildSanitizerContext("X:/fixture", FAKE_HOME));
+    expect(JSON.parse(text)).toEqual({
+      other: "<local-directory>/test.md",
+      urls: ["<local-origin>/project", "<local-origin>/api", "https://example.org/demo"],
+    });
+  });
+
+  it("does not fall back to live materials in a repository without a commit", () => {
+    const dir = makeWorkspace();
+    seedWorkspace(dir);
+    git(dir, ["init", "--quiet"]);
+    const dest = join(makeWorkspace(), "copy");
+    expect(() => curateWorkbenchShowcase(dir, { outputDir: dest })).toThrow();
+    expect(existsSync(dest)).toBe(false);
   });
 });

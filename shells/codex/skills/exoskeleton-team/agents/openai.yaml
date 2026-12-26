@@ -1,0 +1,4 @@
+interface:
+  display_name: "外骨骼项目协作"
+  short_description: "跨软件读取项目方向，协商分工并交付同一工单的独立验收证据"
+  default_prompt: "请用 $exoskeleton-team 接手这个项目，核对当前方向、工作分工和待验收的版本。"

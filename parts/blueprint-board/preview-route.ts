@@ -1,8 +1,12 @@
-import { closeSync, existsSync, openSync, readFileSync, readSync, realpathSync, statSync } from "node:fs";
+import type { Stats } from "node:fs";
+import { open, realpath, stat } from "node:fs/promises";
+import type { ServerResponse } from "node:http";
+import { pipeline } from "node:stream/promises";
 import { dirname, extname, isAbsolute, relative, resolve, sep } from "node:path";
 import type { RouteHandler, TimelineEvent, TimelineReaderWriter } from "../../core/contracts.ts";
 import type { BlueprintStore } from "./blueprint.ts";
-import { buildPreviewMetaPayload, collectPreviewItems } from "./preview-gallery.ts";
+import { collectClosedDraftIds } from "./blueprint-drafts.ts";
+import { buildHttpPreviewMeta, collectPreviewItems } from "./preview-gallery.ts";
 
 const MIME_BY_EXT: Record<string, string> = {
   ".html": "text/html; charset=utf-8",
@@ -31,20 +35,17 @@ const MIME_BY_EXT: Record<string, string> = {
   ".mjs": "application/javascript; charset=utf-8",
 };
 
+const openDraftsByView = new WeakMap<readonly TimelineEvent[], TimelineEvent[]>();
 /** Project open (unclosed) scratchpad drafts directly from timeline.jsonl. */
 export function collectOpenDrafts(timeline: TimelineReaderWriter): TimelineEvent[] {
-  const all = timeline.readAll();
-  const closed = new Set<string>();
-  for (const ev of all) {
-    if (ev.supersedes) closed.add(ev.supersedes);
-    const closedId = ev.data?.closedDraftId;
-    if (typeof closedId === "string" && closedId) closed.add(closedId);
-    const closedIds = ev.data?.closedDraftIds;
-    if (Array.isArray(closedIds)) {
-      for (const id of closedIds) if (typeof id === "string" && id) closed.add(id);
-    }
-  }
-  return all.filter((ev) => ev.kind === "draft" && !closed.has(ev.id));
+  const all = timeline.readView?.() ?? timeline.readAll();
+  const cached = openDraftsByView.get(all);
+  if (cached) return structuredClone(cached);
+  const closed = collectClosedDraftIds(all);
+  const open = all.filter((ev) => ev.kind === "draft" && !closed.has(ev.id));
+  if (!Object.isFrozen(all)) return open;
+  openDraftsByView.set(all, open);
+  return structuredClone(open);
 }
 
 function sendStatus(res: any, status: number, message: string): void {
@@ -99,13 +100,22 @@ function parsePreviewTail(pathname: string, versions: readonly { versionId: stri
   return { pathAsset: decoded.join("/") };
 }
 
+const ALLOWED_WORKBENCH_PREVIEW_PREFIXES = [
+  ".workbench/preview/",
+  ".workbench/previews/",
+  ".workbench/sandbox/",
+];
+
 function isSensitivePath(workspaceRoot: string, targetPath: string): boolean {
   const rel = relative(workspaceRoot, targetPath).replaceAll("\\", "/");
   if (!rel || rel === ".." || rel.startsWith("../") || isAbsolute(rel)) return true;
   const lower = rel.toLowerCase();
   if (lower === ".git" || lower.startsWith(".git/")) return true;
   if (lower === ".env" || /(^|\/)\.env($|\.)/.test(lower)) return true;
-  if (lower === ".workbench" || (lower.startsWith(".workbench/") && !lower.startsWith(".workbench/preview/"))) return true;
+  if (lower === ".workbench" || (
+    lower.startsWith(".workbench/")
+    && !ALLOWED_WORKBENCH_PREVIEW_PREFIXES.some((prefix) => lower.startsWith(prefix))
+  )) return true;
   return false;
 }
 
@@ -142,61 +152,65 @@ function parseByteRange(rawHeader: string, totalSize: number): { start: number; 
   return { start, end };
 }
 
-function readFileSlice(resolved: string, start: number, end: number): Buffer {
-  const len = end - start + 1;
-  const buf = Buffer.allocUnsafe(len);
-  const fd = openSync(resolved, "r");
-  try {
-    let offset = 0;
-    while (offset < len) {
-      const n = readSync(fd, buf, offset, len - offset, start + offset);
-      if (n <= 0) break;
-      offset += n;
-    }
-    return offset === len ? buf : buf.subarray(0, offset);
-  } finally {
-    closeSync(fd);
-  }
-}
-
-function sendPreviewBytes(
+async function sendPreviewBytes(
   httpReq: { headers?: Record<string, unknown> },
-  httpRes: {
-    statusCode: number;
-    setHeader?: (k: string, v: string) => void;
-    end?: (body?: Buffer | string) => void;
-  },
+  res: ServerResponse,
   resolved: string,
-  isHead = false,
-): void {
-  const ext = extname(resolved).toLowerCase();
-  const contentType = MIME_BY_EXT[ext] ?? "application/octet-stream";
-  const totalSize = statSync(resolved).size;
-  httpRes.setHeader?.("content-type", contentType);
-  httpRes.setHeader?.("cache-control", "no-store");
-  httpRes.setHeader?.("x-content-type-options", "nosniff");
-  httpRes.setHeader?.("accept-ranges", "bytes");
-
-  const rangeHeader = readHeader(httpReq?.headers, "range");
-  if (rangeHeader) {
-    const parsed = parseByteRange(rangeHeader, totalSize);
-    if (!parsed) {
-      httpRes.statusCode = 416;
-      httpRes.setHeader?.("content-range", `bytes */${totalSize}`);
-      httpRes.end?.();
-      return;
-    }
-    const slice = readFileSlice(resolved, parsed.start, parsed.end);
-    httpRes.statusCode = 206;
-    httpRes.setHeader?.("content-range", `bytes ${parsed.start}-${parsed.start + slice.length - 1}/${totalSize}`);
-    httpRes.setHeader?.("content-length", String(slice.length));
-    httpRes.end?.(isHead ? undefined : slice);
+  expected: Stats,
+  isHead: boolean,
+): Promise<void> {
+  const totalSize = expected.size;
+  const raw = readHeader(httpReq.headers, "range");
+  const range = raw ? parseByteRange(raw, totalSize) : null;
+  res.setHeader?.("content-type", MIME_BY_EXT[extname(resolved).toLowerCase()] ?? "application/octet-stream");
+  res.setHeader?.("cache-control", "no-store");
+  res.setHeader?.("x-content-type-options", "nosniff");
+  res.setHeader?.("accept-ranges", "bytes");
+  if (raw && !range) {
+    res.statusCode = 416;
+    res.setHeader?.("content-range", `bytes */${totalSize}`);
+    res.end();
     return;
   }
-
-  httpRes.statusCode = 200;
-  httpRes.setHeader?.("content-length", String(totalSize));
-  httpRes.end?.(isHead ? undefined : readFileSync(resolved));
+  const { start, end } = range ?? { start: 0, end: totalSize - 1 };
+  const headers = () => {
+    res.statusCode = range ? 206 : 200;
+    if (range) res.setHeader?.("content-range", `bytes ${start}-${end}/${totalSize}`);
+    res.setHeader?.("content-length", String(end - start + 1));
+  };
+  if (isHead || totalSize === 0) {
+    headers();
+    res.end();
+    return;
+  }
+  const file = await open(resolved, "r").catch(() => null);
+  if (!file) return sendStatus(res, 404, "预览文件已不可读");
+  try {
+    const info = await file.stat();
+    if (!info.isFile() || info.dev !== expected.dev || info.ino !== expected.ino || info.size !== totalSize) {
+      return sendStatus(res, 409, "预览文件已变化，请重新打开");
+    }
+    if (res.destroyed) return;
+    headers();
+    const stream = file.createReadStream({ start, end, highWaterMark: 64 * 1024 });
+    if (typeof res.write === "function" && typeof res.on === "function") {
+      // Native responses apply backpressure. A disconnect also destroys the file stream.
+      await pipeline(stream, res);
+    } else if (typeof res.write === "function") {
+      // The in-process mobile relay accepts chunks without Node stream events.
+      for await (const chunk of stream) res.write(chunk);
+      res.end();
+    } else {
+      // A few embedded callers accept only end(body).
+      const chunks: Buffer[] = [];
+      for await (const chunk of stream) chunks.push(chunk);
+      res.end(Buffer.concat(chunks));
+    }
+  } catch (error) {
+    if (!res.destroyed && !res.writableEnded) throw error;
+  } finally {
+    await file.close();
+  }
 }
 
 /**
@@ -208,13 +222,9 @@ export function createPreviewRouteHandler(
   workspaceDir: string,
   blueprint: BlueprintStore,
 ): RouteHandler {
-  return ({ req, res, url }) => {
+  return async ({ req, res, url }) => {
     const httpReq = req as { method?: string; headers?: Record<string, unknown> };
-    const httpRes = res as {
-      statusCode: number;
-      setHeader?: (k: string, v: string) => void;
-      end?: (body?: Buffer | string) => void;
-    };
+    const httpRes = res as ServerResponse;
     const method = (httpReq?.method ?? "GET").toUpperCase();
     if (method !== "GET" && method !== "HEAD") {
       httpRes.setHeader?.("allow", "GET, HEAD");
@@ -252,14 +262,15 @@ export function createPreviewRouteHandler(
       return;
     }
 
-    if (!existsSync(entryResolved)) {
+    const entry = await stat(entryResolved).catch(() => null);
+    if (!entry) {
       sendStatus(httpRes, 404, `磁盘上未找到预览入口：${rawPath}`);
       return;
     }
 
     if (url.searchParams.get("meta") === "1") {
       try {
-        const metaPayload = buildPreviewMetaPayload(workspaceDir, version);
+        const metaPayload = await buildHttpPreviewMeta(workspaceDir, version, method === "HEAD");
         httpRes.statusCode = 200;
         httpRes.setHeader?.("content-type", "application/json; charset=utf-8");
         httpRes.setHeader?.("cache-control", "no-store");
@@ -289,27 +300,28 @@ export function createPreviewRouteHandler(
         sendStatus(httpRes, 403, "静态资源路径越出预览目录边界");
         return;
       }
-      const entryDir = statSync(entryResolved).isDirectory() ? entryResolved : dirname(entryResolved);
+      const entryDir = entry.isDirectory() ? entryResolved : dirname(entryResolved);
       resolved = resolve(entryDir, relAsset);
       if (!isContained(entryDir, resolved) || !isContained(workspaceDir, resolved)) {
         sendStatus(httpRes, 403, "静态资源路径越出预览目录边界");
         return;
       }
-    } else if (statSync(entryResolved).isDirectory()) {
+    } else if (entry.isDirectory()) {
       const items = (Array.isArray(version.items) && version.items.length > 0 ? version.items : collectPreviewItems(workspaceDir, rawPath)) ?? [];
       if (items.length > 0) { resolved = resolve(workspaceDir, items[0].path); resolvedFromItem = true; }
-      else if (existsSync(resolve(entryResolved, "index.html"))) resolved = resolve(entryResolved, "index.html");
+      else resolved = resolve(entryResolved, "index.html");
     }
 
-    if (!existsSync(resolved) || !statSync(resolved).isFile()) {
+    const target = resolved === entryResolved ? entry : await stat(resolved).catch(() => null);
+    if (!target?.isFile()) {
       sendStatus(httpRes, 404, `磁盘上未找到预览文件：${relAsset || rawPath}`);
       return;
     }
 
-    const realWs = realpathSync(workspaceDir);
-    const realEntry = realpathSync(entryResolved);
-    const realTarget = realpathSync(resolved);
-    const realEntryDir = statSync(realEntry).isDirectory() ? realEntry : dirname(realEntry);
+    const realWs = await realpath(workspaceDir);
+    const realEntry = await realpath(entryResolved);
+    const realTarget = resolved === entryResolved ? realEntry : await realpath(resolved);
+    const realEntryDir = entry.isDirectory() ? realEntry : dirname(realEntry);
     if (!isContained(realWs, realEntry) || !isContained(realWs, realTarget) || (!resolvedFromItem && relAsset && !isContained(realEntryDir, realTarget))) {
       sendStatus(httpRes, 403, "预览资源通过链接越出工作区或预览目录边界");
       return;
@@ -319,6 +331,6 @@ export function createPreviewRouteHandler(
       return;
     }
 
-    sendPreviewBytes(httpReq, httpRes, resolved, method === "HEAD");
+    await sendPreviewBytes(httpReq, httpRes, realTarget, target, method === "HEAD");
   };
 }

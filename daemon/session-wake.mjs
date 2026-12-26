@@ -1,0 +1,115 @@
+// On-demand local transport. Never creates another conversation, changes the
+// foreground or starts a plugin. The receiving host owns the command.
+import { randomUUID } from "node:crypto";
+import { readFileSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { createConnection } from "node:net";
+import { tmpdir } from "node:os";
+import { isAbsolute, join } from "node:path";
+
+const outcomes = {
+  ready: ["agentapi_present"],
+  accepted: ["agentapi_exit_0"],
+  rejected: ["agentapi_nonzero", "unverified_delivery", "invalid_target"],
+  unknown: ["host_timeout", "host_disconnected"],
+  unavailable: ["agentapi_missing", "cannot_start"],
+};
+const uuid = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i;
+const unavailable = reason => ({ state: "unavailable", reason });
+const unknown = reason => ({ state: "unknown", reason });
+const cacheDir = home => join(home, "cache", "receivers");
+export function receiverInfo(home) {
+  try {
+    const f = join(cacheDir(home), "antigravity.json");
+    if (statSync(f).size > 2048) return null;
+    const d = JSON.parse(readFileSync(f, "utf8"));
+    if (d.v !== 1 || typeof d.id !== "string" || !uuid.test(d.id)) return null;
+    const address = process.platform === "win32" ? "\\\\.\\pipe\\exo-inbox-" + d.id : join(tmpdir(), "exo-" + d.id + ".sock");
+    return d.address === address ? { address, id: d.id } : null;
+  } catch { return null; }
+}
+
+function request(receiver, delivery) {
+  const { address, id } = receiver;
+  const q = delivery ? { op: "notify", attempt: delivery.wake.attempt, deliveryId: delivery.deliveryId } : { op: "probe" };
+  return new Promise(resolve => {
+    let socket, raw = "", sent = false, done = false;
+    const finish = result => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      socket?.destroy();
+      resolve(result);
+    };
+    const failed = () => finish(sent && delivery ? unknown("receiver_disconnected") : unavailable("receiver_offline"));
+    const timer = setTimeout(failed, delivery ? 18000 : 650);
+    try {
+      socket = createConnection(address);
+      socket.once("error", failed);
+      socket.once("close", failed);
+      socket.once("connect", () => {
+        sent = true;
+        socket.write(JSON.stringify({ v: 1, id, ...q }) + "\n");
+      });
+      socket.setEncoding("utf8");
+      socket.on("data", part => {
+        if ((raw += part).length > 1024) return failed();
+        if (!raw.includes("\n")) return;
+        try {
+          const r = JSON.parse(raw);
+          if (r.v !== 1 || r.id !== id || !Object.hasOwn(outcomes, r.state) ||
+              !outcomes[r.state].includes(r.reason) || (delivery && r.state === "ready") ||
+              (!delivery && !["ready", "unavailable"].includes(r.state))) return failed();
+          finish({ state: r.state, reason: r.reason });
+        } catch { failed(); }
+      });
+    } catch { failed(); }
+  });
+}
+
+export async function probeReceiver(home) {
+  const receiver = receiverInfo(home);
+  const r = receiver ? await request(receiver) : unavailable("receiver_not_loaded");
+  return { hostId: "antigravity", ready: r.state === "ready", ...r, detail: explainWake(r) };
+}
+
+export function beginWake({ targetSessionId, workspaceDir, idempotencyKey }) {
+  if (!uuid.test(targetSessionId)) return unavailable("uuid_required");
+  const ws = workspaceDir ?? "";
+  if (typeof ws !== "string" || (ws !== "" && !isAbsolute(ws))) return unavailable("workspace_required");
+  if (!idempotencyKey) return unavailable("request_id_required");
+  return { state: "attempting", attempt: randomUUID(), startedAt: new Date().toISOString() };
+}
+
+export async function requestWake(home, delivery) {
+  const receiver = receiverInfo(home);
+  if (!receiver) return unavailable("receiver_not_loaded");
+  const attempt = delivery.wake.attempt;
+  if (!uuid.test(attempt)) return unavailable("invalid_attempt");
+  const file = join(cacheDir(home), attempt + ".pending");
+  try {
+    writeFileSync(file, JSON.stringify({ receiverId: receiver.id, attempt, deliveryId: delivery.deliveryId,
+      targetSessionId: delivery.targetSessionId, at: Date.now() }), { flag: "wx", mode: 0o600 });
+  } catch { return unavailable("cannot_reserve"); }
+  try { return await request(receiver, delivery); }
+  finally { try { unlinkSync(file); } catch {} }
+}
+
+export function explainWake(wake) {
+  switch (wake?.state) {
+    case "ready": return "反重力后台收件进程可用。指定会话是否接受，需以实际投递和回执核对。";
+    case "attempting": return "正在请求原会话接收。请查同一投递的回执。";
+    case "skipped": return wake.reason === "paused" ? "当前已暂停，未请求后台唤醒。" : "本条投递已被拉取，未额外唤醒。";
+    case "accepted": return "反重力发信命令已正常退出，等待指定会话签收。";
+    case "unknown": return wake.reason === "host_timeout" ? "后台提示等待超时，命令结果仍未知。请按原投递号核对签收，不自动重发。" :
+      "后台提示结果未知。请查原投递，不自动重发。";
+    case "rejected": return "原会话提示未获确认。保留投递，未改投其他会话。";
+    case "unavailable":
+      if (wake.reason === "agentapi_missing") return "接收进程未取得桌面宿主的 agentapi。当前仅能留信。";
+      if (wake.reason === "workspace_required") return "后台提示需要指定项目的绝对路径。当前仅留信。";
+      if (wake.reason === "uuid_required") return "后台提示需要完整会话编号。当前仅留信。";
+      if (wake.reason === "request_id_required") return "后台提示需要稳定请求号。当前仅留信。";
+      if (wake.reason === "receiver_not_loaded") return "反重力桌面插件的后台收件进程尚未加载。当前仅能留信。";
+      return "后台收件暂不可用。原会话下次进入回合时可查收。";
+    default: return "仅留信，等待原会话下次查收。";
+  }
+}

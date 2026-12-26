@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
-import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { closeSync, existsSync, openSync, readdirSync, readSync, realpathSync, statSync } from "node:fs";
+import { open } from "node:fs/promises";
 import { basename, extname, isAbsolute, relative, resolve, sep } from "node:path";
 
 export function buildDefaultPreviewVersionId(filePath?: string): string {
@@ -37,11 +38,20 @@ function isContained(rootDir: string, targetPath: string): boolean {
   return a === b || b.startsWith(a.endsWith(sep) ? a : `${a}${sep}`);
 }
 
+const ALLOWED_WORKBENCH_PREVIEW_PREFIXES = [
+  ".workbench/preview/",
+  ".workbench/previews/",
+  ".workbench/sandbox/",
+];
+
 function isSensitiveRel(relPosix: string): boolean {
   const low = relPosix.toLowerCase();
   if (!low || low === ".." || low.startsWith("../")) return true;
   if (low === ".git" || low.startsWith(".git/") || low === ".env" || /(^|\/)\.env($|\.)/.test(low)) return true;
-  return low === ".workbench" || (low.startsWith(".workbench/") && !low.startsWith(".workbench/preview/"));
+  return low === ".workbench" || (
+    low.startsWith(".workbench/")
+    && !ALLOWED_WORKBENCH_PREVIEW_PREFIXES.some((prefix) => low.startsWith(prefix))
+  );
 }
 
 function safeWorkspaceFile(workspaceDir: string, rawPath: string): { abs: string; rel: string } {
@@ -139,9 +149,11 @@ function parseDelimited(text: string, sepChar: string): { columns: string[]; row
       row = [];
     } else cell += ch;
   }
+  if (inQuote) throw new Error("未闭合的表格引号");
   if (cell.length > 0 || row.length > 0) { row.push(cell.trim()); if (row.some((c) => c.length > 0)) allRows.push(row); }
   const header = (allRows[0] ?? []).slice(0, MAX_TABLE_COLS), body = allRows.slice(1);
-  return { columns: header, rows: body.slice(0, MAX_TABLE_ROWS).map((r) => header.map((_, idx) => r[idx] ?? "")), totalRows: body.length, truncated: body.length > MAX_TABLE_ROWS || (allRows[0]?.length ?? 0) > MAX_TABLE_COLS };
+  return { columns: header, rows: body.slice(0, MAX_TABLE_ROWS).map((r) => header.map((_, idx) => r[idx] ?? "")),
+    totalRows: body.length, truncated: body.length > MAX_TABLE_ROWS || allRows.some(r => r.length > header.length) };
 }
 
 function parseJsonTable(text: string): { columns: string[]; rows: string[][]; totalRows: number; truncated: boolean } {
@@ -169,27 +181,68 @@ function parseJsonTable(text: string): { columns: string[]; rows: string[][]; to
   return { columns: ["值"], rows: [[fmt(parsed)]], totalRows: 1, truncated: false };
 }
 
-export function buildPreviewMetaPayload(
-  workspaceDir: string,
-  version: { versionId: string; filePath: string; label: string; kind?: PreviewKind; items?: PreviewItem[] },
-): Record<string, unknown> {
+type MetaVersion = { versionId: string; filePath: string; label: string; kind?: PreviewKind; items?: PreviewItem[] };
+
+function describePreview(workspaceDir: string, version: MetaVersion) {
   const kind = version.kind ?? inferPreviewKind(version.filePath, version.items, workspaceDir);
   const base = { ok: true, versionId: version.versionId, label: version.label, kind, filePath: version.filePath };
   if (kind === "images") {
-    const items = (Array.isArray(version.items) && version.items.length > 0 ? version.items : collectPreviewItems(workspaceDir, version.filePath)) ?? [];
-    return { ...base, items: items.map((it, index) => ({ index, path: it.path, label: it.label || basename(it.path) })) };
+    const items = (version.items?.length ? version.items : collectPreviewItems(workspaceDir, version.filePath)) ?? [];
+    return { base: { ...base, items: items.map((it, index) => ({ index, path: it.path, label: it.label || basename(it.path) })) } };
   }
-  if (kind === "markdown" || kind === "table") {
-    const checked = safeWorkspaceFile(workspaceDir, version.filePath);
-    const buf = readFileSync(checked.abs);
-    const truncated = buf.byteLength > MAX_TEXT_BYTES;
-    const text = (truncated ? buf.subarray(0, MAX_TEXT_BYTES) : buf).toString("utf8");
-    if (kind === "markdown") return { ...base, text, truncated };
-    const ext = extname(checked.abs).toLowerCase();
-    try {
-      const tbl = ext === ".json" ? parseJsonTable(buf.toString("utf8")) : parseDelimited(text, ext === ".tsv" ? "\t" : ",");
-      return { ...base, ...tbl, truncated: truncated || tbl.truncated };
-    } catch { return { ...base, kind: "markdown", text, truncated }; }
+  const path = (kind === "markdown" || kind === "table") ? safeWorkspaceFile(workspaceDir, version.filePath).abs : undefined;
+  return { base, path };
+}
+
+function textMetadata(base: Record<string, unknown>, path: string, buf: Buffer): Record<string, unknown> {
+  const truncated = buf.length > MAX_TEXT_BYTES;
+  // A cut may land in the middle of a multibyte character. Omit that partial character.
+  const text = new TextDecoder().decode(buf.subarray(0, MAX_TEXT_BYTES), { stream: truncated });
+  const prefix = { ...base, kind: "markdown", text, truncated: true, reason: "byte_limit", notice: "仅展示文件开头，完整内容请查原件。" };
+  if (base.kind === "markdown") return truncated ? prefix : { ...base, text, truncated };
+  const ext = extname(path).toLowerCase();
+  if (truncated && ext === ".json") return prefix;
+  try {
+    const table = ext === ".json" ? parseJsonTable(text) : parseDelimited(text, ext === ".tsv" ? "\t" : ",");
+    return { ...base, ...table, ...(truncated ? { truncated: true, reason: "byte_limit", notice: "行数只统计已读取的部分。" } : {}) };
+  } catch {
+    return truncated ? prefix : { ...prefix, reason: "invalid_format", notice: "表格格式异常，仅展示原文，无法确认完整表格。" };
   }
-  return base;
+}
+
+export async function buildHttpPreviewMeta(workspaceDir: string, version: MetaVersion, head: boolean): Promise<Record<string, unknown>> {
+  const { base, path } = describePreview(workspaceDir, version);
+  if (!path || head) return base;
+  const file = await open(path, "r");
+  try {
+    const buf = Buffer.allocUnsafe(MAX_TEXT_BYTES + 1);
+    let used = 0;
+    while (used < buf.length) {
+      const { bytesRead } = await file.read(buf, used, buf.length - used, used);
+      if (!bytesRead) break;
+      used += bytesRead;
+    }
+    return textMetadata(base, path, buf.subarray(0, used));
+  } finally {
+    await file.close();
+  }
+}
+
+// Existing local consumers need a synchronous result. HTTP always uses buildHttpPreviewMeta.
+export function buildPreviewMetaPayload(workspaceDir: string, version: MetaVersion): Record<string, unknown> {
+  const { base, path } = describePreview(workspaceDir, version);
+  if (!path) return base;
+  const fd = openSync(path, "r");
+  try {
+    const buf = Buffer.allocUnsafe(MAX_TEXT_BYTES + 1);
+    let used = 0;
+    while (used < buf.length) {
+      const n = readSync(fd, buf, used, buf.length - used, used);
+      if (!n) break;
+      used += n;
+    }
+    return textMetadata(base, path, buf.subarray(0, used));
+  } finally {
+    closeSync(fd);
+  }
 }

@@ -6,6 +6,7 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, s
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
+import { checkDshOperation, checkDshSelectionResult, selectionFault, validDshId } from "./dsh-selection.js";
 
 const CORDIS_ROOT = Symbol.for("cordis.root");
 
@@ -589,17 +590,39 @@ async function resolveSupportedReasoningEffort(llmSvc, provider, modelId, reques
   }
 }
 
+// Resolve the public read service independently of the runtime's ability to start a session.
+export function createDshHistoryReader(sc) {
+  const method = typeof sc?.events === "function" ? sc.events : typeof sc?.page === "function" ? sc.page : null;
+  if (!method) return null;
+  return {
+    source: sc,
+    async visibleEvents(sessionId, throughSeq) {
+      const signal = AbortSignal.timeout(4500);
+      const opts = { sessionId, ...(throughSeq == null ? {} : { throughSeq }), maxMessages: 64 };
+      const timeout = new Promise((_, reject) => {
+        signal.addEventListener("abort", () => reject(Error("history_timeout")), { once: true });
+      });
+      return Promise.race([Promise.resolve().then(() => method.call(sc, opts, signal)), timeout]);
+    },
+  };
+}
+
 /** Wrap DSH's native `sessionController` into our generic AgentRuntimeDriver (`dsh.session`). */
 export function createDshSessionRuntime(sc, onBeforeCreate, extraServices = {}) {
   if (!sc || typeof sc.create !== "function") return null;
   const readSurfaceEvents = typeof sc.events === "function" ? sc.events.bind(sc) : typeof sc.page === "function" ? sc.page.bind(sc) : null;
+  const history = createDshHistoryReader(sc);
   const rejectedModels = new Set();
   return {
     id: "dsh.session",
     name: "DSH 原生会话",
+    ...(history ? { visibleEvents: history.visibleEvents } : {}),
     isAvailable: () => true,
     getRejectedModels: () => Array.from(rejectedModels),
     async spawn(opts) {
+      const strict=opts.strictSelection===true;
+      if (strict && (!opts.model?.model || !opts.model?.provider || typeof sc.selectModel!=="function" ||
+          typeof opts.guardNewSession!=="function")) throw selectionFault("selection_unavailable");
       const undoPending = typeof onBeforeCreate === "function" ? onBeforeCreate({ roleId: opts.roleId, cwd: opts.cwd }) : null;
       const registry =
         opts.roleId === "coordinator"
@@ -607,7 +630,8 @@ export function createDshSessionRuntime(sc, onBeforeCreate, extraServices = {}) 
               ? extraServices.getWorkspaceRegistry()
               : extraServices?.workspaceRegistry)
           : null;
-      const matchedWs = opts.roleId === "coordinator" ? await findMatchingWorkspace(registry, opts.cwd) : null;
+      // A remote selection is bound to its exact cwd. Never switch roots or repeat a create on failure.
+      const matchedWs = !strict && opts.roleId === "coordinator" ? await findMatchingWorkspace(registry, opts.cwd) : null;
       let created;
       try {
         if (matchedWs?.id) {
@@ -624,12 +648,38 @@ export function createDshSessionRuntime(sc, onBeforeCreate, extraServices = {}) 
         }
       } catch (err) {
         if (typeof undoPending === "function") undoPending();
+        if (strict) throw selectionFault("creation_unconfirmed");
         throw err;
       }
       const sessionId = created?.sessionId ?? created?.id ?? created?.session?.id ?? "";
       if (!sessionId) {
         if (typeof undoPending === "function") undoPending();
+        if (strict) throw selectionFault("creation_unconfirmed");
         throw new Error("DSH sessionController.create returned no sessionId");
+      }
+      if (strict) {
+        if (!validDshId(sessionId) || !checkDshOperation(created,sessionId,opts.cwd,true) ||
+            opts.guardNewSession(sessionId)!==true) {
+          if (typeof undoPending==="function") undoPending();
+          throw selectionFault("creation_unconfirmed");
+        }
+        const {model,provider}=opts.model;
+        try {
+          const result=await sc.selectModel({sessionId,model,provider});
+          if (!checkDshSelectionResult(result,sessionId,opts.model,opts.cwd)) throw new Error("selection");
+        } catch {
+          if (typeof undoPending==="function") undoPending();
+          throw selectionFault("selection_failed",sessionId);
+        }
+        if (opts.guardNewSession(sessionId)!==true) {
+          if (typeof undoPending==="function") undoPending();
+          throw selectionFault("selection_unconfirmed",sessionId);
+        }
+        rejectedModels.delete(provider+"/"+model);
+        if (opts.title && typeof sc.rename==="function") {
+          try { await sc.rename({sessionId,title:opts.title}); } catch { /* title is ancillary */ }
+        }
+        return {sessionId,driverId:"dsh.session",roleId:opts.roleId};
       }
       if (matchedWs && (!Array.isArray(matchedWs.sessionIds) || !matchedWs.sessionIds.includes(sessionId))) {
         try {

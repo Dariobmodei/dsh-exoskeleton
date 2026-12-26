@@ -14,6 +14,7 @@ import { OffPeakGate } from "./offpeak-gate.ts";
 import { resolveRoleInheritance } from "./roles.ts";
 import { createRecycleRouteHandler } from "./slot-recycle.ts";
 import { normalizeModel } from "./state.ts";
+import { participantTicket } from "./tickets.ts";
 import type { SessionOrchestratorOptions } from "./types.ts";
 
 export * from "./coordinator-ops.ts";
@@ -219,18 +220,21 @@ const mount = (chassis: WorkbenchChassis, env: PartEnv): void => {
     silentStallMs,
   });
 
+  const automatic = (handler: (p: unknown) => void) => (p: unknown) => {
+    if (!participantTicket(configuredTickets, p)) handler(p);
+  };
   const offs = [
-    chassis.on("ticket.dispatched", (p) => { engine.resetDialogueForTicket(p); void engine.sync().catch(() => {}); }),
+    chassis.on("ticket.dispatched", automatic((p) => { engine.resetDialogueForTicket(p); void engine.sync().catch(() => {}); })),
     chassis.on("ticket.released", (p) => { engine.resetDialogueForTicket(p); void engine.sync().catch(() => {}); }),
-    chassis.on("ticket.started", (payload) => { engine.resetDialogueForTicket(payload); void engine.handleTicketStarted(payload).then(() => liveness.schedule()).catch(() => {}); }),
-    chassis.on("ticket.submitted", (p) => { engine.resetDialogueForTicket(p); liveness.schedule(); void engine.sync().catch(() => {}); }),
+    chassis.on("ticket.started", automatic((payload) => { engine.resetDialogueForTicket(payload); void engine.handleTicketStarted(payload).then(() => liveness.schedule()).catch(() => {}); })),
+    chassis.on("ticket.submitted", automatic((p) => { engine.resetDialogueForTicket(p); liveness.schedule(); void engine.sync().catch(() => {}); })),
     chassis.on("ticket.completed", (payload) => { engine.resetDialogueForTicket(payload); void engine.handleTicketCompleted(payload).then(() => liveness.schedule()).catch(() => {}); }),
-    chassis.on("ticket.reworked", (payload) => { engine.resetDialogueForTicket(payload); void engine.handleRework(payload).then(() => liveness.schedule()).catch(() => {}); }),
+    chassis.on("ticket.reworked", automatic((payload) => { engine.resetDialogueForTicket(payload); void engine.handleRework(payload).then(() => liveness.schedule()).catch(() => {}); })),
     chassis.on("worktree.merged", (payload) => { void engine.handleWorktreeMerged(payload).then(() => liveness.schedule()).catch(() => {}); }),
     chassis.on("worktree.conflict", (payload) => { void engine.handleWorktreeConflict(payload).catch(() => {}); }),
-    chassis.on("qa.reviewed", (payload) => { engine.resetDialogueForTicket(payload); void engine.handleQaReviewed(payload).then(() => liveness.schedule()).catch(() => {}); }),
+    chassis.on("qa.reviewed", automatic((payload) => { engine.resetDialogueForTicket(payload); void engine.handleQaReviewed(payload).then(() => liveness.schedule()).catch(() => {}); })),
     chassis.on("question.opened", () => { liveness.schedule(); }),
-    chassis.on("question.resolved", (payload) => { liveness.schedule(); void engine.handleQuestionResolved(payload).catch(() => {}); }),
+    chassis.on("question.resolved", automatic((payload) => { liveness.schedule(); void engine.handleQuestionResolved(payload).catch(() => {}); })),
     chassis.on("worker.spawned", () => { liveness.schedule(); }),
     chassis.on("session.spawned", () => { liveness.schedule(); }),
     chassis.on("session.activity", () => { liveness.schedule(); }),

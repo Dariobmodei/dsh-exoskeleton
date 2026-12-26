@@ -22,6 +22,8 @@ import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { querySingleInstanceGate } from "./single-instance-gate.mjs";
+import { isPidAlive, sleep } from "../core/shared-runtime.mjs";
+import { sameWorkspace } from "../core/shared-text-ws.mjs";
 
 const DEFAULT_HEALTH_TIMEOUT_MS = 1500;
 const DEFAULT_START_TIMEOUT_MS = 10000;
@@ -29,25 +31,9 @@ const DEFAULT_POLL_INTERVAL_MS = 120;
 const DEFAULT_STALE_LOCK_MS = 12000;
 const DEFAULT_SERVER_SCRIPT = fileURLToPath(new URL("./server.mjs", import.meta.url));
 
-function sleep(ms) {
-  return new Promise((r) => setTimeout(r, ms));
-}
-
-function isPidAlive(pid) {
-  if (typeof pid !== "number" || !Number.isInteger(pid) || pid <= 0) return false;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (err) {
-    return Boolean(err && typeof err === "object" && err.code === "EPERM");
-  }
-}
-
 export function isSameFsPath(a, b) {
   if (typeof a !== "string" || typeof b !== "string" || !a.trim() || !b.trim()) return false;
-  const na = resolve(a.trim()).replace(/[\\/]+$/, "");
-  const nb = resolve(b.trim()).replace(/[\\/]+$/, "");
-  return process.platform === "win32" ? na.toLowerCase() === nb.toLowerCase() : na === nb;
+  return sameWorkspace(resolve(a.trim()), resolve(b.trim()));
 }
 
 export function resolveDefaultExoskeletonHome() {

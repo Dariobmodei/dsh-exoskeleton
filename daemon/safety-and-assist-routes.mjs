@@ -5,10 +5,10 @@
  * Open-ecosystem neutral: zero hardcoded vendors/models/pricing/fixed ports.
  * Pure Node ESM, zero external dependencies, strictly <= 340 LOC.
  */
-import { existsSync, mkdirSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync } from "node:fs";
 import { cpus, freemem, totalmem } from "node:os";
 import { join } from "node:path";
-import { atomicWriteJson } from "../cortex/fs-utils.mjs";
+import { atomicWriteJson, readJsonSafe as readJsonSafeRaw } from "../core/shared-fs.mjs";
 import { extractQueryTerms } from "../cortex/tokenizer.mjs";
 
 const DEFAULT_FAST_MODEL_TIMEOUT_MS = 5000;
@@ -32,13 +32,10 @@ const CONCEPT_SYNONYMS = [
 
 const cleanNonNegInt = (v, fallback = 0) => (typeof v === "number" && Number.isFinite(v) && v >= 0 ? Math.floor(v) : fallback);
 
-function readJsonSafe(filePath, fallback) {
-  if (!existsSync(filePath)) return fallback;
-  try {
-    const p = JSON.parse(readFileSync(filePath, "utf8"));
-    return p && typeof p === "object" ? p : fallback;
-  } catch { return fallback; }
-}
+const readJsonSafe = (filePath, fallback) => {
+  const p = readJsonSafeRaw(filePath, null);
+  return p && typeof p === "object" ? p : fallback;
+};
 
 export function computeResourceConcurrencyCap(metrics = null, blocked = false) {
   const cpuCount = Math.max(1, Number(metrics?.cpuCount) || cpus().length || 2);

@@ -13,6 +13,8 @@ import http from "node:http";
 import https from "node:https";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
+import { isPidAlive } from "../core/shared-runtime.mjs";
+import { normalizeWorkspaceKey } from "../core/shared-text-ws.mjs";
 
 function defaultActor() {
   return process.env.WB_CLIENT_ID?.trim() || process.env.DSH_WORKBENCH_ACTOR?.trim() || "external:client";
@@ -25,20 +27,9 @@ function resolveEndpointFile() {
   return join(dshRoot, "workbench-v2", "runtime-endpoint.json");
 }
 
-function isPidAlive(pid) {
-  if (typeof pid !== "number" || !Number.isInteger(pid) || pid <= 0) return false;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (err) {
-    return Boolean(err && typeof err === "object" && err.code === "EPERM");
-  }
-}
-
 function normalizeWsKey(dir) {
   if (typeof dir !== "string" || !dir.trim()) return "";
-  const norm = resolve(dir.trim()).replace(/\\/g, "/").replace(/\/+$/, "");
-  return process.platform === "win32" ? norm.toLowerCase() : norm;
+  return normalizeWorkspaceKey(resolve(dir.trim()));
 }
 
 function isEligibleEndpointEntry(entry) {
@@ -502,8 +493,16 @@ async function watchEvents(apiBase, ws, opts, actor) {
             }
           }
         });
-        res.on("end", () => { if (!woke) scheduleReconnect(); });
-        res.on("error", () => { if (!woke) scheduleReconnect(); });
+        let dropped = false;
+        const onDrop = () => {
+          if (dropped) return;
+          dropped = true;
+          try { res.removeAllListeners(); } catch {}
+          if (!woke) scheduleReconnect();
+        };
+        res.on("end", onDrop);
+        res.on("error", onDrop);
+        res.on("close", onDrop);
       });
       activeReq = req;
       req.setTimeout(0);

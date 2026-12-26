@@ -26,3 +26,4 @@ export {
   filterSearchResultForBlindReview,
   probeMemoryHistory,
 } from "./probe-and-blind.mjs";
+export { createPreferenceStore } from "./preferences.mjs";

@@ -124,23 +124,35 @@ GET <apiBase>/adapter-spec
 
 | 脊柱原语 | 职责边界 | 极简参数形态 | 当前中枢实盘路由 / 底层映射 |
 | :--- | :--- | :--- | :--- |
-| **`exo_memory`** | 我的记忆搜索、按行精读、增量演进与隔离探针 | `op: "search" \| "read" \| "propose" \| "probe"` + `query / path / range / content` | `POST /api/workbench-v2/tool`（当前内核工具：`wb_vault`；状态快照：`GET /api/workbench-v2/state`） |
-| **`exo_exec`** | 物理隔离沙盒、合并预演、连接手机操控与可视化预览推送 | `op: "sandbox" \| "merge" \| "mobile" \| "preview"` + 目标载荷 | `POST /api/workbench-v2/tool`（当前内核工具：`wb_ticket`、`wb_python`、`wb_remote`、`wb_surface`）；面板控制：`POST /api/workbench-v2/surface` |
-| **`exo_bus`** | 跨宿主公共事件流、线程发消息与实时订阅 | `op: "post" \| "read" \| "subscribe"` + `threadId / text / scope` | 实时事件流：`GET /api/workbench-v2/events`（SSE）；协同工具：`POST /api/workbench-v2/tool`（`wb_sync`） |
-| **`exo_organ`** | 发现、启停与调用热插拔扩展器官（所有新玩法总闸口） | `op: "list" \| "call"` + `organId / args` | 零件清单：`GET /api/workbench-v2/parts`；配置与开关：`GET \| POST /api/workbench-v2/config`；调用：`POST /api/workbench-v2/tool` |
+| **`exo_memory`** | 三轨无向量纯文本记忆、盲审检索、历史钻取、长期偏好与单次事实物理分层、上下文减脂、切窗与换机同步 | `op: "search" \| "probe" \| "read" \| "tree" \| "propose" \| "mark_stale" \| "save_preference" \| "list_preferences" \| "revoke_preference" \| "save_ephemeral" \| "recall_recipe" \| "sync" \| "hygiene" \| "handoff"` | `POST /api/exoskeleton/mcp`；REST：`/api/exoskeleton/memory/*`；旧中枢降级 `POST /api/workbench-v2/tool`（`wb_vault`） |
+| **`exo_exec`** | 中枢实时状态、单项目现场一键恢复、手机 ShellMind 后台副屏与配对、预览管理、成品文件人类手改防覆盖守卫 | `op: "state" \| "project_resume" \| "mobile_status" \| "mobile_pair" \| "mobile" \| "preview" \| "artifact_track" \| "artifact_check"` + 显式 `workspaceDir` | `POST /api/exoskeleton/mcp`；`/api/exoskeleton/project/resume`、`/api/exoskeleton/artifact/track\|check`、`/api/exoskeleton/mobile/*`、`POST /api/workbench-v2/tool`（`wb_plan` / `wb_mobile`） |
+| **`exo_bus`** | Agent 全知自描述目录、健康与能力目录、跨宿主借力、全机跨软件列会话与定向发消息/借模型、本机零 Token 静默失速看门狗与自动叫醒、一键外部 AI 改动交接包与完工推送、公网 frp E2EE 双向手机中转、按需多工作区客观状态快照、待决稍后再看、调度/专注时段/不额外花钱边界、共享时间线与非侵入交接便笺 | `op: "manifest" \| "status" \| "capabilities" \| "directory" \| "borrow" \| "sessions" \| "send_session" \| "session_status" \| "watchdog_status" \| "watchdog_track" \| "watchdog_heartbeat" \| "watchdog_scan" \| "watchdog_untrack" \| "handoff_pack" \| "handoff_ready" \| "mobile_relay" \| "frp_status" \| "overview" \| "snooze_question" \| "policies" \| "set_policy" \| "check_policy" \| "notify_policy" \| "quiet_digest" \| "sync" \| "timeline" \| "handoff" \| "inbox" \| "ack_handoff"` | `/api/exoskeleton/agent/manifest`、`/api/exoskeleton/sessions*`、`/api/exoskeleton/watchdog/*`、`/api/exoskeleton/handoff/*`、`/api/exoskeleton/remote/frp/*`、`/api/exoskeleton/mobile/relay/*`、`/api/exoskeleton/workspaces/overview`、`/api/exoskeleton/questions/snooze`、`/api/exoskeleton/policies*`、`/api/exoskeleton/bus/handoff*`、`/api/workbench-v2/bus/borrow`、SSE `/api/workbench-v2/events` |
+| **`exo_organ`** | 发现零件/扩展与内置诚实成熟度清单、调用内核工具（`wb_plan`/`wb_ticket`/`wb_submit` 成品可达性门禁/`wb_review` 独立验收与自动返工）与热插拔器官（`workflow-loop`/`war-room`/`adaptive-swarm`）、按需界面装配、异构并发盲审调度与分歧对照、万能扩展注册 | `op: "list" \| "call" \| "adapter_spec" \| "assemble" \| "surface_state" \| "review_dispatch" \| "review_compare" \| "extensions" \| "register_extension" \| "unregister_extension"` | `/api/exoskeleton/organ/call`、`/api/exoskeleton/surface/*`、`/api/exoskeleton/review/dispatch\|compare`、`/api/exoskeleton/extensions*`、`/api/workbench-v2/parts` |
 
 ### 中枢常用 HTTP 路由速查
 
 | 路由 | 方法 | 用途 |
 | :--- | :--- | :--- |
 | `/health` | `GET` | 探活与获取 `pid / version / origin / apiBase / uiUrl` |
-| `/` | `GET` | 独立浏览器离线控制台（含 `/vendor/*` 本地静态资源，无外网 CDN 依赖） |
-| `/api/workbench-v2/adapter-spec` | `GET` | 实时自适配契约与端点清单 |
+| `/` | `GET` | 独立浏览器离线控制台（平时 0 噪音，仅在有真实待决/分歧/便笺时浮现卡片；无外网 CDN 依赖） |
+| `/api/exoskeleton/agent/manifest` | `GET` | Agent 全知自描述目录：单次请求获取全部原语、意图映射、内置与扩展成熟度及本机实时能力/策略/撤回全景 |
+| `/api/workbench-v2/adapter-spec` | `GET` | 实时自适配契约、端点清单与内置能力诚实成熟度声明 |
 | `/api/workbench-v2/capabilities` | `GET` | 查询核心能力、当前在线薄壳列表与合并后的 `effectiveCapabilities` |
 | `/api/workbench-v2/shell/register` | `POST` | 注册或更新薄壳信息（幂等） |
 | `/api/workbench-v2/shell/unregister` | `POST` | 薄壳退出/停用时注销 |
 | `/api/workbench-v2/state?workspaceDir=<路径>` | `GET` | 获取指定项目工作区的实时蓝图、沙盒预览列表、工单看板、共享时间线与可用工具清单（无效路径或 `sessionId` 冲突直接报错，不静默回退） |
 | `/api/workbench-v2/workspaces` | `GET` | 列出当前中枢已挂载的全部项目工作区、活动目录与蓝图/预览/工单计数 |
+| `/api/exoskeleton/project/resume?workspaceDir=<路径>` | `GET` | 单项目现场一键恢复（原目标、上次决定、待决问题、已验收成品与下一步，严格单项目隔离） |
+| `/api/exoskeleton/workspaces/overview` | `GET` | 按需读取各工作区当前客观状态快照（不常驻打扰人类界面，供 AI 或扩展面板按需汇总） |
+| `/api/exoskeleton/questions/snooze` | `POST` | 待决事项标记「稍后再看」或恢复提醒（不改优先级、不关闭问题） |
+| `/api/exoskeleton/policies` | `GET \| POST` | 可查可改可撤回的调度规则、专注时段免打扰与「不额外花钱」费用边界 |
+| `/api/exoskeleton/watchdog/status \| /track \| /heartbeat \| /scan \| /untrack` | `GET \| POST` | 本机零 Token 静默失速看门狗：区分等上游/真活跃/超阈值静默自动叫醒（带冷却防抖）/自愈失败转人工接手（`needs_human_rescue`），并与 `/surface/state` 的 `taskGlass.lanes` 共享单一事实源 |
+| `/api/exoskeleton/handoff/pack \| /emit-ready \| /ready \| /ack-ready` | `GET \| POST` | 一键生成去噪脱敏外部 AI 改动交接包（`copyText`），以及发送/查询/消解大阶段完工高价值桌面浮岛交接卡 |
+| `/api/exoskeleton/remote/frp/*` 与 `/api/exoskeleton/mobile/relay/*` | `GET \| POST` | 阿里云/自建公网 frp 加密隧道配置与一键部署脚本（受限门卫 426 硬隔离）+ 经 `exo-e2ee-v1` 严格白名单实现的 4G/5G 电脑反控手机双向中转 |
+| `/api/exoskeleton/review/dispatch` | `POST` | 异构并发盲审调度：向至少 2 个独立宿主模型或扩展器官发盲态评审并自动反回音壁对照 |
+| `/api/exoskeleton/review/compare` | `GET \| POST` | 防同模型演双簧的多方独立复核分歧对照（有真分歧并列交人定案，不投票代决） |
+| `/api/exoskeleton/artifact/track \| /check` | `POST` | 登记成品哈希并检测人类手改，物理阻止旧任务覆盖人类定稿 |
+| `/api/exoskeleton/extensions` | `GET \| POST` | 查询/热注册自定义视图（`view`）、工具（`tool`）与器官（`organ`）及内置成熟度清单 |
 | `/api/workbench-v2/events` | `GET` | SSE 实时事件流（支持 `?workspaceDir=` 过滤；含 `shell.updated`、`blueprint.updated`、`preview.updated`、`ticket.*`、`bus.borrow` 等事件） |
 | `/api/workbench-v2/tool` | `POST` | 统一转发工具调用：`{ "name": "wb_plan", "args": {...}, "workspaceDir": "<项目绝对路径>", "actor": "<你的宿主ID>" }`（`name` 兼容别名 `tool`，`args` 兼容别名 `payload`） |
 | `/api/exoskeleton/mcp` | `POST` | 原生 Streamable-HTTP MCP 入口（支持 MCP 的客户端可直接挂载 4 颗正交原语） |
@@ -243,7 +255,10 @@ GET <apiBase>/adapter-spec
 
 - 注册后立刻验证 `GET <apiBase>/capabilities/directory`，确认你的 `hostId` 出现在 `hosts` 中且 `callable: true`，同时出现在 `borrowable` 清单中。
 - 当另一款软件发起 `POST <apiBase>/bus/borrow` 时，你的本地回环端点将收到 `{ capability, action, args, task, fromHost }`（`rpc` 模式）或 `{ text, fromHost, workspaceDir }`（`command` 模式），由你的薄壳翻译为本软件的原生对话或模型调用并返回 `{ "ok": true, "reply": "...", "data": {} }`。
-- 如果本宿主当前暂不支持外部程序直接唤醒已有窗口（只能人工驱动或会话内主动拉取），则**不要虚报 `callbackUrl`**，诚实保持 `callable: false`，通过「读写同一 `workspaceDir` 的蓝图批注 + `wb_sync` 共享时间线 + 订阅 SSE `/events`」完成异步零丢消息协作；待你把唤醒回调接通后再升级为全自动双向互聊。
+- 如果本宿主支持列出既有会话并定向收发消息（或按模型拉起新会话），在 `provides` 中额外声明两条标准回环 RPC 端点即可自动纳入全机跨软件会话总机（`GET /api/exoskeleton/sessions` 与 `POST /api/exoskeleton/sessions/send`）：
+  - `{ "id": "session.list", "mode": "rpc", "endpoint": "http://127.0.0.1:<port>/.../sessions" }` → `GET` 返回 `{ "ok": true, "sessions": [{ "id", "title", "workspaceDir", "model", "runState" }], "models": [{ "provider", "id", "label" }] }`
+  - `{ "id": "session.sendMessage", "mode": "rpc", "endpoint": "http://127.0.0.1:<port>/.../sessions/send" }` → `POST` 接收 `{ "sessionId?", "mode": "existing" | "new", "model?", "message", "waitForReply?", "fromHost", "workspaceDir?" }`，返回 `{ "ok": true, "created": boolean, "sessionId", "model?", "reply?" }`
+- 如果本宿主当前暂不支持外部程序直接唤醒已有窗口（只能人工驱动或会话内主动拉取），则**不要虚报 `callbackUrl`**，诚实保持 `callable: false`，通过「读写同一 `workspaceDir` 的蓝图批注 + 非侵入交接便笺 `POST /api/exoskeleton/bus/handoff` + `wb_sync` 共享时间线 + 订阅 SSE `/events`」完成异步零丢消息协作；待你把唤醒回调接通后再升级为全自动双向互聊。
 
 ---
 
@@ -289,3 +304,31 @@ GET <apiBase>/adapter-spec
 - **查询整机能力地图与生态建议**：`GET /api/workbench-v2/capabilities/directory`（在反重力内直接调 `exo_bus({ "op": "directory" })`）。
 - **跨宿主或本地薄桥借力**：`POST /api/workbench-v2/bus/borrow`（在反重力内直接调 `exo_bus({ "op": "borrow", ... })`，支持 `dryRun: true` 预检）。
 - **完整活教具与零依赖薄桥模板**：详见 [`shells/ECOSYSTEM_REUSE_KIT.md`](ECOSYSTEM_REUSE_KIT.md) 与 [`shells/examples/borrow-bridge-template.mjs`](examples/borrow-bridge-template.mjs)。
+
+---
+
+## 8. 万能热插拔扩展插槽与诚实成熟度声明（接入任意自定义面板 / 器官 / 工具）
+
+外骨骼不写死任何面板或能力形态，也绝不把内置雏形包装成终极方案。任何用户、第三方开发者或陌生 Agent 都可以通过以下方式，在不改动外骨骼核心代码的前提下，随时接入自己的能力，甚至替代外骨骼内置的雏形界面（例如接入更强的 3D 实时文件分类预览管理面板替代基础预览器）：
+
+### 方式 A：放一个声明 JSON 文件（永久生效）
+在 `~/.exoskeleton/extensions/<你的扩展ID>.json` 写入标准清单：
+
+```json
+{
+  "id": "realtime-3d-file-explorer",
+  "name": "3D 实时文件分类预览面板",
+  "slot": "view",
+  "url": "http://127.0.0.1:4173/",
+  "replaces": "preview",
+  "description": "自动分类工作区文件并提供毫秒级 3D 实时预览",
+  "passWorkspaceParam": true,
+  "maturity": "external_plugin",
+  "author": "community"
+}
+```
+
+### 方式 B：运行时热注册（立刻在界面与工具中生效）
+- **注册可视化视图（`slot: "view"`）**：`POST <origin>/api/exoskeleton/extensions`（或 `exo_organ(op="register_extension", ...)`，传 `persist: true` 会自动写盘持久保存）。外骨骼会在打开视图时自动附带 `?workspaceDir=<当前项目路径>&exoOrigin=<中枢地址>`，你的面板可以直接回读中枢的 `/api/workbench-v2/state`、`/api/exoskeleton/project/resume`、`/api/exoskeleton/workspaces/overview` 等全部公开接口。
+- **注册任意本地工具或扩展器官（`slot: "organ"` 或 `"tool"`）**：提供本机回环 `endpoint`（仅允许 `127.0.0.1` / `localhost` / `::1`），注册后任何宿主中的 Agent 都可直接通过 `exo_organ(op="call", organId="<你的扩展ID>", action="...", args={...})` 发起调用。
+- **查看所有内置能力的诚实成熟度**：调用 `GET <origin>/api/exoskeleton/extensions` 或 `exo_organ(op="list")` 即可看到每项内置能力的 `maturity`（`verified_production` 已实测稳固底座 vs `prototype` 可替换雏形）与 `honestScope` 说明。

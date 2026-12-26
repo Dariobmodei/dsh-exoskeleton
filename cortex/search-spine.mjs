@@ -149,7 +149,7 @@ export function createSearchSpine({ homeDir, cortexDir, tapeDir, cacheDir }) {
     if (queryList.length === 0) {
       return {
         ok: true, abstained: true, reason: "empty_query", query: "", queries: [],
-        count: 0, hits: [], buckets: { cortex: [], tape: [], archive: [] },
+        count: 0, hits: [], bucketCounts: { cortex: 0, tape: 0, archive: 0 },
         elapsedMs: Number((performance.now() - t0).toFixed(2)),
       };
     }

@@ -5,7 +5,7 @@
  */
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -40,6 +40,7 @@ async function run() {
   const tempRoot = mkdtempSync(join(tmpdir(), "exo-desktop-smoke-"));
   const tempHome = join(tempRoot, "exo-home");
   const tempWorkspace = join(tempRoot, "workspace");
+  mkdirSync(tempWorkspace, { recursive: true });
   let primaryManager = null;
   let secondaryManager = null;
 

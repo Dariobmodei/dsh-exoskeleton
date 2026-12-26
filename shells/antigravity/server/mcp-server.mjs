@@ -14,10 +14,10 @@
  *     `exo_organ`, and app-only `exo_app_rpc`).
  */
 import { spawn } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import { homedir } from "node:os";
-import { basename, dirname, join, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
@@ -40,7 +40,10 @@ const HEALTH_CACHE_MS = 5000;
 const START_TIMEOUT_MS = 10000;
 const SPAWN_COOLDOWN_MS = 15000;
 const MAX_APP_HTML_BYTES = 10 * 1024 * 1024;
-const STAGE1_EXTERNALIZE_BYTES = 12 * 1024;
+const STAGE1_EXTERNALIZE_BYTES = 24 * 1024;
+const LIVE_SHELL_ROUTE_PATH = "/api/exoskeleton/ui/shell-html";
+const LIVE_SHELL_BRIDGE_ANCHOR = "<!--EXOSKELETON_BRIDGE_SLOT-->";
+const LIVE_SHELL_TIMEOUT_MS = 3000;
 const DEBUG = process.env.EXOSKELETON_MCP_DEBUG === "1";
 
 function logDebug(msg) {
@@ -104,10 +107,165 @@ function resolveDefaultWorkspaceDir() {
   return candidate;
 }
 
-function resolveAppHtmlPath() {
-  const override = process.env.EXOSKELETON_APP_HTML?.trim();
+function resolveTrustedSessionId() {
+  const raw = typeof process.env.ANTIGRAVITY_CONVERSATION_ID === "string"
+    ? process.env.ANTIGRAVITY_CONVERSATION_ID.trim()
+    : "";
+  if (!raw || raw.length > 160 || /[\r\n\0]/.test(raw)) return "";
+  return raw;
+}
+
+function isAntigravityScratchDir(absPath) {
+  const norm = String(absPath || "").replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+  return /\/\.gemini\/antigravity(?:-(?:ide|cli))?\/brain(\/|$)/.test(norm);
+}
+
+function validateExplicitProjectWorkspace(rawWs) {
+  if (typeof rawWs !== "string") {
+    return { ok: false, error: "project-team 必须显式提供本机绝对路径 workspaceDir（不确定项目时请先调用 action=\"discover\" 查看候选项目）" };
+  }
+  const trimmed = rawWs.trim();
+  if (!trimmed || trimmed !== rawWs || /[\r\n\0]/.test(trimmed)) {
+    return { ok: false, error: "workspaceDir 不能包含空值、首尾空白或非法控制字符" };
+  }
+  if (/^[\\/]{2}/.test(trimmed)) {
+    return { ok: false, error: "workspaceDir 必须为本机绝对路径，不支持网络共享路径" };
+  }
+  if (!isAbsolute(trimmed) || (process.platform === "win32" && !/^[A-Za-z]:[\\/]/.test(trimmed))) {
+    return { ok: false, error: "workspaceDir 必须为本机绝对路径（例如 C:\\path\\to\\project）" };
+  }
+  const segments = trimmed.split(/[\\/]+/);
+  if (segments.includes("..")) {
+    return { ok: false, error: "workspaceDir 禁止包含上级路径穿越（..）" };
+  }
+  const abs = resolve(trimmed);
+  if (isPluginSelfDir(abs) || isAntigravityScratchDir(abs)) {
+    return { ok: false, error: "禁止将反重力插件目录或临时 scratch 目录作为项目 workspaceDir，请传入真实项目绝对路径或先调用 action=\"discover\"" };
+  }
+  try {
+    if (!statSync(abs).isDirectory()) {
+      return { ok: false, error: `workspaceDir 不是可访问的目录：${abs}` };
+    }
+  } catch {
+    return { ok: false, error: `workspaceDir 目录不存在或不可访问：${abs}` };
+  }
+  return { ok: true, workspaceDir: abs };
+}
+
+function recordSessionProjectBinding(exoHome, sessionId, workspaceDir) {
+  if (!exoHome || !sessionId || !workspaceDir) return;
+  const statePath = join(exoHome, "cache", "agy-session-projects.json");
+  let store = {};
+  try {
+    if (existsSync(statePath)) {
+      const parsed = JSON.parse(readFileSync(statePath, "utf8"));
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) store = parsed;
+    }
+  } catch { store = {}; }
+  const normKey = (p) => (process.platform === "win32" ? p.toLowerCase() : p);
+  const existing = Array.isArray(store[sessionId]) ? store[sessionId].filter((p) => typeof p === "string" && p.trim()) : [];
+  const nextList = [workspaceDir, ...existing.filter((p) => normKey(p) !== normKey(workspaceDir))].slice(0, 4);
+  store[sessionId] = nextList;
+  const keys = Object.keys(store);
+  if (keys.length > 24) {
+    for (const oldKey of keys.slice(0, keys.length - 24)) delete store[oldKey];
+  }
+  try {
+    mkdirSync(dirname(statePath), { recursive: true });
+    const tmp = `${statePath}.${process.pid}.${Date.now()}.tmp`;
+    writeFileSync(tmp, `${JSON.stringify(store, null, 2)}\n`, "utf8");
+    try { renameSync(tmp, statePath); } catch {
+      writeFileSync(statePath, `${JSON.stringify(store, null, 2)}\n`, "utf8");
+      try { rmSync(tmp, { force: true }); } catch { /* ignore */ }
+    }
+  } catch { /* non-fatal cache write */ }
+}
+
+function resolveBridgeBundlePath() {
+  const override = process.env.EXOSKELETON_BRIDGE_BUNDLE?.trim();
   if (override) return resolve(override);
-  return join(PLUGIN_ROOT, "ui", "app.html");
+  return join(PLUGIN_ROOT, "ui", "bridge.bundle.js");
+}
+
+function isLoopbackHostname(hostname) {
+  const clean = String(hostname || "").trim().replace(/^\[|\]$/g, "").toLowerCase();
+  return clean === "127.0.0.1" || clean === "localhost" || clean === "::1";
+}
+
+function httpRequestText(targetUrl, opts = {}) {
+  const timeoutMs = typeof opts.timeoutMs === "number" && opts.timeoutMs > 0 ? opts.timeoutMs : LIVE_SHELL_TIMEOUT_MS;
+  const maxBytes = typeof opts.maxBytes === "number" && opts.maxBytes > 0 ? opts.maxBytes : MAX_APP_HTML_BYTES;
+  let parsed;
+  try {
+    parsed = new URL(targetUrl);
+  } catch {
+    return Promise.reject(new Error(`无效的本地中枢地址：${targetUrl}`));
+  }
+  if (parsed.protocol !== "http:" || !isLoopbackHostname(parsed.hostname)) {
+    return Promise.reject(new Error(`仅支持本机 http 回环访问：${targetUrl}`));
+  }
+
+  return new Promise((resolveReq, rejectReq) => {
+    let settled = false;
+    const done = (err, val) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (err) rejectReq(err);
+      else resolveReq(val);
+    };
+
+    const req = http.request(
+      {
+        protocol: parsed.protocol,
+        hostname: parsed.hostname,
+        port: parsed.port || 80,
+        path: `${parsed.pathname}${parsed.search}`,
+        method: "GET",
+        headers: {
+          accept: "text/html, */*;q=0.1",
+          "x-workbench-client": "1",
+          ...(opts.headers || {}),
+        },
+      },
+      (res) => {
+        const chunks = [];
+        let totalBytes = 0;
+        res.on("data", (chunk) => {
+          const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+          totalBytes += buf.byteLength;
+          if (totalBytes > maxBytes) {
+            req.destroy();
+            const err = new Error(`实时工作台页面体积超过 ${maxBytes} 字节上限`);
+            err.code = "EXCEEDS_MAX_HTML_BYTES";
+            done(err);
+            return;
+          }
+          chunks.push(buf);
+        });
+        res.on("end", () => {
+          const text = Buffer.concat(chunks, totalBytes).toString("utf8");
+          done(null, {
+            status: res.statusCode || 0,
+            headers: res.headers || {},
+            text,
+            bytes: totalBytes,
+          });
+        });
+      },
+    );
+
+    const timer = setTimeout(() => {
+      req.destroy();
+      const err = new Error(`拉取本机实时工作台页面超时（${timeoutMs}ms）`);
+      err.code = "ETIMEDOUT";
+      done(err);
+    }, timeoutMs);
+    timer.unref?.();
+
+    req.on("error", (err) => done(err));
+    req.end();
+  });
 }
 
 function readRuntimeFile(runtimeFilePath) {
@@ -318,43 +476,122 @@ async function spawnFallbackDaemon(serverScript, runtimeFilePath, homeDir, works
   throw new Error(`等待外骨骼独立中枢启动超时（${START_TIMEOUT_MS}ms）`);
 }
 
-// Single-instance live daemon state + registration guard.
+// Single-instance live daemon state + registration guard (tracks origin + daemon pid).
 let cachedDaemon = null;
 let lastHealthyAt = 0;
 let lastSpawnAttemptAt = 0;
-let registeredOnOrigin = "";
+let registeredDaemonKey = "";
+let agyChannelReportedKey = "";
 let connectInFlight = null;
 let shuttingDown = false;
+let reregisterTimer = null;
+
+function daemonKeyOf(info) {
+  if (!info || !info.origin) return "";
+  return `${info.origin}#${Number(info.pid) || 0}`;
+}
+
+function readMemoryOnlyAgyChannel(runtimeFilePath) {
+  const defaultRuntimePath = resolve(join(homedir(), ".exoskeleton", "runtime.json"));
+  const targetRuntimePath = resolve(runtimeFilePath);
+  const isDefaultRuntime = process.platform === "win32"
+    ? targetRuntimePath.toLowerCase() === defaultRuntimePath.toLowerCase()
+    : targetRuntimePath === defaultRuntimePath;
+  const disableLiveDiscovery =
+    String(process.env.EXOSKELETON_DISABLE_LIVE_HOST_DISCOVERY || "").trim() === "1"
+    || (
+      String(process.env.EXOSKELETON_ALLOW_LIVE_HOST_DISCOVERY || "").trim() !== "1"
+      && (
+        !isDefaultRuntime
+        || Boolean(process.env.VITEST || String(process.env.NODE_ENV || "").trim().toLowerCase() === "test" || process.env.NODE_TEST_CONTEXT)
+      )
+    );
+  if (disableLiveDiscovery) return null;
+  const lsAddress = typeof process.env.ANTIGRAVITY_LS_ADDRESS === "string" ? process.env.ANTIGRAVITY_LS_ADDRESS.trim() : "";
+  const csrfToken = typeof process.env.ANTIGRAVITY_CSRF_TOKEN === "string" ? process.env.ANTIGRAVITY_CSRF_TOKEN.trim() : "";
+  if (!lsAddress || !csrfToken) return null;
+  return { lsAddress, csrfToken };
+}
+
+async function reportAgyChannelMemoryOnly(info, runtimeFilePath, hookEvent = "McpBootstrap") {
+  const targetKey = daemonKeyOf(info);
+  if (!targetKey || shuttingDown || agyChannelReportedKey === targetKey) return false;
+  const agyChannel = readMemoryOnlyAgyChannel(runtimeFilePath);
+  if (!agyChannel) return false;
+  try {
+    await httpRequestJson(`${info.origin}/api/exoskeleton/vitals/telemetry`, {
+      method: "POST",
+      timeoutMs: 2500,
+      body: {
+        source: HOST_ID,
+        hookEvent,
+        ...(process.env.ANTIGRAVITY_CONVERSATION_ID ? { conversationId: process.env.ANTIGRAVITY_CONVERSATION_ID.trim() } : {}),
+        agyChannel,
+      },
+    });
+    agyChannelReportedKey = targetKey;
+    logDebug(`reported memory-only agyChannel (${hookEvent}) to ${targetKey}`);
+    return true;
+  } catch (err) {
+    logDebug(`agyChannel telemetry warning (${hookEvent}): ${err instanceof Error ? err.message : String(err)}`);
+    return false;
+  }
+}
 
 async function ensureDaemonAndRegister(forceRefresh = false, opts = {}) {
-  const allowSpawn = opts?.allowSpawn !== false;
+  const allowSpawn = opts?.allowSpawn !== false && String(process.env.EXOSKELETON_NO_AUTO_START || "").trim() !== "1";
+  const runtimeFilePath = resolveRuntimeFilePath();
   if (forceRefresh) {
     cachedDaemon = null;
     lastHealthyAt = 0;
-    registeredOnOrigin = "";
+    registeredDaemonKey = "";
+    agyChannelReportedKey = "";
   }
-  if (cachedDaemon && registeredOnOrigin === cachedDaemon.origin) {
-    if (Date.now() - lastHealthyAt < HEALTH_CACHE_MS && (!cachedDaemon.pid || isPidAlive(cachedDaemon.pid))) {
+  if (cachedDaemon && registeredDaemonKey && registeredDaemonKey === daemonKeyOf(cachedDaemon)) {
+    // Check runtime.json for a daemon restart (PID or origin change) before returning cached state.
+    const diskNow = readRuntimeFile(runtimeFilePath);
+    const diskKey = daemonKeyOf(diskNow);
+    if (diskKey && diskKey !== registeredDaemonKey) {
+      cachedDaemon = null;
+      lastHealthyAt = 0;
+      registeredDaemonKey = "";
+      agyChannelReportedKey = "";
+    } else if (Date.now() - lastHealthyAt < HEALTH_CACHE_MS && (!cachedDaemon.pid || isPidAlive(cachedDaemon.pid))) {
+      if (agyChannelReportedKey !== registeredDaemonKey) {
+        await reportAgyChannelMemoryOnly(cachedDaemon, runtimeFilePath, "McpChannelRefresh");
+      }
       return cachedDaemon;
+    } else {
+      const alive = await probeHealth(cachedDaemon.origin, HEALTH_TIMEOUT_MS);
+      if (alive?.ok === true) {
+        const nextDaemon = { ...cachedDaemon, ...alive };
+        if (daemonKeyOf(nextDaemon) === registeredDaemonKey) {
+          cachedDaemon = nextDaemon;
+          lastHealthyAt = Date.now();
+          if (agyChannelReportedKey !== registeredDaemonKey) {
+            await reportAgyChannelMemoryOnly(cachedDaemon, runtimeFilePath, "McpChannelRefresh");
+          }
+          return cachedDaemon;
+        }
+        // Daemon restarted with a new PID on the same port — fall through to re-register shell & agyChannel!
+        cachedDaemon = null;
+        lastHealthyAt = 0;
+        registeredDaemonKey = "";
+        agyChannelReportedKey = "";
+      } else if (cachedDaemon.pid && isPidAlive(cachedDaemon.pid)) {
+        // Process is still alive under heavy CPU load — never spawn a duplicate daemon.
+        return cachedDaemon;
+      } else {
+        cachedDaemon = null;
+        lastHealthyAt = 0;
+        registeredDaemonKey = "";
+        agyChannelReportedKey = "";
+      }
     }
-    const alive = await probeHealth(cachedDaemon.origin, HEALTH_TIMEOUT_MS);
-    if (alive?.ok === true) {
-      cachedDaemon = { ...cachedDaemon, ...alive };
-      lastHealthyAt = Date.now();
-      return cachedDaemon;
-    }
-    if (cachedDaemon.pid && isPidAlive(cachedDaemon.pid)) {
-      // Process is still alive under heavy CPU load — never spawn a duplicate daemon.
-      return cachedDaemon;
-    }
-    cachedDaemon = null;
-    lastHealthyAt = 0;
-    registeredOnOrigin = "";
   }
   if (connectInFlight) return connectInFlight;
 
   connectInFlight = (async () => {
-    const runtimeFilePath = resolveRuntimeFilePath();
     const explicitHome = CLI.homeDir || process.env.EXOSKELETON_HOME?.trim() || "";
     const workspaceDir = resolveDefaultWorkspaceDir();
 
@@ -416,9 +653,11 @@ async function ensureDaemonAndRegister(forceRefresh = false, opts = {}) {
 
     cachedDaemon = info;
     lastHealthyAt = Date.now();
+    const targetKey = daemonKeyOf(info);
 
-    // Register Antigravity shell capabilities with the daemon.
-    if (!shuttingDown && registeredOnOrigin !== info.origin) {
+    // Register Antigravity shell capabilities with the daemon (re-registers automatically when daemon PID changes).
+    if (!shuttingDown && registeredDaemonKey !== targetKey) {
+      const wasPreviouslyRegistered = Boolean(registeredDaemonKey);
       try {
         await httpRequestJson(`${info.apiBase}/shell/register`, {
           method: "POST",
@@ -430,11 +669,15 @@ async function ensureDaemonAndRegister(forceRefresh = false, opts = {}) {
             capabilities: HOST_CAPABILITIES,
           },
         });
-        registeredOnOrigin = info.origin;
-        logDebug(`registered host=${HOST_ID} on ${info.origin}`);
+        registeredDaemonKey = targetKey;
+        agyChannelReportedKey = "";
+        logDebug(`registered host=${HOST_ID} on ${targetKey}`);
+        await reportAgyChannelMemoryOnly(info, runtimeFilePath, wasPreviouslyRegistered ? "McpDaemonRestarted" : "McpBootstrap");
       } catch (err) {
         logDebug(`shell/register warning: ${err instanceof Error ? err.message : String(err)}`);
       }
+    } else if (!shuttingDown && agyChannelReportedKey !== targetKey) {
+      await reportAgyChannelMemoryOnly(info, runtimeFilePath, "McpChannelRefresh");
     }
 
     return cachedDaemon;
@@ -445,10 +688,32 @@ async function ensureDaemonAndRegister(forceRefresh = false, opts = {}) {
   return connectInFlight;
 }
 
+function syncRuntimePidAndReportIfChanged() {
+  if (shuttingDown || connectInFlight) return null;
+  const runtimeFilePath = resolveRuntimeFilePath();
+  const disk = readRuntimeFile(runtimeFilePath);
+  const diskKey = daemonKeyOf(disk);
+  if (!diskKey) return null;
+  const pidChanged = Boolean(registeredDaemonKey && registeredDaemonKey !== diskKey);
+  const needsAgyReport = Boolean(readMemoryOnlyAgyChannel(runtimeFilePath)) && agyChannelReportedKey !== diskKey;
+  if (!pidChanged && !needsAgyReport) return null;
+  return ensureDaemonAndRegister(false, { allowSpawn: false }).catch(() => null);
+}
+
+function ensureReregisterWatcher() {
+  if (reregisterTimer || shuttingDown) return;
+  reregisterTimer = setInterval(() => {
+    void syncRuntimePidAndReportIfChanged();
+  }, 5000);
+  reregisterTimer.unref?.();
+}
+
 async function unregisterShellQuietly() {
-  if (!cachedDaemon?.apiBase || !registeredOnOrigin) return;
+  if (reregisterTimer) { clearInterval(reregisterTimer); reregisterTimer = null; }
+  if (!cachedDaemon?.apiBase || !registeredDaemonKey) return;
   const apiBase = cachedDaemon.apiBase;
-  registeredOnOrigin = "";
+  registeredDaemonKey = "";
+  agyChannelReportedKey = "";
   try {
     await httpRequestJson(`${apiBase}/shell/unregister`, {
       method: "POST",
@@ -963,15 +1228,15 @@ const TOOL_DEFINITIONS = [
     name: "exo_memory",
     title: "我的记忆与本地资料库",
     description:
-      "直连本机无向量三轨记忆引擎（优先 /api/exoskeleton/memory/*，连旧中枢报 404 时平滑降级回 wb_vault）：支持多扩词混合搜索(search)、按行精读(read)、目录树浏览(tree)、增量演进/提案(propose)、一键标旧归档(mark_stale)，并兼容旧 catalog/save 操作。",
+      "直连本机无向量三轨记忆与偏好分层引擎：支持盲审与多扩词混合搜索(search)、只读历史钻取(probe)、按行精读(read)、目录树(tree)、增量演进/提案(propose)、标过时归档(mark_stale)、长期偏好可查可撤回(save_preference/list_preferences/revoke_preference)、单次任务事实隔离(save_ephemeral)与「照上次的来」安全复现(recall_recipe)、上下文减脂/切窗(hygiene/handoff)及换机同步(sync)，并兼容旧 catalog/save。",
     inputSchema: {
       type: "object",
       properties: {
         op: {
           type: "string",
-          enum: ["search", "probe", "read", "tree", "propose", "mark_stale", "sync", "hygiene", "handoff", "catalog", "save"],
+          enum: ["search", "probe", "read", "tree", "propose", "mark_stale", "save_preference", "list_preferences", "revoke_preference", "save_ephemeral", "recall_recipe", "sync", "hygiene", "handoff", "catalog", "save"],
           description:
-            "操作类型：search（三轨搜索返线索卡，支持 blindReview）| probe（隔离只读历史钻取并返回精确 sourceRef）| read（强制行号区间精读）| tree（浏览结构与时间目录树）| propose（增量演进正面认知或提交 canon 提案）| mark_stale（显式标过时移入 archive）| sync（配置/查看/推送/换机恢复记忆同步）| hygiene（4阶上下文减脂）| handoff（生成洁净切窗包）| catalog/save（兼容旧资料库操作）。",
+            "操作类型：search（三轨搜索返线索卡，支持 blindReview）| probe（隔离只读历史钻取并返回精确 sourceRef）| read（强制行号区间精读）| tree（浏览结构与时间目录树）| propose（增量演进正面认知或提交 canon 提案）| mark_stale（显式标过时移入 archive）| save_preference/list_preferences/revoke_preference（长期偏好可查可改可撤回）| save_ephemeral（单次任务事实隔离存储）| recall_recipe（按「照上次的来」安全继承偏好并列出必重核单次事实）| sync（配置/查看/推送/换机恢复记忆同步）| hygiene（4阶上下文减脂）| handoff（生成洁净切窗包）| catalog/save（兼容旧资料库操作）。",
         },
         since: { type: "string", description: "可选：历史钻取起始时间（ISO 或 YYYY-MM-DD，op=probe 时使用）。" },
         until: { type: "string", description: "可选：历史钻取结束时间（ISO 或 YYYY-MM-DD，op=probe 时使用）。" },
@@ -1023,6 +1288,21 @@ const TOOL_DEFINITIONS = [
         supersededBy: { type: "string", description: "取代的新文档路径（op=mark_stale 时可选）。" },
         actor: { type: "string", description: "操作主体标识（如 agent / human，canon/ 仅允许 human 显式确认覆写）。" },
         confirmed: { type: "boolean", description: "是否经人类显式确认（canon/ 写入门控）。" },
+        title: { type: "string", description: "op=save_preference 时的偏好标题（可省略，自动取 rule 前 24 字并防重复）。" },
+        rule: { type: "string", description: "op=save_preference 时的单条长期偏好规则（支持极简 1 字段直传）。" },
+        rules: { type: "array", items: { type: "string" }, description: "op=save_preference 时的多条长期偏好规则列表。" },
+        appliesTo: { anyOf: [{ type: "string" }, { type: "array", items: { type: "string" } }], description: "op=save_preference 时的适用范围（默认全局 *）。" },
+        includeInactive: { type: "boolean", description: "op=list_preferences 时是否包含已撤回偏好。" },
+        id: { type: "string", description: "op=save_preference / revoke_preference 时的偏好 ID。" },
+        preferenceId: { type: "string", description: "id 的别名（op=revoke_preference）。" },
+        taskId: { type: "string", description: "op=save_ephemeral 时的单次任务编号。" },
+        facts: { type: "object", additionalProperties: true, description: "op=save_ephemeral 时的单次任务临时事实对象。" },
+        messages: { type: "array", items: { type: "object", additionalProperties: true }, description: "op=hygiene 时的对话消息列表。" },
+        keepRecentTurns: { type: "integer", description: "op=hygiene 时保留的最近轮次数量。" },
+        goal: { type: "string", description: "op=handoff 时的洁净切窗目标。" },
+        invariants: { type: "array", items: { type: "string" }, description: "op=hygiene / handoff 时的不可违反约束列表。" },
+        confirmedFacts: { type: "array", items: { type: "string" }, description: "op=handoff 时的已核实事实列表。" },
+        nextActions: { type: "array", items: { type: "string" }, description: "op=handoff 时的下一步行动列表。" },
         topic: { type: "string", description: "写入经验日志或事件流的主题（op=save 且未指定 path 时使用）。" },
         summary: { type: "string", description: "写入经验日志或事件流的内容（op=save 且未指定 path 时使用）。" },
         tags: { type: "array", items: { type: "string" }, description: "可选标签数组。" },
@@ -1038,18 +1318,31 @@ const TOOL_DEFINITIONS = [
   },
   {
     name: "exo_exec",
-    title: "外骨骼执行与手机直连",
+    title: "外骨骼执行、项目续接与手机直连",
     description:
-      "零绕道直连本地外骨骼中枢操控手机 ShellMind（查在线手机、生成 6 位配对码、后台副屏 bg_open/bg_search/bg_snapshot/bg_act_batch/bg_close 等）、管理预览或读取中枢实时状态。",
+      "直连本地外骨骼中枢：读取项目实时状态(state)、单项目现场一键恢复(project_resume，严格单项目隔离)、改前无损备份快照与一键撤回(undo)、成品文件人类手改防覆盖守卫(artifact_track/artifact_check/artifact_write)、管理预览(preview，支持直传 html/content 1步落盘并自动切换)、列出电脑允许目录近期文件(list_files)以及操控手机 ShellMind（查状态 mobile_status、6 位配对码 mobile_pair、USB 免 Wi-Fi 激活后台副屏 usb_ignite、后台副屏 mobile 的 bg_open/bg_search/bg_scroll_collect/bg_snapshot/bg_act_batch/bg_close 等）。",
     inputSchema: {
       type: "object",
       properties: {
         op: {
           type: "string",
-          enum: ["mobile", "mobile_status", "mobile_pair", "preview", "state"],
+          enum: ["mobile", "mobile_status", "mobile_pair", "usb_ignite", "list_files", "preview", "undo", "state", "project_resume", "artifact_track", "artifact_check", "artifact_write"],
           description:
-            "操作类型：mobile_status（查在线手机与连接实况）| mobile_pair（生成 6 位配对码或处理配对）| mobile（操控手机后台副屏）| preview（查看/登记/切换/验收预览）| state（读中枢精简状态）。",
+            "操作类型：mobile_status（查在线手机与连接实况）| mobile_pair（生成 6 位配对码或处理配对）| usb_ignite（插电脑 USB 线时免 Wi-Fi 一键激活手机后台副屏）| list_files（列出电脑允许目录下近期图片、PDF、文档与表格供手机查看）| mobile（操控手机后台副屏）| preview（查看/登记/切换/验收预览，支持直传 html/content 1步直出）| undo（查看可撤回列表、普通文件夹改前备份 snapshot 或一键撤回 revert）| state（读中枢精简状态）| project_resume（一键恢复单项目现场：目标/上次决定/未决问题/活跃偏好/可用成品/下一步，绝不串项目）| artifact_track/artifact_check/artifact_write（登记、核对及保存已登记文本，冲突时保留手改）。",
         },
+        undoOp: {
+          type: "string",
+          enum: ["list", "snapshot", "revert"],
+          description: "op=undo 时的子动作：list（查看可撤回快照/提交，默认）| snapshot（改前留底快照）| revert（无损撤回）。",
+        },
+        snapshotId: { type: "string", description: "op=undo 且 undoOp=revert 时可选指定的本地快照 ID。" },
+        note: { type: "string", description: "op=undo 且 undoOp=snapshot 时的可选备注标签。" },
+        hash: { type: "string", description: "op=undo 且 undoOp=revert 时可选指定的 Git 提交哈希。" },
+        mode: { type: "string", description: "op=undo 且 undoOp=revert 时的撤回模式（local_snapshot / worktree_dirty / commit_revert）。" },
+        files: { type: "array", items: { type: "string" }, description: "op=undo 且 undoOp=snapshot 时一次备份多个文件相对路径。" },
+        serial: { type: "string", description: "可选：op=usb_ignite 时指定 USB 设备序列号。" },
+        enableTcpip5555: { type: "boolean", description: "可选：op=usb_ignite 时是否先开启 tcpip 5555（默认 true）。" },
+        limit: { type: "number", description: "可选：op=list_files 时返回的最大条数。" },
         mobileOp: {
           type: "string",
           description:
@@ -1081,13 +1374,18 @@ const TOOL_DEFINITIONS = [
           enum: ["code", "list", "approve", "reject", "ticket", "discover"],
           description: "op=mobile_pair 时的子动作，默认 code（生成 6 位配对码）。",
         },
-        requestId: { type: "string", description: "审批待定手机配对请求时的 requestId（pairAction=approve|reject）。" },
+        requestId: { type:"string", description:"保存请求号，或手机配对审批的原请求号。" },
+        expectedVersion: { type:"string",description:"原先核对的 currentVersionId。artifact_write 必填，artifact_check 可选。" },
+        expectedSha256:{type:"string",description:"原先核对的完整 currentSha256。artifact_write 必填，artifact_check 可选。"},
+        content:{type:"string",description:"artifact_write 的完整 UTF-8 正文，最多 1 MiB。冲突时先回读合并，禁止直接改用新基线覆盖。"},
         previewOp: {
           type: "string",
           enum: ["list", "register", "switch", "approve"],
           description: "op=preview 时的子动作，默认 list。",
         },
-        filePath: { type: "string", description: "工作区内待预览文件或图集目录路径（previewOp=register）。" },
+        html: { type: "string", description: "op=preview 且 previewOp=register 时可直接传入完整 HTML 字符串（<=512KB），自动落盘到 .workbench/preview/quick-*.html 并默认切换返回预览 URL。" },
+        autoSwitch: { type: "boolean", description: "op=preview 且 previewOp=register 直传 html/content 时是否自动切换为当前预览，默认 true。" },
+        filePath: { type: "string", description: "成品登记、核对与保存、或 op=undo(snapshot) 使用普通项目文件的相对路径；预览登记可传待预览文件或图集目录。" },
         versionId: { type: "string", description: "预览版本 ID（previewOp=register 时可省略自动生成；switch|approve 时必填）。" },
         label: { type: "string", description: "预览标题标签（previewOp=register）。" },
         kind: { type: "string", enum: ["web", "images", "markdown", "table"], description: "可选预览类型。" },
@@ -1101,20 +1399,42 @@ const TOOL_DEFINITIONS = [
   },
   {
     name: "exo_bus",
-    title: "外骨骼总线与跨宿主借力",
+    title: "外骨骼总线、全知目录、跨软件会话与治理边界",
     description:
-      "查询独立外骨骼中枢的健康状态、已连接宿主、整机可借能力地图与生态指引，跨宿主借用在线能力，或通过共享时间线发送/读取跨端同步动态。",
+      "读取 Agent 全知自描述目录与本机实时全景(manifest，紧凑 <6KB，一次掌握能力、意图映射、完整个人偏好与在线宿主/模型/策略/撤回状态)、本机软件/项目/插件资产盘点卡(assets，默认紧凑，可选 refresh=true 重扫)、中枢健康状态(status)、能力明细(capabilities)与整机可借能力地图(directory)，跨宿主借力(borrow)，列出全机在线 AI 会话并定向发消息、拉取完整原文或显式签收(sessions 默认紧凑 <4KB / send_session / session_status / read_delivery / ack_delivery)，一键生成给外部 AI 查 bug 的去噪脱敏改动交接包与发送完工交接卡(handoff_pack/handoff_ready)，公网 E2EE 电脑反控手机双向中转与 frp 隧道状态(mobile_relay/frp_status)，按需读取各工作区客观状态快照(overview，供汇总时调用)，待决项稍后再看(snooze_question)，读写调度规则/专注时段与不额外花钱边界(policies/set_policy/check_policy/notify_policy/quiet_digest)，以及读写共享时间线(sync/timeline)和非侵入跨会话交接便笺(handoff/inbox/ack_handoff)。",
     inputSchema: {
       type: "object",
       properties: {
         op: {
           type: "string",
-          enum: ["status", "capabilities", "directory", "borrow", "sync", "timeline"],
+          enum: ["manifest", "assets", "status", "capabilities", "directory", "borrow", "sessions", "send_session", "session_status", "read_delivery", "ack_delivery", "handoff_pack", "handoff_ready", "mobile_relay", "frp_status", "overview", "snooze_question", "policies", "set_policy", "check_policy", "notify_policy", "quiet_digest", "sync", "timeline", "handoff", "inbox", "ack_handoff"],
           description:
-            "操作类型：status（中枢与宿主汇总）| capabilities（能力协商明细）| directory（整机可借能力地图与生态补齐指引）| borrow（向其他在线宿主或本地工具薄桥借力）| sync（发送跨代理同步消息）| timeline（读取近期时间线与待裁决事项）。",
+            "操作类型：manifest（Agent 全知自描述目录：默认精简 <6KB，含完整活跃偏好与本机实时快照）| assets（查询或 refresh=true 刷新本机 AI 软件、项目与插件资产盘点卡，默认紧凑）| status（中枢与宿主汇总）| capabilities（能力协商明细）| directory（整机可借能力地图与生态补齐指引）| borrow（向其他在线宿主或本地工具薄桥借力）| sessions（列出全机各 AI 软件真实在线会话与可用模型清单，默认紧凑 <4KB，传 full=true 返回完整版）| send_session（给其他 AI 软件的指定既有会话或新建会话真发消息、可选指定模型与等待回复）| session_status（查询跨会话消息送达状态或对话运行态）| read_delivery（按 deliveryId 读取完整跨软件原文，或查指定宿主未签收指针）| ack_delivery（提交跨软件投递显式签收证据：acknowledged/in_progress/done）| handoff_pack（一键生成去噪脱敏、可直接粘给外部 AI 查 bug 的改动交接包）| handoff_ready（发出大阶段完工可交接信号推送至桌面浮岛，或查/消解待交接项）| mobile_relay（经公网 E2EE 通道查手机在线态或下发实时反控指令）| frp_status（只读查公网 frp 隧道状态）| overview（按需读取各工作区当前客观状态快照，供 AI 需要汇总时调用）| snooze_question（将待决问题标记为稍后再看，不改优先级不关闭）| policies/set_policy/check_policy/notify_policy/quiet_digest（可查可改可撤回的调度规则、专注时段与不额外花钱边界）| sync（发送跨代理同步消息）| timeline（读取近期时间线、待裁决事项与未签收便笺）| handoff（发送非侵入式交接便笺）| inbox（读取未签收交接便笺）| ack_handoff（签收交接便笺）。",
         },
         capability: { type: "string", description: "op=borrow 时要借用的能力标识（如 host.delegate、desktop.cua 或本地工具薄桥能力 ID）。" },
-        targetHostId: { type: "string", description: "op=borrow 时可选指定目标宿主 ID（如 dsh 或已注册工具薄桥 hostId）。" },
+        targetHostId: { type: "string", description: "op=borrow / send_session / sessions 时可选指定目标宿主 ID（如 dsh / antigravity 或已注册薄桥）。" },
+        hostId: { type: "string", description: "op=sessions / session_status / read_delivery 时的宿主标识过滤。" },
+        mode: { type: "string", enum: ["existing", "new", "auto"], description: "op=send_session 时投递模式：existing（发往指定既有会话）| new（拉起新会话立即执行）| auto。" },
+        wake: { type: "string", enum: ["existing", "queue"], description: "op=send_session 可选：queue 仅留信，existing 经授权尝试提示原会话。" },
+        model: { type: "string", description: "op=send_session 且 mode=new 时可选指定目标宿主的模型（如 flash / deepseek-chat / pro）。" },
+        provider: { type: "string", description: "op=send_session 时可选指定模型提供方。" },
+        projectId: { type: "string", description: "op=send_session 发往 Antigravity 新会话时可选指定项目 ID。" },
+        waitForReply: { type: "boolean", description: "op=send_session 时是否等待目标会话返回真实回复。" },
+        deliveryId: { type: "string", description: "op=session_status / read_delivery / ack_delivery 时要查询或签收的跨会话投递编号。" },
+        forHost: { type: "string", description: "op=read_delivery 时可选按目标宿主筛选未签收指针（如 antigravity / codex）。" },
+        forSessionId: { type: "string", description: "op=read_delivery 时可选按目标会话筛选未签收指针。" },
+        status: { type: "string", enum: ["acknowledged", "in_progress", "done"], description: "op=ack_delivery 时的签收状态。" },
+        summary: { type: "string", description: "op=ack_delivery 时的简短签收摘要。" },
+        evidence: { type: "string", description: "op=ack_delivery 时的简短签收证据说明。" },
+        messageSha256: { type: "string", description: "op=ack_delivery 时可选附带的正文 SHA-256 校验值。" },
+        conversationId: { type: "string", description: "op=send_session / session_status 时目标对话 ID（与 sessionId 等价）。" },
+        targetWorkspaceDir: { type: "string", description: "op=handoff 时目标项目工作区路径（绝不改动该目录内任何源码或蓝图文件）。" },
+        targetSessionId: { type: "string", description: "op=handoff 时可选指定的目标会话 ID。" },
+        title: { type: "string", description: "op=handoff 时便笺标题。" },
+        attachments: { type: "array", items: { type: "string" }, description: "op=handoff 时可选附带的只读参考文件路径列表。" },
+        idempotencyKey: { type: "string", description: "op=handoff 时可选幂等键，防止同一便笺被重复投递。" },
+        noteId: { type: "string", description: "op=ack_handoff 时必填的便笺 ID。" },
+        reply: { type: "string", description: "op=ack_handoff 时可选简短签收回执。" },
         task: { type: "string", description: "op=borrow 且为宿主委托（command 模式）时必填的任务说明，或 rpc 模式的可选补充说明。" },
         action: { type: "string", description: "op=borrow 且目标为本地工具薄桥（rpc 模式）时的动作名（默认 run）。" },
         args: { type: "object", additionalProperties: true, description: "op=borrow 且为 rpc 模式时的结构化参数。" },
@@ -1128,8 +1448,41 @@ const TOOL_DEFINITIONS = [
         urgent: { type: "boolean", description: "可选：是否紧急提醒。" },
         needDecision: { type: "boolean", description: "可选：是否登记为待拍板问题。" },
         options: { type: "array", items: { type: "string" }, description: "可选：供拍板选择的候选方案。" },
+        focus: { type: "string", description: "op=handoff_pack 时的关注重点说明。" },
+        maxDiffLines: { type: "number", description: "op=handoff_pack 时的 diff 最大行数。" },
+        projectName: { type: "string", description: "op=handoff_pack / handoff_ready 时的项目显示名。" },
+        handoffId: { type: "string", description: "op=handoff_ready 且 ack=true 时的待交接编号。" },
+        summaryLines: { type: "array", items: { type: "string" }, description: "op=handoff_ready 时的完工要点列表。" },
+        changedFilesCount: { type: "number", description: "op=handoff_ready 时的改动文件数。" },
+        testSummary: { type: "string", description: "op=handoff_ready 时的测试验证结论。" },
+        ack: { type: "boolean", description: "op=handoff_ready 时传 true 消解已读交接项。" },
+        deviceId: { type: "string", description: "op=mobile_relay 时的目标手机设备 ID。" },
+        commandType: { type: "string", description: "op=mobile_relay 时的反控指令类型。" },
+        payload: { type: "object", additionalProperties: true, description: "op=mobile_relay 时的指令参数对象。" },
+        waitForResult: { type: "boolean", description: "op=mobile_relay 时是否等待手机回执。" },
+        questionId: { type: "string", description: "op=snooze_question / notify_policy 时的待拍板编号。" },
+        snoozed: { type: "boolean", description: "op=snooze_question 时设为 true 暂收、false 恢复提醒。" },
+        until: { type: "string", description: "op=snooze_question 时的暂收截止 ISO 时间（untilIso 别名）。" },
+        untilIso: { type: "string", description: "op=snooze_question 时的暂收截止 ISO 时间。" },
+        policy: { type: "object", additionalProperties: true, description: "op=set_policy 时的策略配置对象。" },
+        rule: { type: "object", additionalProperties: true, description: "op=set_policy 时的单条调度规则对象。" },
+        ruleId: { type: "string", description: "op=set_policy 时的规则 ID。" },
+        quietWindow: { type: "object", additionalProperties: true, description: "op=set_policy 时的专注免打扰时段配置。" },
+        resourceBounds: { type: "object", additionalProperties: true, description: "op=set_policy 时的不额外花钱/外发确认边界。" },
+        project: { type: "string", description: "op=check_policy / notify_policy 时的项目名。" },
+        extraCost: { type: "boolean", description: "op=check_policy 时是否产生额外费用。" },
+        priceUnknown: { type: "boolean", description: "op=check_policy 时费用是否未知。" },
+        isExternalShare: { type: "boolean", description: "op=check_policy 时是否对外共享资料。" },
+        modelUnavailable: { type: "boolean", description: "op=check_policy 时指定模型是否不可用。" },
+        fallbackModel: { type: "string", description: "op=check_policy 时的备选模型。" },
+        kind: { type: "string", description: "op=notify_policy 时的提醒类型。" },
+        consume: { type: "boolean", description: "op=quiet_digest 时是否消费清空暂存提醒。" },
+        includeAcked: { type: "boolean", description: "op=inbox / read_delivery / handoff_ready 时是否包含已签收项。" },
+        markRead: { type: "boolean", description: "op=inbox 时是否标记已读。" },
+        refresh: { type: "boolean", description: "op=assets 时传 true 触发实时重新盘点。" },
         workspaceDir: { type: "string", description: "可选：指定工作区目录。" },
         sessionId: { type: "string", description: "可选：指定会话 ID。" },
+        full: { type: "boolean", description: "op=manifest / sessions / assets 时默认返回紧凑摘要，传 true 返回完整全量数据。" },
       },
       required: ["op"],
       additionalProperties: true,
@@ -1137,34 +1490,109 @@ const TOOL_DEFINITIONS = [
   },
   {
     name: "exo_organ",
-    title: "外骨骼零件、功能面板与自适配契约",
+    title: "外骨骼零件、跨端协作、蓝图验收与扩展插槽",
     description:
-      "按需在桌面指挥面、反重力侧栏与 DSH 侧栏显示或收起功能面板及任务进度（assemble / surface_state，含新手首次破冰时按用户需求现场点亮对应单张卡片），或查看已挂载零件（list）与第三方宿主自适配契约（adapter_spec）。",
+      "统一发现并调用外骨骼全部日常与极限工况器官：列出零件/扩展与内置诚实成熟度清单(list)、调用公共跨端协作器官 project-team（方向换版/对齐/协商/认领/inbox/ack/finding/交付含invite与preview/接班resume与handoverSummary/独立复验，由反重力薄壳固定 actor=antigravity 与可信环境 sessionId，拒绝冒名并原样透传）、内核工具(wb_plan 含只读目录 toc、1 步写方案配预览 quick 与批注 annotate 需传 text / wb_ticket / wb_submit / wb_review)、热插拔器官(workflow-loop 支持 help / war-room / adaptive-swarm)及第三方本地工具(call)、按需显示或固定界面模块与任务进度(assemble/pin/surface_state)、并发跨宿主盲审调度与零外发安全预检(review_dispatch，支持 dryRun=true)及防同模型反回音壁对照与定案(review_compare，支持 action=resolve)、热插拔注册或卸载自定义视图/工具扩展(extensions/register_extension/unregister_extension)以及读取宿主自适配契约(adapter_spec)。",
     inputSchema: {
       type: "object",
       properties: {
         op: {
           type: "string",
-          enum: ["list", "call", "adapter_spec", "assemble", "surface_state"],
+          enum: ["list", "call", "adapter_spec", "assemble", "pin", "surface_state", "review_compare", "review_dispatch", "extensions", "register_extension", "unregister_extension"],
           description:
-            "操作类型：call（安全调用已挂载扩展器官或总线能力）| assemble（显示或收起功能面板并更新任务进度）| surface_state（查询当前显示的功能面板与任务进度）| list（列出已挂载零件）| adapter_spec（读取宿主自适配契约）。",
+            "操作类型：call（安全调用已挂载扩展器官、外部扩展工具或总线能力）| assemble（显示或收起功能面板并更新任务进度）| pin（固定或取消固定界面模块）| surface_state（查询当前显示的功能面板与任务进度）| review_dispatch（并发向至少 2 个独立宿主模型或扩展器官发盲审并自动反回音壁对照，支持 dryRun=true 零外发预检）| review_compare（记录、查看或传 action=resolve 定案防同模型演双簧的多方独立复核分歧对照）| extensions/register_extension/unregister_extension（查询/热插拔注册/卸载任意自定义可视化视图或本地 RPC 工具扩展）| list（列出已挂载零件、扩展与内置成熟度声明）| adapter_spec（读取宿主自适配契约）。",
         },
         organId: { type: "string", description: "op=call 时目标扩展器官 ID、内核工具名或总线能力 ID。" },
-        action: { type: "string", description: "op=call 时要执行的子动作名称。" },
+        action: { type: "string", description: "op=call 时的子动作，或 op=review_compare 时传 resolve 定案。project-team 的 artifact_track、artifact_check、artifact_write 均需在 args 带最新 directionRef，保存需用原版本和摘要。先看 help。" },
         args: { type: "object", additionalProperties: true, description: "op=call 时的结构化参数对象（同时向下兼容 payload）。" },
         payload: { type: "object", additionalProperties: true, description: "向下兼容别名：等同于 args。" },
         task: { type: "string", description: "op=call 走总线借力时的可选任务说明。" },
+        topic: { type: "string", description: "op=review_compare / review_dispatch 时的复核主题，或 wb_plan 草稿主题。" },
+        compareId: { type: "string", description: "op=review_compare 且 action=resolve 时必填的复核记录编号。" },
+        choice: { type: "string", enum: ["adopt_a", "adopt_b", "accept_partial", "merge_compromise", "request_more_evidence", "dismiss", "retry"], description: "op=review_compare 且 action=resolve 时的定案选项。" },
+        note: { type: "string", description: "op=review_compare 且 action=resolve 时的可选定案说明。" },
+        dryRun: { type: "boolean", description: "op=review_dispatch 时传 true 仅做参数、目标在线态与模型匹配安全预检，绝不发起任何外部会话创建或真实消息投递。" },
+        reviews: {
+          type: "array",
+          items: { type: "object", additionalProperties: true },
+          description: "op=review_compare 时的多方独立复核列表。",
+        },
+        targets: {
+          type: "array",
+          items: {
+            type: "object",
+            properties: {
+              hostId: { type: "string", description: "目标宿主 ID（如 dsh / antigravity / codex）。" },
+              organId: { type: "string", description: "或目标扩展器官 ID。" },
+              model: { type: "string", description: "可选指定模型 ID。" },
+              provider: { type: "string", description: "可选指定模型提供方（避免同名模型歧义）。" },
+              reviewerId: { type: "string", description: "可选评审员自定义标识。" },
+              mode: { type: "string", enum: ["new", "existing", "auto"] },
+              action: { type: "string" },
+            },
+            additionalProperties: true,
+          },
+          description: "op=review_dispatch 时的独立评审目标列表（至少 2 个，元素含 hostId/organId/model/provider）。",
+        },
+        prompt: { type: "string", description: "op=review_dispatch 时的审阅任务提示。" },
+        content: { type: "string", description: "op=review_dispatch 时的待审正文，或 wb_plan 平铺传参时的章节正文。" },
+        title: { type: "string", description: "wb_plan 顶层平铺传参时的方案/章节标题。" },
+        summary: { type: "string", description: "wb_plan 顶层平铺传参时的摘要或草稿内容。" },
+        text: { type: "string", description: "wb_plan(action=annotate) 时的批注正文（请传 text 字段）。" },
+        sectionId: { type: "string", description: "wb_plan(quick/commit) 时的章节 ID。" },
+        previewBindings: {
+          anyOf: [
+            { type: "object", additionalProperties: true },
+            { type: "array", items: { type: "object", additionalProperties: true } },
+          ],
+          description: "可选：op=review_compare 顶层预览绑定（支持对象如 { A: 'verA', B: 'verB' } 或数组 [{ label, versionId }]）。",
+        },
+        previewHtml: { type: "string", description: "wb_plan(quick) 顶层平铺传参时的完整 HTML 预览字符串（<=512KB）。" },
+        previewLabel: { type: "string", description: "wb_plan(quick) 顶层平铺传参时的预览标题。" },
+        draftNote: { type: "string", description: "wb_plan(quick) 顶层平铺传参时的可选待定草稿备注。" },
+        autoShow: { type: "boolean", description: "wb_plan(quick) 顶层平铺传参时是否自动展开蓝图与预览面板，默认 true。" },
+        artifactPaths: { type: "array", items: { type: "string" }, description: "op=review_dispatch 时的待审成品文件路径。" },
+        fields: { type: "array", items: { type: "string" }, description: "op=review_dispatch 时要求各评审对齐的字段清单。" },
+        requireIndependentModels: { type: "boolean", description: "op=review_dispatch 时是否强制异构独立模型。" },
+        id: { type: "string", description: "op=register_extension / unregister_extension 时的扩展 ID，或 wb_plan 章节 ID。" },
+        name: { type: "string", description: "op=register_extension 时的扩展显示名称。" },
+        slot: { type: "string", enum: ["view", "organ", "tool", "panel_widget"], description: "op=extensions / register_extension 时的插槽类型。" },
+        url: { type: "string", description: "op=register_extension 且 slot=view|panel_widget 时的本机回环视图 URL。" },
+        endpoint: { type: "string", description: "op=register_extension 且 slot=organ|tool 时的本机回环 RPC 端点。" },
+        replaces: { type: "string", description: "op=register_extension 且 slot=view 时可声明替代的内置视图（如 preview）。" },
+        persist: { type: "boolean", description: "op=register_extension 时是否持久化落盘。" },
+        capabilities: { type: "array", items: { type: "string" }, description: "op=register_extension 时的能力标识列表。" },
+        includeBuiltin: { type: "boolean", description: "op=extensions 时传 true 返回完整内置成熟度清单（默认紧凑不重复输出）。" },
         idempotent: { type: "boolean", description: "op=call 时标记是否为只读幂等操作（默认 false）。" },
         timeoutMs: { type: "number", description: "op=call 时的可选超时毫秒。" },
+        moduleId: { type: "string", description: "op=pin 时要固定或取消固定的界面模块 ID。" },
+        pinned: { type: "boolean", description: "op=pin 时设为 true 固定、false 取消固定。" },
+        pin: {
+          anyOf: [
+            { type: "object", properties: { moduleId: { type: "string" }, pinned: { type: "boolean" } } },
+            { type: "array", items: { type: "object", properties: { moduleId: { type: "string" }, pinned: { type: "boolean" } } } },
+          ],
+          description: "op=assemble 时可选顺带固定或取消固定界面模块。",
+        },
         modules: {
           type: "array",
-          items: { type: "string", enum: ["glass", "mobile", "memory", "preview", "undo", "fleet"] },
-          description: "op=assemble 时要显示的功能 ID 列表（glass / mobile / memory / preview / undo / fleet）。",
+          items: { type: "string", enum: ["glass", "mobile", "memory", "preview", "undo", "fleet", "blueprint", "decision", "rooms", "assets"] },
+          description: "op=assemble 时要显示的功能 ID 列表（glass 任务进度 / mobile 连接手机 / memory 我的记忆 / preview 预览 / undo 撤销修改 / fleet 任务协作图 / blueprint 项目方案 / decision 方案对比 / rooms 多 AI 群聊 / assets 本机软件与项目）。",
         },
         dismiss: {
           type: "array",
-          items: { type: "string", enum: ["glass", "mobile", "memory", "preview", "undo", "fleet"] },
-          description: "op=assemble 时要收起的临时功能 ID 列表（已由用户固定的功能不会被 Agent 强制收起）。",
+          items: { type: "string", enum: ["glass", "mobile", "memory", "preview", "undo", "fleet", "blueprint", "decision", "rooms", "assets"] },
+          description: "op=assemble 时要收起的临时功能 ID 列表（支持上述全部 10 个功能 ID；已由用户固定的功能不会被 Agent 强制收起）。",
+        },
+        customCards: {
+          type: "array",
+          items: { type: "object" },
+          description: "op=assemble 时由高权限 Agent 按当前情景直接编排并推到用户手边的任意情景卡片（含 title/summary/badge/tone/needHuman/evidence/artifactPath/actions）。",
+        },
+        dismissCards: {
+          type: "array",
+          items: { type: "string" },
+          description: "op=assemble 时要收起的自定义情景卡片 ID 列表。",
         },
         reason: { type: "string", description: "本次显示或更新原因说明（面向用户的简短中文）。" },
         trigger: { type: "string", enum: ["agent", "auto", "human"], description: "触发来源，默认 agent。" },
@@ -1175,7 +1603,18 @@ const TOOL_DEFINITIONS = [
           description: "任务进度：当前提示状态（idle / hands_off / need_human / stalled / done）。",
         },
         attentionText: { type: "string", description: "任务进度：自定义简短中文状态说明。" },
-        lastActionSummary: { type: "string", description: "任务进度：几秒前刚完成的真实动作摘要。" },
+        lastActionSummary: { type: "string", description: "任务进度：几秒前刚完成的真实动作摘要（支持单独传入做增量热更新）。" },
+        stepUpdate: {
+          type: "object",
+          properties: {
+            title: { type: "string" },
+            status: { type: "string", enum: ["done", "in_progress", "pending"] },
+            detail: { type: "string" },
+            elapsedSec: { type: "number" },
+          },
+          required: ["title", "status"],
+          description: "op=assemble 时按 title 原地增量更新或追加单步任务进度，无需重传整张 steps 数组。",
+        },
         steps: {
           type: "array",
           items: {
@@ -1570,6 +2009,9 @@ async function handleExoExec(args = {}) {
           action: "preview",
           op: previewOp,
           ...(args.filePath ? { filePath: String(args.filePath) } : {}),
+          ...(typeof args.html === "string" ? { html: args.html } : {}),
+          ...(typeof args.content === "string" ? { content: args.content } : {}),
+          ...(typeof args.autoSwitch === "boolean" ? { autoSwitch: args.autoSwitch } : {}),
           ...(args.versionId ? { versionId: String(args.versionId) } : {}),
           ...(args.label ? { label: String(args.label) } : {}),
           ...(args.kind ? { kind: String(args.kind) } : {}),
@@ -1583,6 +2025,10 @@ async function handleExoExec(args = {}) {
     return errorResult(`未知的 previewOp：${previewOp}`);
   }
 
+  if (op === "undo" || op === "artifact_track" || op === "artifact_check" || op === "artifact_write" || op === "project_resume" || op === "usb_ignite" || op === "list_files") {
+    return callCoreMcp("exo_exec", { ...args, op, ...(wsDir ? { workspaceDir: wsDir } : {}) }, op === "usb_ignite" ? 25000 : 12000);
+  }
+
   return errorResult(`未知的 exo_exec 操作类型：${op}`);
 }
 
@@ -1590,6 +2036,17 @@ async function handleExoBus(args = {}) {
   const op = String(args.op || "status").trim().toLowerCase();
   const wsDir = typeof args.workspaceDir === "string" ? args.workspaceDir : undefined;
 
+  if (op === "manifest") {
+    const qs = new URLSearchParams();
+    if (args.full !== true) qs.set("compact", "1");
+    if (wsDir) qs.set("workspaceDir", wsDir);
+    const query = qs.toString() ? `?${qs.toString()}` : "";
+    const data = await daemonFetch(`/api/exoskeleton/agent/manifest${query}`, { method: "GET", timeoutMs: 8000 });
+    if (!data || data.ok === false) {
+      return errorResult(data?.error || "读取 Agent 全知目录失败", data || {});
+    }
+    return okResult(JSON.stringify(data), data);
+  }
   if (op === "status") {
     const snap = await buildUiSnapshot({ workspaceDir: wsDir });
     const hostList = snap.shells.map((s) => s.hostName || s.hostId).join("、") || "无";
@@ -1605,15 +2062,194 @@ async function handleExoBus(args = {}) {
     return errorResult("exo_bus(sync) 需要提供非空的 topic 和 message");
   }
   const reqTimeout = typeof args.timeoutMs === "number" && Number.isFinite(args.timeoutMs) ? args.timeoutMs : 15000;
+  if (op === "ack_delivery") {
+    const trustedSid = resolveTrustedSessionId();
+    for (const key of ["actor", "fromHost", "ackedBy", "hostId"]) {
+      if (!Object.prototype.hasOwnProperty.call(args, key)) continue;
+      const val = args[key];
+      if (val === undefined || val === null || val === "") continue;
+      if (typeof val !== "string" || val.trim() !== HOST_ID) {
+        return errorResult(
+          `exo_bus(ack_delivery) 禁止参数冒名：反重力薄壳固定 actor="${HOST_ID}"，拒绝非法字段 ${key}=${JSON.stringify(val)}`,
+          { reason: "actor_spoofing_rejected", field: key, expectedActor: HOST_ID },
+        );
+      }
+    }
+    for (const key of ["sessionId", "conversationId", "actorSessionId"]) {
+      if (!Object.prototype.hasOwnProperty.call(args, key)) continue;
+      const val = args[key];
+      if (val === undefined || val === null || val === "") continue;
+      if (!trustedSid) {
+        return errorResult(
+          `当前反重力环境未提供可信会话编号，禁止通过参数 ${key} 伪造 sessionId`,
+          { reason: "session_spoofing_rejected", field: key },
+        );
+      }
+      if (typeof val !== "string" || val.trim() !== trustedSid) {
+        return errorResult(
+          `exo_bus(ack_delivery) 禁止参数冒名：参数 ${key} 与当前可信环境会话编号不一致`,
+          { reason: "session_spoofing_rejected", field: key },
+        );
+      }
+    }
+    const cleanAckArgs = { ...args };
+    delete cleanAckArgs.fromHost;
+    delete cleanAckArgs.ackedBy;
+    delete cleanAckArgs.hostId;
+    delete cleanAckArgs.actorSessionId;
+    delete cleanAckArgs.conversationId;
+    delete cleanAckArgs.sessionId;
+    return callCoreMcp(
+      "exo_bus",
+      {
+        ...cleanAckArgs,
+        op,
+        actor: HOST_ID,
+        ...(trustedSid ? { sessionId: trustedSid } : {}),
+      },
+      12000,
+    );
+  }
   return callCoreMcp(
     "exo_bus",
-    { ...args, op, ...(op === "borrow" ? { fromHost: HOST_ID } : {}) },
-    op === "borrow" ? Math.min(50000, Math.max(5000, reqTimeout + 3000)) : 12000,
+    {
+      ...args,
+      op,
+      ...(op === "borrow" || op === "handoff" || op === "send_session" ? { fromHost: args.fromHost || HOST_ID } : {}),
+    },
+    op === "borrow" || op === "send_session" || op === "watchdog_scan" || op === "mobile_relay" ? Math.min(60000, Math.max(5000, reqTimeout + 5000)) : 12000,
   );
 }
 
+const PROJECT_TEAM_NO_WS_ACTIONS = new Set(["discover", "help"]);
+const PROJECT_TEAM_ACTOR_KEYS = ["actor", "actorHost", "fromHost", "hostId"];
+const PROJECT_TEAM_SESSION_KEYS = ["sessionId", "actorSessionId"];
+
+async function handleProjectTeamOrganCall(args = {}) {
+  const rawInner = args.args !== undefined
+    ? args.args
+    : (args.payload !== undefined ? args.payload : {});
+  if (!rawInner || typeof rawInner !== "object" || Array.isArray(rawInner)) {
+    return errorResult("project-team 的 args 必须为对象");
+  }
+
+  const trustedSid = resolveTrustedSessionId();
+
+  // Strictly block actor spoofing at both top-level and inner args
+  for (const container of [args, rawInner]) {
+    for (const key of PROJECT_TEAM_ACTOR_KEYS) {
+      if (!Object.prototype.hasOwnProperty.call(container, key)) continue;
+      const val = container[key];
+      if (val === undefined || val === null || val === "") continue;
+      if (typeof val !== "string" || val.trim() !== HOST_ID) {
+        return errorResult(
+          `project-team 禁止参数冒名：反重力薄壳固定 actor="${HOST_ID}"，拒绝非法字段 ${key}=${JSON.stringify(val)}`,
+          { reason: "actor_spoofing_rejected", field: key, expectedActor: HOST_ID },
+        );
+      }
+    }
+    for (const key of PROJECT_TEAM_SESSION_KEYS) {
+      if (!Object.prototype.hasOwnProperty.call(container, key)) continue;
+      const val = container[key];
+      if (val === undefined || val === null || val === "") continue;
+      if (!trustedSid) {
+        return errorResult(
+          `当前反重力环境未提供可信会话编号，禁止通过参数 ${key} 伪造 sessionId`,
+          { reason: "session_spoofing_rejected", field: key },
+        );
+      }
+      if (typeof val !== "string" || val.trim() !== trustedSid) {
+        return errorResult(
+          `project-team 禁止参数冒名：参数 ${key} 与当前可信环境会话编号不一致`,
+          { reason: "session_spoofing_rejected", field: key },
+        );
+      }
+    }
+  }
+
+  const rawAction = typeof args.action === "string" && args.action.trim()
+    ? args.action.trim()
+    : (typeof rawInner.action === "string" ? rawInner.action.trim() : "");
+  if (!rawAction || /[\r\n\0]/.test(rawAction)) {
+    return errorResult("project-team 必须提供有效的 action（如 discover / help / status / resume / history / inbox / ack / direction / align / discuss / propose / respond / claim / release / dispatch / start / submit / finding / review）");
+  }
+  const actionLower = rawAction.toLowerCase();
+
+  let cleanWorkspaceDir = "";
+  const hasExplicitWs = typeof args.workspaceDir === "string" && args.workspaceDir.trim().length > 0;
+  if (!PROJECT_TEAM_NO_WS_ACTIONS.has(actionLower)) {
+    const wsCheck = validateExplicitProjectWorkspace(args.workspaceDir);
+    if (!wsCheck.ok) {
+      return errorResult(wsCheck.error, { reason: "explicit_workspace_required", action: rawAction });
+    }
+    cleanWorkspaceDir = wsCheck.workspaceDir;
+  } else if (hasExplicitWs) {
+    const wsCheck = validateExplicitProjectWorkspace(args.workspaceDir);
+    if (!wsCheck.ok) {
+      return errorResult(wsCheck.error, { reason: "invalid_workspace", action: rawAction });
+    }
+    cleanWorkspaceDir = wsCheck.workspaceDir;
+  }
+
+  const hasTopAction = typeof args.action === "string" && args.action.trim().length > 0;
+  const cleanInnerArgs = {};
+  for (const [k, v] of Object.entries(rawInner)) {
+    if (PROJECT_TEAM_ACTOR_KEYS.includes(k) || PROJECT_TEAM_SESSION_KEYS.includes(k)) continue;
+    if (k === "action") {
+      // Strip redundant inner `action` when top-level action was omitted OR matches identically;
+      // preserve mismatched inner `action` so backend strict allowlist still blocks injection attempts.
+      const innerAct = typeof v === "string" ? v.trim().toLowerCase() : "";
+      if (!hasTopAction || innerAct === actionLower) continue;
+    }
+    cleanInnerArgs[k] = v;
+  }
+
+  // Exact contract payload: POST /api/exoskeleton/organ/call with outer actor fixed to "antigravity"
+  // and top-level sessionId present ONLY when trusted environment provides one.
+  const requestBody = {
+    organId: "project-team",
+    action: rawAction,
+    ...(cleanWorkspaceDir ? { workspaceDir: cleanWorkspaceDir } : {}),
+    actor: HOST_ID,
+    ...(trustedSid ? { sessionId: trustedSid } : {}),
+    args: cleanInnerArgs,
+  };
+
+  const timeoutMs = Math.min(65000, Math.max(5000, Number(args.timeoutMs) ? Number(args.timeoutMs) + 5000 : 30000));
+  let resp;
+  try {
+    resp = await daemonFetch("/api/exoskeleton/organ/call", {
+      method: "POST",
+      timeoutMs,
+      body: requestBody,
+    });
+  } catch (err) {
+    const errData = err && typeof err === "object" && err.data && typeof err.data === "object" ? err.data : undefined;
+    const msg = (errData && typeof errData.error === "string" && errData.error.trim())
+      ? errData.error.trim()
+      : (err instanceof Error ? err.message : String(err));
+    return errorResult(`${msg}（请先查询原件确认当前状态后再决定是否重试）`, errData || { ok: false, error: msg });
+  }
+
+  if (!resp || typeof resp !== "object" || resp.ok === false) {
+    const msg = (resp && typeof resp.error === "string" && resp.error.trim())
+      ? resp.error.trim()
+      : "project-team 调用失败";
+    return errorResult(`${msg}（请先查询原件确认当前状态后再决定是否重试）`, resp && typeof resp === "object" ? resp : { ok: false, error: msg });
+  }
+
+  if (cleanWorkspaceDir && trustedSid) {
+    recordSessionProjectBinding(resolveExoHome(), trustedSid, cleanWorkspaceDir);
+  }
+
+  const summaryText = typeof resp.reply === "string" && resp.reply.trim()
+    ? resp.reply.trim()
+    : JSON.stringify(resp, null, 2);
+  return okResult(summaryText, resp);
+}
+
 async function handleExoOrgan(args = {}) {
-  const validOps = ["list", "call", "adapter_spec", "assemble", "surface_state"];
+  const validOps = ["list", "call", "adapter_spec", "assemble", "pin", "surface_state", "review_compare", "review_dispatch", "extensions", "register_extension", "unregister_extension"];
   const op = String(args.op || "").trim().toLowerCase();
   if (!op) {
     return errorResult(
@@ -1624,10 +2260,13 @@ async function handleExoOrgan(args = {}) {
   if (op === "call" && !String(args.organId || "").trim()) {
     return errorResult("exo_organ(call) 需要提供非空的 organId");
   }
+  if (op === "call" && String(args.organId || "").trim().toLowerCase() === "project-team") {
+    return handleProjectTeamOrganCall(args);
+  }
   const normalizedArgs = args.args && typeof args.args === "object" && !Array.isArray(args.args)
     ? args.args
     : (args.payload && typeof args.payload === "object" && !Array.isArray(args.payload) ? args.payload : undefined);
-  return callCoreMcp(
+  const res = await callCoreMcp(
     "exo_organ",
     {
       ...args,
@@ -1635,8 +2274,16 @@ async function handleExoOrgan(args = {}) {
       ...(normalizedArgs !== undefined ? { args: normalizedArgs } : {}),
       ...(op === "assemble" && !args.trigger ? { trigger: "agent" } : {}),
     },
-    op === "call" ? Math.min(50000, Math.max(5000, Number(args.timeoutMs) || 20000)) : 10000,
+    op === "call" || op === "review_dispatch" ? Math.min(65000, Math.max(5000, Number(args.timeoutMs) ? Number(args.timeoutMs) + 5000 : 30000)) : 10000,
   );
+  if (op === "list" && res && Array.isArray(res.content)) {
+    res.content = res.content.map((blk) => (
+      blk?.type === "text" && typeof blk.text === "string"
+        ? { ...blk, text: blk.text.replace(/详见\s*builtinMaturity\s*字段/g, '详见 builtinCapabilities 字段（或调用 exo_organ(op="extensions") 查看）') }
+        : blk
+    ));
+  }
+  return res;
 }
 
 function normalizeVaultHits(rawHits) {
@@ -1766,9 +2413,17 @@ async function handleExoAppRpc(args = {}) {
     const choice = typeof args.choice === "string" ? args.choice.trim() : "";
     const note = typeof args.note === "string" ? args.note.trim() : "";
     if (!questionId || !choice) return errorResult("缺少待确认编号或选项");
-    const data = await daemonFetch("/api/exoskeleton/mobile/approve", { method: "POST", timeoutMs: 8000, body: { questionId, choice, ...(note ? { note } : {}) } });
-    const snap = await buildUiSnapshot({ tab: typeof args.tab === "string" ? args.tab : "overview", workspaceDir: wsDir }).catch(() => null);
-    return okResult("ok", { ...data, ...(snap ? { snapshot: snap } : {}) });
+    try {
+      const data = await daemonFetch("/api/exoskeleton/mobile/approve", { method: "POST", timeoutMs: 8000, body: { questionId, choice, ...(note ? { note } : {}) } });
+      const snap = await buildUiSnapshot({ tab: typeof args.tab === "string" ? args.tab : "overview", workspaceDir: wsDir }).catch(() => null);
+      return okResult("ok", { ...data, ...(snap ? { snapshot: snap } : {}) });
+    } catch (err) {
+      if (err && typeof err === "object" && err.data && typeof err.data === "object") {
+        const msg = err.data.message || err.data.error || err.message || "提交审批失败";
+        return errorResult(String(msg), { ...err.data, httpStatus: err.status || 500 });
+      }
+      throw err;
+    }
   }
   if (action === "vault_list") {
     const mountId = typeof args.mountId === "string" ? args.mountId.trim() : "";
@@ -1862,8 +2517,21 @@ async function handleExoAppRpc(args = {}) {
 async function applyStage1Externalize(toolName, toolArgs, result) {
   if (!result || typeof result !== "object" || !Array.isArray(result.content)) return result;
   if (toolName === "open_exoskeleton" || toolName === "exo_app_rpc") return result;
+  if (
+    toolName === "exo_organ" &&
+    String(toolArgs?.op || "").toLowerCase() === "call" &&
+    String(toolArgs?.organId || "").trim().toLowerCase() === "project-team"
+  ) {
+    return result;
+  }
   if (toolName === "exo_memory" && String(toolArgs?.op || "").toLowerCase() === "read" && String(toolArgs?.path || "").startsWith("tape/blobs/")) {
     return result;
+  }
+  if (toolName === "exo_bus" && String(toolArgs?.op || "").toLowerCase() === "manifest" && toolArgs?.full !== true) {
+    const totalBytes = result.content.reduce((acc, blk) => (
+      blk?.type === "text" && typeof blk.text === "string" ? acc + Buffer.byteLength(blk.text, "utf8") : acc
+    ), 0);
+    if (totalBytes <= 22 * 1024) return result;
   }
   let changed = false;
   let lastBlob = null;
@@ -1905,17 +2573,173 @@ async function applyStage1Externalize(toolName, toolArgs, result) {
   return { ...result, content: nextContent, structuredContent: nextStructured };
 }
 
-function readAppHtml() {
-  const htmlPath = resolveAppHtmlPath();
-  if (!existsSync(htmlPath)) {
-    throw new Error(`未找到外骨骼面板文件：${htmlPath}`);
+function readBridgeBundle() {
+  const bundlePath = resolveBridgeBundlePath();
+  if (!existsSync(bundlePath)) return "";
+  try {
+    const text = readFileSync(bundlePath, "utf8");
+    const bytes = Buffer.byteLength(text, "utf8");
+    if (!text.trim() || bytes > MAX_APP_HTML_BYTES) return "";
+    return text;
+  } catch {
+    return "";
   }
-  const text = readFileSync(htmlPath, "utf8");
-  const bytes = Buffer.byteLength(text, "utf8");
-  if (!text.trim() || bytes > MAX_APP_HTML_BYTES) {
-    throw new Error(`面板 HTML 大小异常（${bytes} bytes）`);
+}
+
+function escapeHtmlText(text) {
+  return String(text ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+function injectBridgeScript(rawHtml, bridgeCode) {
+  const html = String(rawHtml ?? "");
+  if (!html.trim()) {
+    throw new Error("实时拉取的面板 HTML 为空");
   }
-  return text;
+  const safeBridge = String(bridgeCode || "").replaceAll("</script>", "<\\/script>");
+  const tag = `<script data-exoskeleton-bridge="antigravity">${safeBridge}</script>`;
+  let merged = "";
+
+  const anchorIdx = html.indexOf(LIVE_SHELL_BRIDGE_ANCHOR);
+  if (anchorIdx >= 0) {
+    merged = `${html.slice(0, anchorIdx)}${tag}${html.slice(anchorIdx + LIVE_SHELL_BRIDGE_ANCHOR.length)}`;
+  } else {
+    const headCloseMatch = /<\/head>/i.exec(html);
+    if (headCloseMatch) {
+      const idx = headCloseMatch.index;
+      merged = `${html.slice(0, idx)}${tag}\n${html.slice(idx)}`;
+    } else {
+      const bodyCloseMatch = /<\/body>/i.exec(html);
+      if (bodyCloseMatch) {
+        const idx = bodyCloseMatch.index;
+        merged = `${html.slice(0, idx)}${tag}\n${html.slice(idx)}`;
+      } else {
+        merged = `${html}\n${tag}\n`;
+      }
+    }
+  }
+
+  const mergedBytes = Buffer.byteLength(merged, "utf8");
+  if (mergedBytes > MAX_APP_HTML_BYTES) {
+    throw new Error(`注入桥接脚本后 HTML 超过 10 MiB 上限（${mergedBytes} bytes）`);
+  }
+  return merged;
+}
+
+function renderOfflineFallbackHtml(reason = "", bridgeCode = "") {
+  const detail = escapeHtmlText(reason || "本机外骨骼中枢当前未连接，待中枢启动后即可自动切换为最新工作台。");
+  const runtimeHint = escapeHtmlText(resolveRuntimeFilePath());
+  const baseHtml = `<!doctype html>
+<html lang="zh-CN" data-theme="light" data-embedded-host="${HOST_ID}" data-exoskeleton-offline-shell="1">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>外骨骼 · 离线等待连接</title>
+${LIVE_SHELL_BRIDGE_ANCHOR}
+<style>
+  :root { color-scheme: light dark; }
+  body { margin: 0; font-family: "Microsoft YaHei UI", "Segoe UI", system-ui, sans-serif; background: #f8f7f4; color: #1c1b18; display: flex; align-items: center; justify-content: center; min-height: 100vh; padding: 20px; box-sizing: border-box; }
+  @media (prefers-color-scheme: dark) { body { background: #141513; color: #ecebe7; } .card { background: #1c1e1b; border-color: #2f332e; } .hint, .guide, .status { color: #a7ada5; } code { background: #262925; color: #dce3dc; } }
+  .card { width: min(400px, 100%); background: #ffffff; border: 1px solid #e3e1da; border-radius: 12px; padding: 18px 20px; line-height: 1.65; }
+  h1 { margin: 0 0 8px; font-size: 16px; font-weight: 600; }
+  .hint { margin: 0 0 12px; font-size: 13px; color: #575b55; }
+  .guide { margin: 0 0 14px; padding: 10px 12px; border-radius: 8px; background: rgba(30, 107, 82, 0.06); font-size: 12px; color: #4a524c; }
+  code { font-family: ui-monospace, "Cascadia Code", Consolas, monospace; font-size: 11px; padding: 1px 5px; border-radius: 4px; background: #eff1ed; color: #24302a; word-break: break-all; }
+  .status { font-size: 12px; color: #575b55; min-height: 18px; margin-top: 10px; }
+  .actions { display: flex; gap: 8px; flex-wrap: wrap; }
+  button { padding: 7px 14px; border-radius: 8px; border: 1px solid #1e6b52; background: #1e6b52; color: #ffffff; font-size: 13px; cursor: pointer; }
+  button:disabled { opacity: 0.6; cursor: default; }
+</style>
+</head>
+<body>
+  <main class="card" role="status">
+    <h1>本机外骨骼中枢暂未连通</h1>
+    <p class="hint">${detail}</p>
+    <div class="guide">
+      中枢指引：先打开桌面外骨骼或在终端运行 <code>exo</code>，启动后会在 <code>${runtimeHint}</code> 写入本机地址，点击下方按钮即可重新连接。
+    </div>
+    <div class="actions">
+      <button type="button" id="retryConnectBtn">重试连接 / 启动中枢</button>
+    </div>
+    <div class="status" id="retryStatusText"></div>
+  </main>
+  <script>
+  (function () {
+    var btn = document.getElementById("retryConnectBtn");
+    var st = document.getElementById("retryStatusText");
+    if (!btn) return;
+    btn.addEventListener("click", function () {
+      btn.disabled = true;
+      if (st) st.textContent = "正在探测本机中枢…";
+      window.fetch("/health").then(function (r) { return r.json(); }).then(function (data) {
+        if (data && data.ok) {
+          if (st) st.textContent = "中枢已在线，请重新打开外骨骼面板加载最新界面。";
+        } else {
+          if (st) st.textContent = (data && data.error) ? String(data.error) : "中枢仍离线，请先启动本机外骨骼服务。";
+        }
+      }).catch(function () {
+        if (st) st.textContent = "中枢仍离线，请先启动本机外骨骼服务后再重试。";
+      }).finally(function () {
+        btn.disabled = false;
+      });
+    });
+  })();
+  </script>
+</body>
+</html>
+`;
+  if (!bridgeCode) return baseHtml;
+  try {
+    return injectBridgeScript(baseHtml, bridgeCode);
+  } catch {
+    return baseHtml;
+  }
+}
+
+async function readLivePanelHtml() {
+  const disableLive = String(process.env.EXOSKELETON_DISABLE_LIVE_SHELL || "").trim() === "1";
+  const allowSpawn = String(process.env.EXOSKELETON_NO_AUTO_START || "").trim() !== "1";
+  const bridgeCode = readBridgeBundle();
+  let fallbackReason = "";
+
+  if (!disableLive && bridgeCode) {
+    try {
+      const daemon = await ensureDaemonAndRegister(false, { allowSpawn });
+      const wsDir = resolveDefaultWorkspaceDir();
+      const qs = new URLSearchParams({ host: HOST_ID });
+      if (wsDir) qs.set("workspaceDir", wsDir);
+      const liveUrl = `${daemon.origin}${LIVE_SHELL_ROUTE_PATH}?${qs.toString()}`;
+      const resp = await httpRequestText(liveUrl, {
+        timeoutMs: LIVE_SHELL_TIMEOUT_MS,
+        maxBytes: MAX_APP_HTML_BYTES,
+      });
+      const looksLikeHtml = resp.status === 200 && /<(?:!doctype|html|head|body)\b/i.test(resp.text);
+      if (looksLikeHtml) {
+        const merged = injectBridgeScript(resp.text, bridgeCode);
+        const buildId = String(resp.headers?.["x-exoskeleton-ui-build"] || "live");
+        logDebug(`live shell fetched from ${liveUrl} (buildId=${buildId}, bytes=${Buffer.byteLength(merged, "utf8")})`);
+        return merged;
+      }
+      fallbackReason = resp.status === 404
+        ? "当前运行中的中枢尚未提供实时薄壳路由（404），请升级或重启本机外骨骼中枢。"
+        : `中枢实时界面返回异常状态（HTTP ${resp.status}），请稍后重试连接。`;
+      logDebug(`live shell fallback: status=${resp.status} url=${liveUrl}`);
+    } catch (err) {
+      fallbackReason = err instanceof Error ? err.message : String(err);
+      logDebug(`live shell unavailable, serving offline reconnect shell: ${fallbackReason}`);
+    }
+  } else if (disableLive) {
+    fallbackReason = "已禁用实时薄壳拉取（EXOSKELETON_DISABLE_LIVE_SHELL=1）。";
+    logDebug("live shell disabled via env, serving offline reconnect shell");
+  } else {
+    fallbackReason = "未找到本地桥接脚本 ui/bridge.bundle.js，请重新构建或同步插件。";
+    logDebug("bridge.bundle.js not found, serving offline reconnect shell");
+  }
+
+  return renderOfflineFallbackHtml(fallbackReason, bridgeCode);
 }
 
 function sendJsonRpc(msg) {
@@ -1935,6 +2759,7 @@ async function handleRequest(req) {
     void ensureDaemonAndRegister(false).catch((err) => {
       logDebug(`background connect deferred: ${err instanceof Error ? err.message : String(err)}`);
     });
+    ensureReregisterWatcher();
     if (hasId) {
       sendJsonRpc({
         jsonrpc: "2.0",
@@ -2017,7 +2842,7 @@ async function handleRequest(req) {
       }
       return;
     }
-    const html = readAppHtml();
+    const html = await readLivePanelHtml();
     if (hasId) {
       sendJsonRpc({
         jsonrpc: "2.0",
@@ -2040,6 +2865,7 @@ async function handleRequest(req) {
   }
 
   if (method === "tools/call") {
+    await syncRuntimePidAndReportIfChanged();
     const toolName = typeof params?.name === "string" ? params.name.trim() : "";
     const toolArgs = params?.arguments && typeof params.arguments === "object" && !Array.isArray(params.arguments)
       ? params.arguments

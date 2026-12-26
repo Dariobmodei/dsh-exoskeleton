@@ -1,0 +1,958 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light" data-mode="hidden">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline';" />
+<title>外骨骼递卡浮岛</title>
+<style>
+  :root,
+  html[data-theme="light"] {
+    color-scheme: light;
+    --bg-card: rgba(255, 255, 255, 0.96);
+    --bg-pill: rgba(255, 255, 255, 0.95);
+    --bg-subtle: #F2EFE9;
+    --bg-surface-hover: #F6F3EC;
+    --ink-1: #1A1917;
+    --ink-2: #57544E;
+    --ink-3: #78736A;
+    --border-subtle: rgba(26, 25, 23, 0.095);
+    --border-strong: rgba(26, 25, 23, 0.16);
+    --inset-hl: inset 0 1px 0 rgba(255, 255, 255, 0.92);
+    --pri-bg: #1D1C1A;
+    --pri-hover: #33312D;
+    --pri-ink: #FAF9F6;
+    --ok: #267957;
+    --ok-soft: rgba(38, 121, 87, 0.11);
+    --amber: #AE6B14;
+    --amber-soft: rgba(174, 107, 20, 0.11);
+    --alert: #BE4035;
+    --alert-soft: rgba(190, 64, 53, 0.11);
+    --toast-bg: rgba(29, 28, 26, 0.93);
+    --toast-ink: #FAF9F6;
+    --shadow-card:
+      0 0 0 1px rgba(26, 25, 23, 0.07),
+      0 3px 8px -2px rgba(28, 24, 18, 0.07),
+      0 14px 28px -8px rgba(28, 24, 18, 0.14);
+    --shadow-pill:
+      0 0 0 1px rgba(26, 25, 23, 0.08),
+      0 4px 14px -2px rgba(28, 24, 18, 0.16);
+    --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI Variable Text", "Segoe UI", "PingFang SC", "Microsoft YaHei UI", "Microsoft YaHei", system-ui, sans-serif;
+    --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+    --ease-spring: cubic-bezier(0.16, 1, 0.3, 1);
+  }
+
+  html[data-theme="dark"] {
+    color-scheme: dark;
+    --bg-card: rgba(24, 26, 33, 0.96);
+    --bg-pill: rgba(26, 28, 36, 0.95);
+    --bg-subtle: rgba(255, 255, 255, 0.07);
+    --bg-surface-hover: rgba(255, 255, 255, 0.11);
+    --ink-1: #EEECE7;
+    --ink-2: #B0AEA7;
+    --ink-3: #83827C;
+    --border-subtle: rgba(255, 255, 255, 0.105);
+    --border-strong: rgba(255, 255, 255, 0.19);
+    --inset-hl: inset 0 1px 0 rgba(255, 255, 255, 0.11);
+    --pri-bg: #EEECE7;
+    --pri-hover: #FFFFFF;
+    --pri-ink: #141519;
+    --ok: #59C496;
+    --ok-soft: rgba(89, 196, 150, 0.15);
+    --amber: #E8AB54;
+    --amber-soft: rgba(232, 171, 84, 0.15);
+    --alert: #EC7D72;
+    --alert-soft: rgba(236, 125, 114, 0.15);
+    --toast-bg: rgba(238, 236, 231, 0.96);
+    --toast-ink: #141519;
+    --shadow-card:
+      inset 0 1px 0 rgba(255, 255, 255, 0.11),
+      0 0 0 1px rgba(0, 0, 0, 0.52),
+      0 10px 26px -6px rgba(0, 0, 0, 0.55);
+    --shadow-pill:
+      inset 0 1px 0 rgba(255, 255, 255, 0.12),
+      0 0 0 1px rgba(0, 0, 0, 0.56),
+      0 6px 18px -3px rgba(0, 0, 0, 0.52);
+  }
+
+  * {
+    box-sizing: border-box;
+    margin: 0;
+    padding: 0;
+    user-select: none;
+    -webkit-user-select: none;
+  }
+
+  html, body {
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: transparent;
+    font-family: var(--font-sans);
+    font-size: 13px;
+    line-height: 1.5;
+    color: var(--ink-1);
+    -webkit-font-smoothing: antialiased;
+  }
+
+  /* Preview backdrop only when explicitly opened with ?previewBg=1 for standalone inspection */
+  html[data-preview-bg="light"] body {
+    background: radial-gradient(circle at 80% 18%, #F4EFE6 0%, #EAE5DC 100%);
+  }
+  html[data-preview-bg="dark"] body {
+    background: radial-gradient(circle at 80% 18%, #1C2029 0%, #0E1015 100%);
+  }
+
+  button {
+    font-family: inherit;
+    font-size: inherit;
+    color: inherit;
+    background: none;
+    border: none;
+    outline: none;
+    cursor: pointer;
+  }
+  button:disabled {
+    opacity: 0.5;
+    cursor: default;
+  }
+
+  .stage {
+    width: 100%;
+    height: 100%;
+    display: flex;
+    justify-content: flex-end;
+    align-items: flex-start;
+    padding: 10px 12px 14px 12px;
+  }
+
+  html[data-mode="pill"] .stage {
+    padding: 8px 10px;
+  }
+
+  /* ==================== CARD MODE ==================== */
+  .card {
+    position: relative;
+    width: 374px;
+    max-width: 100%;
+    border-radius: 16px;
+    background: var(--bg-card);
+    backdrop-filter: blur(22px) saturate(165%);
+    -webkit-backdrop-filter: blur(22px) saturate(165%);
+    box-shadow: var(--inset-hl), var(--shadow-card);
+    padding: 13px 15px 13px 18px;
+    display: none;
+    flex-direction: column;
+    gap: 9px;
+    overflow: hidden;
+    animation: cardSlideIn 220ms var(--ease-spring);
+  }
+
+  html[data-mode="card"] .card {
+    display: flex;
+  }
+
+  /* Subtle 3px accent hairline on left edge — zero garish warning boxes */
+  .card::before {
+    content: "";
+    position: absolute;
+    left: 0;
+    top: 13px;
+    bottom: 13px;
+    width: 3px;
+    border-radius: 0 3px 3px 0;
+    background: var(--accent-bar, var(--amber));
+  }
+  .card[data-kind="handoff"] { --accent-bar: var(--ok); }
+  .card[data-kind="decision"] { --accent-bar: var(--amber); }
+  .card[data-kind="rescue"] { --accent-bar: var(--alert); }
+
+  @keyframes cardSlideIn {
+    from { opacity: 0; transform: translateY(-6px) scale(0.985); }
+    to { opacity: 1; transform: translateY(0) scale(1); }
+  }
+
+  /* Line 1: Project & Batch + Live Status / Wait Duration */
+  .row-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    min-width: 0;
+  }
+
+  .head-left {
+    display: flex;
+    align-items: baseline;
+    gap: 5px;
+    min-width: 0;
+    flex: 1;
+  }
+
+  .project-name {
+    font-size: 13.5px;
+    font-weight: 600;
+    color: var(--ink-1);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    flex-shrink: 0;
+    max-width: 148px;
+  }
+
+  .batch-tag {
+    font-size: 11.5px;
+    font-weight: 450;
+    color: var(--ink-3);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    min-width: 0;
+    flex-shrink: 1;
+  }
+
+  .head-right {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    flex-shrink: 0;
+  }
+
+  .status-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 11px;
+    font-weight: 520;
+    font-variant-numeric: tabular-nums;
+    padding: 2px 7px;
+    border-radius: 999px;
+    white-space: nowrap;
+    background: var(--amber-soft);
+    color: var(--amber);
+  }
+  .card[data-kind="handoff"] .status-pill {
+    background: var(--ok-soft);
+    color: var(--ok);
+  }
+  .card[data-kind="rescue"] .status-pill {
+    background: var(--alert-soft);
+    color: var(--alert);
+  }
+
+  .status-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: currentColor;
+    flex-shrink: 0;
+  }
+  .card[data-kind="decision"] .status-dot,
+  .card[data-kind="rescue"] .status-dot {
+    animation: softPulse 2.2s ease-in-out infinite;
+  }
+
+  @keyframes softPulse {
+    0%, 100% { opacity: 1; transform: scale(1); }
+    50% { opacity: 0.45; transform: scale(0.82); }
+  }
+
+  .pager-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    height: 20px;
+    padding: 0 6px;
+    border-radius: 999px;
+    background: var(--bg-subtle);
+    font-size: 11px;
+    font-weight: 520;
+    color: var(--ink-3);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+    transition: background-color 140ms var(--ease-out), color 140ms var(--ease-out);
+  }
+  .pager-chip:hover {
+    background: var(--bg-surface-hover);
+    color: var(--ink-1);
+  }
+  .pager-chip svg.ic {
+    width: 11px;
+    height: 11px;
+  }
+
+  /* Lines 2-3: Strict max 2 hard-fact lines */
+  .facts {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+
+  .fact-line {
+    display: flex;
+    align-items: baseline;
+    gap: 7px;
+    font-size: 12.5px;
+    line-height: 1.48;
+    color: var(--ink-2);
+  }
+  .fact-line:first-child {
+    color: var(--ink-1);
+    font-weight: 500;
+  }
+
+  .fact-bullet {
+    width: 4px;
+    height: 4px;
+    border-radius: 50%;
+    background: var(--ink-3);
+    opacity: 0.6;
+    flex-shrink: 0;
+    transform: translateY(-2px);
+  }
+  .fact-text {
+    min-width: 0;
+    flex: 1;
+    overflow: hidden;
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+    word-break: break-word;
+  }
+
+  /* Extra options tray (only opened when > 2 options and user clicks 其他选项) */
+  .more-options {
+    display: none;
+    flex-wrap: wrap;
+    gap: 6px;
+    padding-top: 2px;
+  }
+  .more-options.open {
+    display: flex;
+  }
+
+  /* Actions row */
+  .actions {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    padding-top: 2px;
+  }
+
+  .actions-main {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+    flex: 1;
+  }
+
+  .actions-util {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    flex-shrink: 0;
+  }
+
+  .btn {
+    height: 30px;
+    padding: 0 11px;
+    border-radius: 8px;
+    font-size: 12px;
+    font-weight: 520;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 5px;
+    white-space: nowrap;
+    transition:
+      transform 130ms var(--ease-out),
+      background-color 140ms var(--ease-out),
+      border-color 140ms var(--ease-out),
+      color 140ms var(--ease-out);
+  }
+  .btn:active:not(:disabled) {
+    transform: scale(0.97);
+  }
+
+  .btn-primary {
+    background: var(--pri-bg);
+    color: var(--pri-ink);
+    max-width: 188px;
+  }
+  .btn-primary:hover:not(:disabled) {
+    background: var(--pri-hover);
+  }
+  .btn-primary span,
+  .btn-secondary span {
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .btn-secondary {
+    background: transparent;
+    color: var(--ink-1);
+    border: 1px solid var(--border-strong);
+    max-width: 112px;
+  }
+  .btn-secondary:hover:not(:disabled) {
+    background: var(--bg-surface-hover);
+  }
+
+  .btn-ghost {
+    height: 28px;
+    padding: 0 7px;
+    color: var(--ink-3);
+    font-weight: 500;
+    border-radius: 7px;
+  }
+  .btn-ghost:hover:not(:disabled) {
+    background: var(--bg-subtle);
+    color: var(--ink-1);
+  }
+
+  svg.ic {
+    width: 13px;
+    height: 13px;
+    stroke: currentColor;
+    stroke-width: 1.65;
+    fill: none;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+    flex-shrink: 0;
+  }
+
+  /* Lightweight feedback banner (e.g. 已复制，可直接粘给 GPT) */
+  .toast {
+    display: none;
+    align-items: center;
+    gap: 6px;
+    padding: 5px 10px;
+    border-radius: 8px;
+    background: var(--toast-bg);
+    color: var(--toast-ink);
+    font-size: 11.5px;
+    font-weight: 500;
+    line-height: 1.35;
+    animation: toastIn 160ms var(--ease-out);
+  }
+  .toast.visible {
+    display: flex;
+  }
+  .toast.is-error {
+    background: var(--alert);
+    color: #FFFFFF;
+  }
+
+  @keyframes toastIn {
+    from { opacity: 0; transform: translateY(3px); }
+    to { opacity: 1; transform: translateY(0); }
+  }
+
+  /* ==================== 28px MICRO GLOW PILL MODE ==================== */
+  .pill {
+    display: none;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    height: 28px;
+    min-width: 44px;
+    padding: 0 10px 0 8px;
+    border-radius: 9999px;
+    background: var(--bg-pill);
+    backdrop-filter: blur(18px) saturate(160%);
+    -webkit-backdrop-filter: blur(18px) saturate(160%);
+    box-shadow: var(--inset-hl), var(--shadow-pill);
+    color: var(--ink-1);
+    font-size: 12px;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+    cursor: pointer;
+    transition: transform 150ms var(--ease-spring), box-shadow 150ms var(--ease-out);
+    animation: pillPop 200ms var(--ease-spring);
+  }
+  html[data-mode="pill"] .pill {
+    display: inline-flex;
+  }
+  .pill:hover {
+    transform: scale(1.05);
+  }
+  .pill:active {
+    transform: scale(0.96);
+  }
+
+  .pill-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--amber);
+    box-shadow: 0 0 8px var(--amber);
+    animation: softPulse 2.2s ease-in-out infinite;
+  }
+  .pill[data-tone="handoff"] .pill-dot {
+    background: var(--ok);
+    box-shadow: 0 0 8px var(--ok);
+  }
+  .pill[data-tone="rescue"] .pill-dot {
+    background: var(--alert);
+    box-shadow: 0 0 8px var(--alert);
+  }
+
+  @keyframes pillPop {
+    from { opacity: 0; transform: scale(0.86); }
+    to { opacity: 1; transform: scale(1); }
+  }
+</style>
+</head>
+<body>
+  <div class="stage" id="stage">
+    <!-- Expanded Decision / Handoff Card -->
+    <section class="card" id="card" data-kind="decision" aria-live="polite">
+      <div class="row-head">
+        <div class="head-left">
+          <span class="project-name" id="projectName">外骨骼工作台</span>
+          <span class="batch-tag" id="batchTag" style="display:none"></span>
+        </div>
+        <div class="head-right">
+          <span class="status-pill" id="statusPill">
+            <span class="status-dot"></span>
+            <span id="statusText">待确认</span>
+          </span>
+          <button type="button" class="pager-chip" id="nextBtn" style="display:none" title="切换下一条待处理" aria-label="切换下一条待处理">
+            <span id="pagerText">1/2</span>
+            <svg class="ic" viewBox="0 0 24 24"><path d="M9 18l6-6-6-6"/></svg>
+          </button>
+        </div>
+      </div>
+
+      <div class="facts" id="facts"></div>
+      <div class="more-options" id="moreOptions"></div>
+
+      <div class="actions" id="actions">
+        <div class="actions-main" id="actionsMain"></div>
+        <div class="actions-util">
+          <button type="button" class="btn btn-ghost" id="openBtn">打开看</button>
+          <button type="button" class="btn btn-ghost" id="pushAwayBtn">推走</button>
+        </div>
+      </div>
+
+      <div class="toast" id="toast" role="status"></div>
+    </section>
+
+    <!-- Collapsed 28px Micro Glow Number Pill -->
+    <button type="button" class="pill" id="pill" data-tone="decision" title="点击展开待处理事项" aria-label="展开待处理事项">
+      <span class="pill-dot"></span>
+      <span id="pillCount">1</span>
+    </button>
+  </div>
+
+  <script>
+    (() => {
+      "use strict";
+      const root = document.documentElement;
+      const cardEl = document.getElementById("card");
+      const projectNameEl = document.getElementById("projectName");
+      const batchTagEl = document.getElementById("batchTag");
+      const statusTextEl = document.getElementById("statusText");
+      const pagerTextEl = document.getElementById("pagerText");
+      const nextBtn = document.getElementById("nextBtn");
+      const factsEl = document.getElementById("facts");
+      const moreOptionsEl = document.getElementById("moreOptions");
+      const actionsMainEl = document.getElementById("actionsMain");
+      const openBtn = document.getElementById("openBtn");
+      const pushAwayBtn = document.getElementById("pushAwayBtn");
+      const toastEl = document.getElementById("toast");
+      const pillEl = document.getElementById("pill");
+      const pillCountEl = document.getElementById("pillCount");
+
+      const api = window.__EXO_DECISION_ISLAND__ || null;
+      let currentState = {
+        theme: "light",
+        mode: "hidden",
+        items: [],
+        activeIndex: 0,
+        toast: null,
+        busy: false,
+      };
+      let localToastTimer = null;
+      let moreOpen = false;
+
+      const COPY_SVG = '<svg class="ic" viewBox="0 0 24 24"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>';
+      const CHECK_SVG = '<svg class="ic" viewBox="0 0 24 24"><path d="M20 6 9 17l-5-5"/></svg>';
+      const CHEVRON_SVG = '<svg class="ic" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg>';
+
+      function showToast(text, isError = false, durationMs = 1500) {
+        if (localToastTimer) {
+          clearTimeout(localToastTimer);
+          localToastTimer = null;
+        }
+        if (!text) {
+          toastEl.classList.remove("visible", "is-error");
+          toastEl.textContent = "";
+          scheduleHeightReport();
+          return;
+        }
+        toastEl.innerHTML = (isError ? "" : CHECK_SVG) + "<span></span>";
+        toastEl.querySelector("span").textContent = text;
+        toastEl.classList.toggle("is-error", Boolean(isError));
+        toastEl.classList.add("visible");
+        scheduleHeightReport();
+        if (durationMs > 0) {
+          localToastTimer = setTimeout(() => {
+            toastEl.classList.remove("visible", "is-error");
+            scheduleHeightReport();
+          }, durationMs);
+        }
+      }
+
+      function scheduleHeightReport() {
+        if (!api || typeof api.reportHeight !== "function") return;
+        requestAnimationFrame(() => {
+          if (currentState.mode !== "card") return;
+          const rect = cardEl.getBoundingClientRect();
+          if (rect.height > 60) {
+            api.reportHeight(Math.ceil(rect.height + 26));
+          }
+        });
+      }
+
+      function cardTone(item) {
+        if (!item) return "decision";
+        if (item.category === "batch_handoff_ready") return "handoff";
+        if (item.subkind === "watchdog_rescue") return "rescue";
+        return "decision";
+      }
+
+      function getActiveItem() {
+        const list = Array.isArray(currentState.items) ? currentState.items : [];
+        if (!list.length) return null;
+        const idx = Math.max(0, Math.min(list.length - 1, Number(currentState.activeIndex) || 0));
+        return list[idx];
+      }
+
+      function renderState(nextState) {
+        if (!nextState || typeof nextState !== "object") return;
+        const prevCardId = getActiveItem()?.id || "";
+        currentState = {
+          ...currentState,
+          ...nextState,
+          items: Array.isArray(nextState.items) ? nextState.items : [],
+        };
+        const active = getActiveItem();
+        if ((active?.id || "") !== prevCardId) {
+          moreOpen = false;
+        }
+
+        const theme = currentState.theme === "dark" ? "dark" : "light";
+        root.setAttribute("data-theme", theme);
+
+        const count = currentState.items.length;
+        const mode = count === 0
+          ? "hidden"
+          : (currentState.mode === "pill" ? "pill" : (currentState.mode === "card" ? "card" : "hidden"));
+        root.setAttribute("data-mode", mode);
+
+        if (mode === "pill") {
+          const hasRescue = currentState.items.some((x) => x.subkind === "watchdog_rescue");
+          const hasDecision = currentState.items.some((x) => x.category === "blocking_decision");
+          pillEl.setAttribute("data-tone", hasRescue ? "rescue" : (hasDecision ? "decision" : "handoff"));
+          pillCountEl.textContent = String(count);
+          pillEl.title = `${count} 项待处理，点击展开`;
+          return;
+        }
+
+        if (mode !== "card" || !active) return;
+
+        const tone = cardTone(active);
+        cardEl.setAttribute("data-kind", tone);
+        projectNameEl.textContent = active.projectName || "当前项目";
+
+        const batchText = active.batchLabel && active.batchLabel !== active.projectName ? active.batchLabel : "";
+        if (batchText) {
+          batchTagEl.textContent = `· ${batchText}`;
+          batchTagEl.style.display = "inline";
+        } else {
+          batchTagEl.style.display = "none";
+        }
+
+        statusTextEl.textContent = active.statusLine || (tone === "handoff" ? "已完成" : "待确认");
+
+        const idx = Math.max(0, Math.min(count - 1, Number(currentState.activeIndex) || 0));
+        if (count > 1) {
+          nextBtn.style.display = "inline-flex";
+          pagerTextEl.textContent = `${idx + 1}/${count}`;
+        } else {
+          nextBtn.style.display = "none";
+        }
+
+        // Strict max 2 hard-fact lines
+        factsEl.innerHTML = "";
+        const lines = (Array.isArray(active.summaryLines) ? active.summaryLines : []).filter(Boolean).slice(0, 2);
+        if (lines.length === 0 && active.title) lines.push(active.title);
+        for (const text of lines) {
+          const row = document.createElement("div");
+          row.className = "fact-line";
+          const dot = document.createElement("span");
+          dot.className = "fact-bullet";
+          const span = document.createElement("span");
+          span.className = "fact-text";
+          span.textContent = text;
+          row.appendChild(dot);
+          row.appendChild(span);
+          factsEl.appendChild(row);
+        }
+
+        // Build crisp action buttons
+        actionsMainEl.innerHTML = "";
+        moreOptionsEl.innerHTML = "";
+        moreOptionsEl.classList.toggle("open", moreOpen);
+
+        const isBusy = Boolean(currentState.busy);
+        openBtn.disabled = isBusy;
+        pushAwayBtn.disabled = isBusy;
+
+        if (active.category === "batch_handoff_ready") {
+          const copyBtn = document.createElement("button");
+          copyBtn.type = "button";
+          copyBtn.className = "btn btn-primary";
+          copyBtn.id = "copyPackBtn";
+          copyBtn.disabled = isBusy;
+          copyBtn.innerHTML = `${COPY_SVG}<span>复制改动包给外部 AI</span>`;
+          copyBtn.addEventListener("click", async () => {
+            if (copyBtn.disabled) return;
+            copyBtn.disabled = true;
+            if (api) {
+              const res = await api.copyHandoffPack({
+                cardId: active.id,
+                handoffId: active.handoffId || "",
+                workspaceDir: active.workspaceDir || "",
+                projectName: active.projectName || "",
+              });
+              copyBtn.disabled = false;
+              if (res && res.ok) {
+                showToast("已复制，可直接粘给 GPT", false, 1600);
+              } else {
+                showToast((res && res.error) || "复制改动包失败，请稍后重试", true, 2400);
+              }
+            } else {
+              copyBtn.disabled = false;
+              showToast("已复制，可直接粘给 GPT", false, 1600);
+            }
+          });
+          actionsMainEl.appendChild(copyBtn);
+        } else {
+          const opts = Array.isArray(active.options) && active.options.length > 0
+            ? active.options
+            : ["同意继续", "暂缓处理"];
+
+          const submitChoice = async (choice) => {
+            if (!api) {
+              showToast(`已提交：${choice}`, false, 1200);
+              return;
+            }
+            const btns = cardEl.querySelectorAll("button");
+            btns.forEach((b) => { b.disabled = true; });
+            const res = await api.chooseOption({
+              cardId: active.id,
+              subkind: active.subkind,
+              questionId: active.questionId || "",
+              compareId: active.compareId || "",
+              watchId: active.watchId || "",
+              proposalId: active.proposalId || "",
+              workspaceDir: active.workspaceDir || "",
+              choice,
+            });
+            if (res && res.ok) {
+              showToast(`已提交：${choice}`, false, 1200);
+            } else {
+              btns.forEach((b) => { b.disabled = false; });
+              showToast((res && res.error) || "提交未生效，请重试", true, 2500);
+            }
+          };
+
+          const primaryBtn = document.createElement("button");
+          primaryBtn.type = "button";
+          primaryBtn.className = "btn btn-primary";
+          primaryBtn.disabled = isBusy;
+          const priSpan = document.createElement("span");
+          priSpan.textContent = opts[0];
+          primaryBtn.appendChild(priSpan);
+          primaryBtn.addEventListener("click", () => { void submitChoice(opts[0]); });
+          actionsMainEl.appendChild(primaryBtn);
+
+          if (opts.length === 2) {
+            const secBtn = document.createElement("button");
+            secBtn.type = "button";
+            secBtn.className = "btn btn-secondary";
+            secBtn.disabled = isBusy;
+            const secSpan = document.createElement("span");
+            secSpan.textContent = opts[1];
+            secBtn.appendChild(secSpan);
+            secBtn.addEventListener("click", () => { void submitChoice(opts[1]); });
+            actionsMainEl.appendChild(secBtn);
+          } else if (opts.length > 2) {
+            const moreBtn = document.createElement("button");
+            moreBtn.type = "button";
+            moreBtn.className = "btn btn-secondary";
+            moreBtn.disabled = isBusy;
+            moreBtn.innerHTML = `<span>其他选项</span>${CHEVRON_SVG}`;
+            moreBtn.addEventListener("click", () => {
+              moreOpen = !moreOpen;
+              moreOptionsEl.classList.toggle("open", moreOpen);
+              scheduleHeightReport();
+            });
+            actionsMainEl.appendChild(moreBtn);
+
+            for (const extraOpt of opts.slice(1)) {
+              const eb = document.createElement("button");
+              eb.type = "button";
+              eb.className = "btn btn-secondary";
+              eb.disabled = isBusy;
+              const s = document.createElement("span");
+              s.textContent = extraOpt;
+              eb.appendChild(s);
+              eb.addEventListener("click", () => { void submitChoice(extraOpt); });
+              moreOptionsEl.appendChild(eb);
+            }
+          }
+        }
+
+        if (currentState.toast && currentState.toast.text) {
+          showToast(currentState.toast.text, Boolean(currentState.toast.isError), 1600);
+        }
+
+        scheduleHeightReport();
+      }
+
+      openBtn.addEventListener("click", () => {
+        const active = getActiveItem();
+        if (!active) return;
+        if (api) {
+          void api.openWorkspace({ cardId: active.id, workspaceDir: active.workspaceDir || "" });
+        }
+      });
+
+      pushAwayBtn.addEventListener("click", () => {
+        const active = getActiveItem();
+        if (!active) return;
+        if (api) {
+          void api.pushAway({ cardId: active.id, category: active.category, handoffId: active.handoffId || "" });
+        } else {
+          renderState({ ...currentState, mode: "pill" });
+        }
+      });
+
+      pillEl.addEventListener("click", () => {
+        if (api) {
+          void api.expandFromPill();
+        } else {
+          renderState({ ...currentState, mode: "card" });
+        }
+      });
+
+      nextBtn.addEventListener("click", () => {
+        const count = currentState.items.length;
+        if (count <= 1) return;
+        const nextIdx = (Number(currentState.activeIndex || 0) + 1) % count;
+        if (api) void api.selectIndex(nextIdx);
+        else renderState({ ...currentState, activeIndex: nextIdx });
+      });
+
+      // Expose deterministic hook for Playwright visual inspection & unit tests
+      window.__EXO_ISLAND_RENDER__ = renderState;
+
+      if (api) {
+        api.onState((state) => renderState(state));
+        void api.requestState().then((st) => {
+          if (st) renderState(st);
+        }).catch(() => {});
+      } else {
+        // Standalone preview mode via URL query params (used for Playwright visual QA)
+        const sp = new URLSearchParams(location.search || "");
+        const theme = sp.get("theme") === "dark" ? "dark" : "light";
+        const previewBg = sp.get("previewBg");
+        if (previewBg === "light" || previewBg === "dark") {
+          root.setAttribute("data-preview-bg", previewBg);
+        }
+        const demo = sp.get("demo") || "";
+        const toastParam = sp.get("toast") || "";
+        if (demo === "handoff") {
+          renderState({
+            theme,
+            mode: "card",
+            activeIndex: 0,
+            toast: toastParam ? { text: toastParam, isError: false } : null,
+            items: [{
+              id: "hf:demo-1",
+              handoffId: "demo-1",
+              category: "batch_handoff_ready",
+              subkind: "handoff_ready",
+              blockingCompute: false,
+              projectName: "dsh-workbench-v2",
+              batchLabel: "改动包就绪",
+              statusLine: "已完成 · 36/36 过关",
+              title: "桌面递卡浮岛与交接包接口完成",
+              summaryLines: [
+                "改动 6 个文件，敏感信息清洗与 Vitest 36/36 全过",
+                "已生成精简 Diff Stat 与测试摘要，可直接交接外部 AI 复核",
+              ],
+              options: [],
+            }],
+          });
+        } else if (demo === "decision") {
+          renderState({
+            theme,
+            mode: "card",
+            activeIndex: 0,
+            items: [
+              {
+                id: "q:demo-1",
+                questionId: "demo-1",
+                category: "blocking_decision",
+                subkind: "question",
+                blockingCompute: true,
+                projectName: "midterm-thesis",
+                batchLabel: "双模型分歧",
+                statusLine: "停等 3 分钟 · 需二选一",
+                title: "第三章机理表是否合并副产物条目",
+                summaryLines: [
+                  "方案 A 保留独立筛选表，方案 B 合并至主表并补脚注",
+                  "后台审校与图注生成正等待确认，拍板后立即续跑",
+                ],
+                options: ["选方案 A", "选方案 B", "暂缓处理"],
+              },
+              {
+                id: "wd:demo-2",
+                watchId: "demo-2",
+                category: "blocking_decision",
+                subkind: "watchdog_rescue",
+                blockingCompute: true,
+                projectName: "ShellMind",
+                batchLabel: "看门狗救场",
+                statusLine: "停等 6 分钟 · 自愈失败",
+                title: "Gradle 回归构建无响应",
+                summaryLines: [
+                  "自动叫醒 2/2 次未恢复，当前无新心跳",
+                  "可再试唤醒或打开主窗口查看详情",
+                ],
+                options: ["再试唤醒", "暂不追踪"],
+              },
+            ],
+          });
+        } else if (demo === "pill") {
+          renderState({
+            theme,
+            mode: "pill",
+            activeIndex: 0,
+            items: [
+              { id: "q:demo-1", category: "blocking_decision", subkind: "question" },
+              { id: "hf:demo-2", category: "batch_handoff_ready", subkind: "handoff_ready" },
+            ],
+          });
+        }
+      }
+    })();
+  </script>
+</body>
+</html>

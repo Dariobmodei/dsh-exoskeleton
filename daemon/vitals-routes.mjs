@@ -5,11 +5,27 @@
  * Pure Node ESM, zero external dependencies. Never fabricates green status or token metrics.
  */
 import { execFile } from "node:child_process";
+import { metadataAvailability } from "./history-availability.mjs";
+import { validActiveSource } from "./ag-visible-source.mjs";
 import { existsSync, statSync } from "node:fs";
 import http from "node:http";
 import { homedir } from "node:os";
 import { delimiter, join, resolve } from "node:path";
 import { promisify } from "node:util";
+import {
+  headerValue,
+  isLoopbackAddress,
+  isLoopbackHostHeader,
+  readJsonBody as readJsonBodyShared,
+  sendJson,
+} from "../core/shared-http.mjs";
+import {
+  captureLocalFileSnapshot,
+  listLocalSnapshots,
+  recordWorkspaceBackupSnapshot,
+  restoreLocalSnapshot,
+  scanWorkspaceFilesForSnapshot,
+} from "./local-backup-snapshot.mjs";
 
 const execFileAsync = promisify(execFile);
 
@@ -19,42 +35,7 @@ const MAX_INTERNAL_EVENTS = 24;
 const MAX_RECENT_EVENTS = 12;
 const GIT_COMMIT_HASH_RE = /^[0-9a-f]{7,40}$/i;
 const GIT_IDENTITY_ARGS = ["-c", "user.name=Exoskeleton", "-c", "user.email=local@exoskeleton.invalid"];
-
-function sendJson(res, status, body) {
-  if (!res || res.writableEnded) return;
-  res.statusCode = status;
-  res.setHeader?.("content-type", "application/json; charset=utf-8");
-  res.setHeader?.("cache-control", "no-store");
-  res.end?.(JSON.stringify(body));
-}
-
-function headerValue(req, name) {
-  const headers = req?.headers ?? {};
-  const wanted = name.toLowerCase();
-  for (const key of Object.keys(headers)) {
-    if (key.toLowerCase() !== wanted) continue;
-    const raw = headers[key];
-    const val = Array.isArray(raw) ? raw[0] : raw;
-    return typeof val === "string" ? val.trim() : "";
-  }
-  return "";
-}
-
-function isLoopbackAddress(rawAddr) {
-  const clean = String(rawAddr || "").trim().replace(/^::ffff:/i, "").toLowerCase();
-  return clean === "127.0.0.1" || clean === "::1";
-}
-
-function isLoopbackHostHeader(hostHeader) {
-  if (!hostHeader) return true;
-  const lower = hostHeader.trim().toLowerCase();
-  if (lower.startsWith("[::1]")) {
-    const rest = lower.slice(5);
-    return rest === "" || /^:\d+$/.test(rest);
-  }
-  const hostname = lower.split(":")[0] ?? "";
-  return hostname === "127.0.0.1" || hostname === "localhost";
-}
+const readJsonBody = (req) => readJsonBodyShared(req, MAX_JSON_BODY_BYTES);
 
 function defaultCheckLocalAccess(req) {
   if (req?.socket === undefined && req?.connection === undefined && req?.headers === undefined) {
@@ -95,36 +76,6 @@ function defaultCheckLocalAccess(req) {
     }
   }
   return { ok: true, status: 200, error: "" };
-}
-
-async function readJsonBody(req) {
-  if (req?.body !== undefined) {
-    const parsed = typeof req.body === "string" ? (req.body.trim() ? JSON.parse(req.body) : {}) : req.body;
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-      throw new Error("请求体必须是 JSON 对象");
-    }
-    return parsed;
-  }
-  let text = "";
-  let bytes = 0;
-  if (req && typeof req[Symbol.asyncIterator] === "function") {
-    for await (const chunk of req) {
-      const part = typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8");
-      bytes += Buffer.byteLength(part, "utf8");
-      if (bytes > MAX_JSON_BODY_BYTES) throw new Error("请求体超过大小限制");
-      text += part;
-    }
-  }
-  let parsed = {};
-  try {
-    parsed = text.trim() ? JSON.parse(text) : {};
-  } catch {
-    throw new Error("无效的 JSON 请求体");
-  }
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-    throw new Error("请求体必须是 JSON 对象");
-  }
-  return parsed;
 }
 
 function finiteNonNeg(value) {
@@ -641,17 +592,23 @@ function parseGitShortstatFiles(line) {
 async function listUndoCommits(workspaceDir) {
   const info = await inspectGitWorkspace(workspaceDir);
   if (!info.isGitRepo) {
+    const snapshots = listLocalSnapshots(info.dir);
+    const hasSnaps = snapshots.length > 0;
     return {
       ok: true,
       isGitRepo: false,
+      backupMode: "local_snapshot",
       workspaceDir: info.dir,
-      clean: false,
+      clean: true,
       dirtyCount: 0,
       dirtyFiles: [],
-      canUndo: false,
-      undoKind: "none",
+      canUndo: hasSnaps,
+      undoKind: hasSnaps ? "local_snapshot" : "none",
       commits: [],
-      message: "当前工作目录不是 Git 仓库，暂不支持一键撤回改动。",
+      snapshots,
+      message: hasSnaps
+        ? `已为普通文件夹留存 ${snapshots.length} 份本地轻量备份，随时可无损撤回上一版。`
+        : "本地轻量备份已就绪：普通文件夹无需 Git，改文件前拍快照留底后即可随时撤回上一版。",
     };
   }
   let stdout = "";
@@ -738,9 +695,23 @@ async function performGitRevert(workspaceDir, hash, opts = {}) {
   const mode = typeof opts?.mode === "string" ? opts.mode.trim().toLowerCase() : "";
   const info = await inspectGitWorkspace(workspaceDir);
   if (!info.isGitRepo) {
+    const targetSnapId = (typeof opts?.snapshotId === "string" && opts.snapshotId.trim())
+      ? opts.snapshotId.trim()
+      : cleanHash;
+    if (mode === "local_snapshot" || targetSnapId) {
+      const snaps = listLocalSnapshots(info.dir);
+      const chosen = targetSnapId || (snaps[0] ? snaps[0].snapshotId : "");
+      if (chosen) {
+        return restoreLocalSnapshot(info.dir, chosen);
+      }
+    }
     return {
       status: 400,
-      body: { ok: false, code: "NOT_GIT_REPO", error: "当前工作目录不是 Git 仓库，无法执行一键撤回。" },
+      body: {
+        ok: false,
+        code: "NO_LOCAL_SNAPSHOT",
+        error: "当前普通文件夹还没有已保存的本地备份快照，改文件前留底后即可一键撤回。",
+      },
     };
   }
 
@@ -1191,6 +1162,21 @@ export function mountVitalsRoutes(webServer, opts = {}) {
           return;
         }
 
+        // A short-lived binding check is not telemetry, activity or a turn.
+        // It cannot inject parameters into the ordinary callback or increment usage.
+        if (typeof body?.hookEvent==="string" && body.hookEvent.trim().toLowerCase()==="pretooluse") {
+          if (!isLoopbackAddress(req.socket?.remoteAddress) || !defaultCheckLocalAccess(req).ok) {
+            sendJson(res,403,{ok:false,reason:"local_only"});return;
+          }
+          if (!validActiveSource(body)) {
+            sendJson(res,400,{ok:false,reason:"invalid_reference"});return;
+          }
+          let state="unverified";
+          try { state=metadataAvailability(opts.observeHistory?.(body)).state; } catch { /* optional registration */ }
+          const ok=state==="registered";
+          sendJson(res,ok?200:409,{ok,historyBinding:{state}});
+          return;
+        }
         resetTelemetryDayIfNeeded();
         const source = typeof body.source === "string" && body.source.trim() ? body.source.trim() : "shell";
         const ctxTokens = finiteNonNeg(body.currentContextTokens ?? body.contextTokens);
@@ -1254,6 +1240,26 @@ export function mountVitalsRoutes(webServer, opts = {}) {
           );
         }
 
+        let historyBinding;
+        if (source === "antigravity" && typeof opts.observeHistory === "function") {
+          try {
+            const ref=body.historyRef;
+            const data=opts.observeHistory({
+              conversationId: typeof body.conversationId === "string" ? body.conversationId.trim() : "",
+              hookEvent: typeof body.hookEvent === "string" ? body.hookEvent.trim() : "",
+              cwd: typeof body.cwd === "string" ? body.cwd.trim() : "",
+              ...(Object.hasOwn(body,"historyNotice") ? {historyNotice:
+                ["transcript_missing","transcript_mismatch","workspace_uncertain"].includes(body.historyNotice)
+                  ? body.historyNotice : "invalid_reference"} : {}),
+              historyRef: ref && typeof ref === "object" && !Array.isArray(ref) &&
+                Object.keys(ref).length===3 && ["product","sessionId","workspaceDir"].every(k=>
+                  typeof ref[k]==="string" && ref[k].length<=4096)
+                ? {product:ref.product,sessionId:ref.sessionId,workspaceDir:ref.workspaceDir}
+                : ref===undefined ? null : {},
+            });
+            historyBinding={state:metadataAvailability(data).state};
+          } catch { historyBinding={state:"unverified"}; }
+        }
         if (typeof opts.onTelemetry === "function") {
           try {
             opts.onTelemetry({
@@ -1265,6 +1271,12 @@ export function mountVitalsRoutes(webServer, opts = {}) {
               conversationId: typeof body.conversationId === "string" ? body.conversationId.trim() : "",
               modelName: typeof body.modelName === "string" ? body.modelName.trim() : "",
               cwd: typeof body.cwd === "string" ? body.cwd.trim() : "",
+              historyRef: source === "antigravity" && body.historyRef && typeof body.historyRef === "object" &&
+                !Array.isArray(body.historyRef) && ["product","sessionId","workspaceDir"].every(k =>
+                  typeof body.historyRef[k] === "string" && body.historyRef[k].length <= 4096) &&
+                Object.keys(body.historyRef).length === 3 ? {
+                  product: body.historyRef.product, sessionId: body.historyRef.sessionId, workspaceDir: body.historyRef.workspaceDir,
+                } : null,
               agyChannel: body.agyChannel && typeof body.agyChannel === "object" && !Array.isArray(body.agyChannel) ? body.agyChannel : null,
               event: body.event && typeof body.event === "object" ? body.event : null,
               acceptedMetric,
@@ -1276,6 +1288,7 @@ export function mountVitalsRoutes(webServer, opts = {}) {
         sendJson(res, 200, {
           ok: true,
           accepted: acceptedMetric,
+          ...(historyBinding?{historyBinding}:{}),
           tokenStats: buildTokenStats(snap),
         });
       },
@@ -1364,13 +1377,18 @@ export function mountVitalsRoutes(webServer, opts = {}) {
           sendJson(res, err?.status || 400, { ok: false, error: err instanceof Error ? err.message : String(err) });
           return;
         }
-        const outcome = await performGitRevert(wsDir, body.hash, { mode: body.mode });
+        const outcome = await performGitRevert(wsDir, body.hash, {
+          mode: body.mode,
+          snapshotId: body.snapshotId,
+        });
         if (outcome.body?.ok) {
           pushInternalEvent(
             "已执行一键撤回",
-            outcome.body.undoKind === "worktree_dirty"
-              ? `已将 ${outcome.body.dirtyCount} 处未提交改动备份至 ${outcome.body.stashRef || "本地暂存"}`
-              : `撤回 ${outcome.body.revertedShortHash} · 新记录 ${outcome.body.newCommitHash}`,
+            outcome.body.undoKind === "local_snapshot"
+              ? (outcome.body.message || `已从本地备份恢复 ${outcome.body.restoredSnapshotId}`)
+              : outcome.body.undoKind === "worktree_dirty"
+                ? `已将 ${outcome.body.dirtyCount} 处未提交改动备份至 ${outcome.body.stashRef || "本地暂存"}`
+                : `撤回 ${outcome.body.revertedShortHash} · 新记录 ${outcome.body.newCommitHash}`,
             "ok",
           );
           if (typeof opts.onUndoSuccess === "function") {
@@ -1378,6 +1396,208 @@ export function mountVitalsRoutes(webServer, opts = {}) {
           }
         }
         sendJson(res, outcome.status, outcome.body);
+      },
+    }),
+  );
+
+  // 6b. POST /api/exoskeleton/undo/snapshot — lightweight pre-edit local backup (supports explicit files or zero-arg workspace snapshot)
+  disposers.push(
+    webServer.register({
+      kind: "exact",
+      path: "/api/exoskeleton/undo/snapshot",
+      auth: "anonymous",
+      handler: async (req, res) => {
+        const gate = checkAccess(req);
+        if (!gate.ok) { sendJson(res, gate.status, { ok: false, error: gate.error }); return; }
+        if ((req.method || "GET").toUpperCase() !== "POST") {
+          res.setHeader?.("allow", "POST");
+          sendJson(res, 405, { ok: false, error: `Method ${req.method} not allowed` });
+          return;
+        }
+        let body;
+        try {
+          body = await readJsonBody(req);
+        } catch (err) {
+          sendJson(res, 400, { ok: false, error: err instanceof Error ? err.message : String(err) });
+          return;
+        }
+        let wsDir = "";
+        try {
+          const explicitWs = typeof body.workspaceDir === "string" && body.workspaceDir.trim()
+            ? body.workspaceDir.trim()
+            : readQueryWorkspace(req);
+          wsDir = resolveWorkspaceDir(explicitWs);
+        } catch (err) {
+          sendJson(res, err?.status || 400, { ok: false, error: err instanceof Error ? err.message : String(err) });
+          return;
+        }
+        const explicitFiles = Array.isArray(body.files)
+          ? body.files.filter((x) => typeof x === "string" && x.trim())
+          : (typeof body.filePath === "string" && body.filePath.trim()
+            ? [body.filePath.trim()]
+            : (typeof body.file === "string" && body.file.trim() ? [body.file.trim()] : []));
+        const label = typeof body.label === "string" && body.label.trim()
+          ? body.label.trim()
+          : (typeof body.note === "string" ? body.note.trim() : "");
+
+        if (explicitFiles.length > 0) {
+          const snapRes = captureLocalFileSnapshot(wsDir, explicitFiles, { label });
+          if (!snapRes.ok) {
+            sendJson(res, 400, snapRes);
+            return;
+          }
+          pushInternalEvent("已拍下本地备份快照", snapRes.snapshot.label, "ok");
+          sendJson(res, 200, {
+            ...snapRes,
+            backupMode: "local_snapshot",
+            message: `已为 ${snapRes.snapshot.filesChanged} 个文件拍下修改前备份快照（${snapRes.snapshot.snapshotId}）。`,
+          });
+          return;
+        }
+
+        // Zero-arg one-click backup: non-destructive snapshot for both Git repos and plain folders
+        const gitInfo = await inspectGitWorkspace(wsDir);
+        if (gitInfo.isGitRepo) {
+          let stashCommit = "";
+          let headShort = "";
+          if (gitInfo.hasHead) {
+            try {
+              const headRes = await runGit(wsDir, ["rev-parse", "--short", "HEAD"]);
+              headShort = headRes.stdout.trim();
+            } catch { /* ignore */ }
+            if (gitInfo.dirtyCount > 0) {
+              try {
+                const stashRes = await runGit(wsDir, [...GIT_IDENTITY_ARGS, "stash", "create", label || "exoskeleton-quick-snapshot"]);
+                stashCommit = stashRes.stdout.trim();
+              } catch { /* ignore */ }
+            }
+          }
+          // Also capture modified/untracked regular files (<=30 files, <=5MB) non-destructively when dirty
+          let dirtyRegularFiles = [];
+          if (gitInfo.dirtyCount > 0) {
+            try {
+              const st = await runGit(wsDir, ["status", "--porcelain", "-uall"]);
+              const rels = st.stdout
+                .split(/\r?\n/)
+                .map((l) => l.replace(/\r$/, ""))
+                .filter((l) => l.trim().length > 3)
+                .map((l) => {
+                  const p = l.slice(3).trim().replace(/^"|"$/g, "");
+                  const arrow = p.lastIndexOf(" -> ");
+                  return arrow >= 0 ? p.slice(arrow + 4).trim() : p;
+                });
+              let bytes = 0;
+              for (const rel of rels) {
+                if (dirtyRegularFiles.length >= 30) break;
+                const abs = resolve(wsDir, rel);
+                try {
+                  const stf = statSync(abs);
+                  if (!stf.isFile() || bytes + stf.size > 5 * 1024 * 1024) continue;
+                  bytes += stf.size;
+                  dirtyRegularFiles.push(rel);
+                } catch { /* deleted or unreadable */ }
+              }
+            } catch { /* ignore */ }
+          }
+          if (dirtyRegularFiles.length > 0) {
+            const fileSnap = captureLocalFileSnapshot(wsDir, dirtyRegularFiles, {
+              label: label || `当前工作区备份（${dirtyRegularFiles.length} 处未提交改动${stashCommit ? ` · 编号 ${stashCommit.slice(0, 7)}` : ""}）`,
+            });
+            if (fileSnap.ok) {
+              const snapshot = {
+                ...fileSnap.snapshot,
+                backupMode: "git_snapshot",
+                ...(stashCommit ? { stashCommit } : {}),
+                ...(headShort ? { headShort } : {}),
+                dirtyCount: gitInfo.dirtyCount,
+              };
+              pushInternalEvent("已创建工作区备份", snapshot.label, "ok");
+              sendJson(res, 200, {
+                ok: true,
+                autoScanned: true,
+                backupMode: "git_snapshot",
+                isGitRepo: true,
+                ...(stashCommit ? { stashCommit } : {}),
+                ...(headShort ? { headShort } : {}),
+                dirtyCount: gitInfo.dirtyCount,
+                snapshot,
+                message: `已无损备份当前工作区 ${dirtyRegularFiles.length} 处未提交改动${stashCommit ? `（编号 ${stashCommit.slice(0, 7)}）` : ""}，原文件未受影响。`,
+              });
+              return;
+            }
+          }
+          const metaSnap = recordWorkspaceBackupSnapshot(wsDir, {
+            backupMode: "git_snapshot",
+            label: label || (headShort ? `当前工作区基线备份（版本 ${headShort}）` : "当前工作区轻量备份"),
+            stashCommit,
+            headShort,
+            dirtyCount: gitInfo.dirtyCount,
+            files: [],
+          });
+          if (!metaSnap.ok) {
+            sendJson(res, 400, metaSnap);
+            return;
+          }
+          pushInternalEvent("已创建工作区基线备份", metaSnap.snapshot.label, "ok");
+          sendJson(res, 200, {
+            ok: true,
+            autoScanned: true,
+            backupMode: "git_snapshot",
+            isGitRepo: true,
+            ...(stashCommit ? { stashCommit } : {}),
+            ...(headShort ? { headShort } : {}),
+            dirtyCount: gitInfo.dirtyCount,
+            snapshot: metaSnap.snapshot,
+            message: headShort
+              ? `当前工作区无未提交改动，已记录基线备份（版本 ${headShort}，编号 ${metaSnap.snapshot.snapshotId}），原文件未受影响。`
+              : `已记录当前工作区基线备份（编号 ${metaSnap.snapshot.snapshotId}），原文件未受影响。`,
+          });
+          return;
+        }
+
+        // Plain non-Git folder: auto-scan up to 30 regular files (<= 5 MB total)
+        const scanned = scanWorkspaceFilesForSnapshot(wsDir, { maxFiles: 30, maxTotalBytes: 5 * 1024 * 1024 });
+        if (scanned.files.length > 0) {
+          const snapRes = captureLocalFileSnapshot(wsDir, scanned.files, {
+            label: label || `整区轻量备份（${scanned.files.length} 个文件）`,
+          });
+          if (!snapRes.ok) {
+            sendJson(res, 400, snapRes);
+            return;
+          }
+          pushInternalEvent("已拍下整区本地备份快照", snapRes.snapshot.label, "ok");
+          sendJson(res, 200, {
+            ...snapRes,
+            autoScanned: true,
+            backupMode: "local_snapshot",
+            isGitRepo: false,
+            totalBytes: scanned.totalBytes,
+            skippedCount: scanned.skippedCount,
+            message: `已自动扫描并为当前目录 ${snapRes.snapshot.filesChanged} 个文件拍下轻量备份快照（${snapRes.snapshot.snapshotId}）。`,
+          });
+          return;
+        }
+
+        const emptySnap = recordWorkspaceBackupSnapshot(wsDir, {
+          backupMode: "local_snapshot",
+          label: label || "空目录基线快照",
+          files: [],
+        });
+        if (!emptySnap.ok) {
+          sendJson(res, 400, emptySnap);
+          return;
+        }
+        pushInternalEvent("已拍下空目录基线快照", emptySnap.snapshot.label, "ok");
+        sendJson(res, 200, {
+          ok: true,
+          autoScanned: true,
+          backupMode: "local_snapshot",
+          isGitRepo: false,
+          totalBytes: 0,
+          skippedCount: scanned.skippedCount,
+          snapshot: emptySnap.snapshot,
+          message: `当前目录暂无可备份普通文件，已记录基线快照（${emptySnap.snapshot.snapshotId}）。`,
+        });
       },
     }),
   );

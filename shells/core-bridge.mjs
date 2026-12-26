@@ -19,6 +19,7 @@ import {
   probeDaemonHealth,
   readRuntimeInfo,
 } from "../daemon/ensure-daemon.mjs";
+import { createUnrefInterval } from "../core/shared-runtime.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const PKG_ROOT = resolve(HERE, "..");
@@ -255,7 +256,7 @@ export function createExoskeletonShellBridge(options = {}) {
 
   function ensureReconnectTimer() {
     if (!enableReconnect || disposed || reconnectTimer) return;
-    reconnectTimer = setInterval(() => {
+    reconnectTimer = createUnrefInterval(() => {
       if (disposed || inFlightRegister || inFlightUnregister) return;
       let info = null;
       try {
@@ -272,7 +273,6 @@ export function createExoskeletonShellBridge(options = {}) {
         void register().catch(() => {});
       }
     }, reconnectIntervalMs);
-    reconnectTimer.unref?.();
   }
 
   function resolveCurrentWorkspace() {

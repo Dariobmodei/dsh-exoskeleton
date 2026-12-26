@@ -69,7 +69,7 @@ export class HostReloader {
     this.config = options.config ?? {};
     this.link = new ChassisLink(options.chassis, () => this.stopTimer());
     this.nowFn = options.now ?? (() => Date.now());
-    this.setIntervalFn = options.setIntervalFn ?? ((fn, ms) => setInterval(fn, ms));
+    this.setIntervalFn = options.setIntervalFn ?? ((fn, ms) => { const t = setInterval(fn, ms); t.unref?.(); return t; });
     this.clearIntervalFn = options.clearIntervalFn ?? ((id) => clearInterval(id as ReturnType<typeof setInterval>));
     this.spawnFn = options.spawnFn ?? ((command, args, opts) => spawn(command, args, opts));
     this.platform = options.platform ?? process.platform;

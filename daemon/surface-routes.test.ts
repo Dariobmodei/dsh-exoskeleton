@@ -81,18 +81,21 @@ describe("Magnetic Snap-In surface routes & 4-element Task Glass truth", () => {
     const { origin } = await startTestServer(webServer);
 
     try {
-      // 1. Initial GET /surface/state: 6 modules, mobile locked while offline, undo available in git ws
+      // 1. Initial GET /surface/state: 10 modules, mobile locked while offline, undo available in git ws
       const initRes = await fetch(`${origin}/api/exoskeleton/surface/state`);
       expect(initRes.status).toBe(200);
       const initData = (await initRes.json()) as {
         ok: boolean;
         assembled: unknown[];
-        catalog: Array<{ id: string; available: boolean; lockedReason: string }>;
+        catalog: Array<{ id: string; title: string; summary: string; available: boolean; lockedReason: string }>;
         taskGlass: { attentionState: string; stalled: boolean };
       };
       expect(initData.ok).toBe(true);
       expect(initData.assembled).toEqual([]);
-      expect(initData.catalog).toHaveLength(6);
+      expect(initData.catalog).toHaveLength(10);
+      expect(initData.catalog.map((c) => c.id)).toEqual(
+        expect.arrayContaining(["glass", "mobile", "memory", "preview", "undo", "fleet", "blueprint", "decision", "rooms", "assets"]),
+      );
       const mobileCat = initData.catalog.find((c) => c.id === "mobile");
       expect(mobileCat?.available).toBe(false);
       expect(mobileCat?.lockedReason).toContain("Wi-Fi");
@@ -272,13 +275,267 @@ describe("Magnetic Snap-In surface routes & 4-element Task Glass truth", () => {
     const tg = ssePayload.taskGlass as { attentionState: string; lastActionSummary: string; lastActionAt: string };
     expect(tg.attentionState).toBe("hands_off");
     expect(tg.lastActionSummary).toContain("第 4 轮");
+    expect(tg.lastActionSummary).not.toContain("反重力推理心跳");
     expect(typeof tg.lastActionAt).toBe("string");
 
-    // Verify /api/exoskeleton/surface/state reflects the same truth
+    // Verify /api/exoskeleton/surface/state reflects the same truth and scrubs NO_TOOL_CALL / 回合结束 noise
     const stateRes = await fetch(`${daemon.origin}/api/exoskeleton/surface/state`);
     expect(stateRes.status).toBe(200);
-    const stateBody = (await stateRes.json()) as { ok: boolean; taskGlass: { lastActionSummary: string } };
+    const stateBody = (await stateRes.json()) as {
+      ok: boolean;
+      catalog: Array<{ id: string; available: boolean; lockedReason: string }>;
+      taskGlass: { lastActionSummary: string };
+    };
     expect(stateBody.ok).toBe(true);
     expect(stateBody.taskGlass.lastActionSummary).toContain("第 4 轮");
+    expect(stateBody.taskGlass.lastActionSummary).not.toContain("反重力推理心跳");
+    // Non-Git plain workspace still keeps undo available (lightweight non-Git snapshot)
+    const undoCat = stateBody.catalog.find((c) => c.id === "undo");
+    expect(undoCat?.available).toBe(true);
+    expect(undoCat?.lockedReason).toBe("");
+    const mobileCat = stateBody.catalog.find((c) => c.id === "mobile");
+    expect(mobileCat?.lockedReason).toContain("公网");
+
+    const noisePulseRes = await fetch(`${daemon.origin}/api/exoskeleton/surface/pulse`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ actionSummary: "反重力回合结束 · NO_TOOL_CALL" }),
+    });
+    expect(noisePulseRes.status).toBe(200);
+    const afterNoise = (await noisePulseRes.json()) as { taskGlass: { lastActionSummary: string } };
+    expect(afterNoise.taskGlass.lastActionSummary).not.toContain("NO_TOOL_CALL");
+    expect(afterNoise.taskGlass.lastActionSummary).not.toContain("反重力回合结束");
   }, 15_000);
+
+  it("isolates assembly state, taskGlass, and persisted pins independently per spaceId and workspaceDir while preserving global default behavior", async () => {
+    const exoHome = makeTempDir("exo-surface-spaces-");
+    const wsA = join(exoHome, "proj-a");
+    const wsB = join(exoHome, "proj-b");
+    mkdirSync(join(wsA, ".git"), { recursive: true });
+    mkdirSync(wsB, { recursive: true });
+
+    const webServer = createHttpWebServerAdapter();
+    const surface = mountSurfaceRoutes(webServer, { exoHome });
+    const { origin } = await startTestServer(webServer);
+
+    try {
+      // Assemble & pin inside topic space "space-pet-1"
+      const petAsm = await fetch(`${origin}/api/exoskeleton/surface/assemble`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          spaceId: "space-pet-1",
+          modules: ["autonomous_watch", "budget_guard"],
+          taskGlass: { attentionState: "hands_off", goal: "搭子巡航中", lastActionSummary: "检查今日消费" },
+        }),
+      });
+      expect(petAsm.status).toBe(200);
+      const petPin = await fetch(`${origin}/api/exoskeleton/surface/pin`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ spaceId: "space-pet-1", moduleId: "budget_guard", pinned: true }),
+      });
+      expect(petPin.status).toBe(200);
+
+      // Assemble independently inside workspace wsA
+      const wsAAsm = await fetch(`${origin}/api/exoskeleton/surface/assemble`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          workspaceDir: wsA,
+          modules: ["preview", "snapshots", "ext:chemsmith"],
+          taskGlass: { attentionState: "need_human", goal: "研发对比待拍板" },
+        }),
+      });
+      expect(wsAAsm.status).toBe(200);
+
+      // Query each space independently + global default (must stay clean and unpolluted!)
+      const globalState = await (await fetch(`${origin}/api/exoskeleton/surface/state`)).json();
+      const petState = await (await fetch(`${origin}/api/exoskeleton/surface/state?spaceId=space-pet-1`)).json();
+      const wsAState = await (await fetch(`${origin}/api/exoskeleton/surface/state?workspaceDir=${encodeURIComponent(wsA)}`)).json();
+      const wsBState = await (await fetch(`${origin}/api/exoskeleton/surface/state?workspaceDir=${encodeURIComponent(wsB)}`)).json();
+
+      expect(globalState.assembled).toEqual([]);
+      expect(globalState.taskGlass.goal).toBe("");
+
+      expect(petState.spaceId).toBe("space-pet-1");
+      expect(petState.assembled.map((m: { id: string }) => m.id)).toEqual(
+        expect.arrayContaining(["glass", "autonomous_watch", "budget_guard"]),
+      );
+      expect(petState.assembled.find((m: { id: string }) => m.id === "budget_guard")?.pinned).toBe(true);
+      expect(petState.taskGlass.goal).toBe("搭子巡航中");
+
+      expect(wsAState.workspaceDir).toBe(wsA);
+      expect(wsAState.assembled.map((m: { id: string }) => m.id)).toEqual(
+        expect.arrayContaining(["glass", "preview", "snapshots", "ext:chemsmith"]),
+      );
+      expect(wsAState.assembled.some((m: { id: string }) => m.id === "budget_guard")).toBe(false);
+      expect(wsAState.taskGlass.goal).toBe("研发对比待拍板");
+
+      expect(wsBState.assembled).toEqual([]);
+      expect(wsBState.taskGlass.goal).toBe("");
+
+      // Reloading restores per-space persisted pins from surface-prefs.json
+      const webServer2 = createHttpWebServerAdapter();
+      const restored = mountSurfaceRoutes(webServer2, { exoHome });
+      try {
+        const restoredPet = restored.getState({ spaceId: "space-pet-1" });
+        expect(restoredPet.assembled.some((m: { id: string; pinned: boolean }) => m.id === "budget_guard" && m.pinned)).toBe(true);
+        expect(restored.getState().assembled).toEqual([]);
+      } finally {
+        restored.dispose();
+      }
+    } finally {
+      surface.dispose();
+    }
+  });
+
+  it("supports assembling, pinning, and dismissing blueprint, decision, rooms, and assets with plain human labels", async () => {
+    const exoHome = makeTempDir("exo-surface-new-mods-");
+    const wsDir = join(exoHome, "ws");
+    mkdirSync(wsDir, { recursive: true });
+
+    const webServer = createHttpWebServerAdapter();
+    const surface = mountSurfaceRoutes(webServer, { exoHome, getWorkspaceDir: () => wsDir });
+    const { origin } = await startTestServer(webServer);
+
+    try {
+      const asmRes = await fetch(`${origin}/api/exoskeleton/surface/assemble`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          workspaceDir: wsDir,
+          modules: ["blueprint", "decision", "rooms", "assets"],
+          reason: "展示项目方案、方案对比、多 AI 群聊与本机软件",
+          trigger: "agent",
+        }),
+      });
+      expect(asmRes.status).toBe(200);
+      const asmBody = (await asmRes.json()) as {
+        ok: boolean;
+        assembled: Array<{ id: string }>;
+        catalog: Array<{ id: string; title: string; summary: string; assembled: boolean }>;
+      };
+      expect(asmBody.ok).toBe(true);
+      expect(asmBody.assembled.map((m) => m.id)).toEqual(
+        expect.arrayContaining(["blueprint", "decision", "rooms", "assets"]),
+      );
+
+      const expectedLabels: Record<string, string> = {
+        blueprint: "项目方案",
+        decision: "方案对比",
+        rooms: "多 AI 群聊",
+        assets: "本机软件与项目",
+      };
+      for (const [id, title] of Object.entries(expectedLabels)) {
+        const entry = asmBody.catalog.find((c) => c.id === id);
+        expect(entry).toBeTruthy();
+        expect(entry?.title).toBe(title);
+        expect(entry?.assembled).toBe(true);
+        expect(entry?.summary.length).toBeGreaterThan(6);
+      }
+
+      const pinRes = await fetch(`${origin}/api/exoskeleton/surface/pin`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ workspaceDir: wsDir, moduleId: "blueprint", pinned: true }),
+      });
+      expect(pinRes.status).toBe(200);
+
+      const dismissRes = await fetch(`${origin}/api/exoskeleton/surface/assemble`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          workspaceDir: wsDir,
+          dismiss: ["blueprint", "decision", "rooms", "assets"],
+          trigger: "agent",
+        }),
+      });
+      const afterDismiss = (await dismissRes.json()) as { assembled: Array<{ id: string }> };
+      // Pinned blueprint stays; unpinned decision/rooms/assets dismissed cleanly
+      expect(afterDismiss.assembled.map((m) => m.id)).toEqual(["blueprint"]);
+    } finally {
+      surface.dispose();
+    }
+  });
+
+  it("supports incremental assemble hot-updates (preserves modules when omitted, merges stepUpdate and lastActionSummary)", async () => {
+    const exoHome = makeTempDir("exo-surface-incremental-");
+    const wsDir = join(exoHome, "ws-inc");
+    mkdirSync(wsDir, { recursive: true });
+
+    let fakeNow = Date.parse("2026-12-25T10:00:00.000Z");
+    const webServer = createHttpWebServerAdapter();
+    const surface = mountSurfaceRoutes(webServer, {
+      exoHome,
+      nowFn: () => fakeNow,
+      getWorkspaceDir: () => wsDir,
+    });
+    const { origin } = await startTestServer(webServer);
+
+    try {
+      // Initial mount with modules + steps
+      const initRes = await fetch(`${origin}/api/exoskeleton/surface/assemble`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          workspaceDir: wsDir,
+          modules: ["glass", "undo", "blueprint"],
+          goal: "修复 MCP 工具痛点",
+          attentionState: "hands_off",
+          lastActionSummary: "开始梳理问题",
+          steps: [
+            { title: "补齐 Schema", status: "in_progress", detail: "检查 4 颗原语" },
+            { title: "跑全量单测", status: "pending" },
+          ],
+        }),
+      });
+      expect(initRes.status).toBe(200);
+
+      // Incremental stepUpdate without passing `modules` -> preserves existing modules & updates matching step in place
+      fakeNow += 12_000;
+      const stepRes = await fetch(`${origin}/api/exoskeleton/surface/assemble`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          workspaceDir: wsDir,
+          stepUpdate: { title: "补齐 Schema", status: "done", detail: "4 颗原语已对齐", elapsedSec: 12 },
+        }),
+      });
+      expect(stepRes.status).toBe(200);
+      const stepBody = (await stepRes.json()) as {
+        assembled: Array<{ id: string }>;
+        taskGlass: { goal: string; lastActionSummary: string; steps: Array<{ title: string; status: string; detail?: string; elapsedSec?: number }> };
+      };
+      expect(stepBody.assembled.map((m) => m.id)).toEqual(expect.arrayContaining(["glass", "undo", "blueprint"]));
+      expect(stepBody.taskGlass.goal).toBe("修复 MCP 工具痛点");
+      expect(stepBody.taskGlass.steps).toEqual([
+        { title: "补齐 Schema", status: "done", detail: "4 颗原语已对齐", elapsedSec: 12 },
+        { title: "跑全量单测", status: "pending" },
+      ]);
+
+      // Incremental append of a new step via stepUpdate + lastActionSummary only
+      fakeNow += 5_000;
+      const summaryRes = await fetch(`${origin}/api/exoskeleton/surface/assemble`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          workspaceDir: wsDir,
+          lastActionSummary: "正在同步本机插件并校验哈希",
+          stepUpdate: { title: "同步本机插件", status: "in_progress" },
+        }),
+      });
+      expect(summaryRes.status).toBe(200);
+      const sumBody = (await summaryRes.json()) as {
+        assembled: Array<{ id: string }>;
+        taskGlass: { goal: string; lastActionSummary: string; steps: Array<{ title: string; status: string }> };
+      };
+      expect(sumBody.assembled.map((m) => m.id)).toEqual(expect.arrayContaining(["glass", "undo", "blueprint"]));
+      expect(sumBody.taskGlass.goal).toBe("修复 MCP 工具痛点");
+      expect(sumBody.taskGlass.lastActionSummary).toBe("正在同步本机插件并校验哈希");
+      expect(sumBody.taskGlass.steps.map((s) => s.title)).toEqual(["补齐 Schema", "跑全量单测", "同步本机插件"]);
+    } finally {
+      surface.dispose();
+    }
+  });
 });

@@ -3,7 +3,7 @@ import { existsSync, readFileSync, renameSync } from "node:fs";
 import { join } from "node:path";
 import type { ToolParamSpec } from "../../core/contracts.ts";
 
-export type Verdict = "pass" | "fail" | "blocked";
+export type Verdict = "pass" | "fail" | "blocked" | "unverified";
 
 export interface BlackboxReviewInput {
   verdict: Verdict;
@@ -11,6 +11,11 @@ export interface BlackboxReviewInput {
   report: string;
   blueprintCheck?: string;
   evidenceImages?: string[];
+  testedVersion?: string;
+  environment?: string;
+  coveredScope?: string[];
+  uncoveredScope?: string[];
+  operations?: string[];
 }
 
 export type BlackboxReview = {
@@ -31,8 +36,8 @@ function normalizeMissingBlocks(value: unknown): string[] {
 export function validateVerdict(input: BlackboxReviewInput): BlackboxReview {
   if (!input || typeof input !== "object") throw new Error("Review input must be an object.");
   const { verdict } = input;
-  if (verdict !== "pass" && verdict !== "fail" && verdict !== "blocked") {
-    throw new Error(`Invalid verdict ${JSON.stringify(verdict)}: expected "pass", "fail", or "blocked".`);
+  if (verdict !== "pass" && verdict !== "fail" && verdict !== "blocked" && verdict !== "unverified") {
+    throw new Error(`Invalid verdict ${JSON.stringify(verdict)}: expected "pass", "fail", "blocked", or "unverified".`);
   }
   if (typeof input.report !== "string" || input.report.trim().length === 0) {
     throw new Error("Review report must be a non-empty user-facing narrative.");
@@ -59,7 +64,7 @@ export function formatReviewMarkdown(
 }
 
 const REVIEW_RE =
-  /^(?:\uFEFF)?verdict:[ \t]*(pass|fail|blocked)[ \t]*\r?\nmissing_blocks:[ \t]*([^\r\n]*)\r?\n\r?\n([\s\S]*)$/;
+  /^(?:\uFEFF)?verdict:[ \t]*(pass|fail|blocked|unverified)[ \t]*\r?\nmissing_blocks:[ \t]*([^\r\n]*)\r?\n\r?\n([\s\S]*)$/;
 
 export function parseReviewMarkdown(content: string): BlackboxReview {
   if (typeof content !== "string") throw new Error("review.md content must be a string.");
@@ -170,9 +175,14 @@ export function renameWithRetry(src: string, dest: string): void {
 
 export const WB_REVIEW_PARAMETERS: Record<string, ToolParamSpec> = {
   ticketId: { type: "string", description: "待验收工单 ID（位于 .workbench/tickets/in-review/ 下）。", required: true },
-  verdict: { type: "string", description: '验收结论：仅允许 "pass"、"fail" 或 "blocked"。', required: true },
+  verdict: { type: "string", description: '验收结论：仅允许 "pass"、"fail"、"blocked" 或 "unverified"（环境不足未能验证）。', required: true },
   missingBlocks: { type: "array", description: "尚未实际跑通的核心路径列表；非空时严禁判 pass。", items: { type: "string" } },
   report: { type: "string", description: "真实用户视角的完整体验与问题复现报告（严禁截断）。", required: true },
+  testedVersion: { type: "string", description: "可选：实际验收的成品交付版本号（默认自动绑定当前工单 deliveryVersion）。" },
+  environment: { type: "string", description: "可选：真实操作与验收环境说明（如桌面正式包 / Android 14 / 隔离进程）。" },
+  coveredScope: { type: "array", description: "可选：本次真实操作验证通过的范围清单。", items: { type: "string" } },
+  uncoveredScope: { type: "array", description: "可选：受限于环境未覆盖的边界项清单。", items: { type: "string" } },
+  operations: { type: "array", description: "可选：独立验收者实际执行的关键用户动作清单。", items: { type: "string" } },
   blueprintCheck: {
     type: "string",
     description: "对照定稿蓝图核查工单是否存在滑坡降级，以及蓝图还缺哪些拼图。",
@@ -183,4 +193,5 @@ export const WB_REVIEW_PARAMETERS: Record<string, ToolParamSpec> = {
     items: { type: "string" },
   },
   lesson: { type: "string", description: "可选的跨工单可复用经验教训脉冲。" },
+  actor: { type: "string", description: "可选：显式声明独立验收者身份（严禁与开发交付者相同）。" },
 };

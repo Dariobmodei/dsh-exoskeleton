@@ -1,0 +1,71 @@
+#!/usr/bin/env node
+// One entry for old and new chats. Actor and session come from the actual
+// host adapter. No command-line override, web state or foreground guessing.
+import { homedir } from "node:os";
+import { join } from "node:path";
+import { catchup } from "../shells/codex/catchup.mjs";
+import { openClient } from "../shells/codex/client.mjs";
+import { fromSelection } from "./project-attachment.mjs";
+
+const installed = join(homedir(), ".gemini", "config", "plugins", "exoskeleton-shell", "server", "mcp-server.mjs");
+const ensure = (v, msg) => { if (!v) throw Error(msg); };
+const has = name => !!process.env[name]?.trim();
+const reads = new Set(["help", "discover", "catchup", "status", "resume", "history", "inbox", "state",
+  "request_status", "seat_receipt", "room_history", "room_context", "report_devices", "report_status"]);
+const callerKeys = ["actor", "actorHost", "fromHost", "hostId", "sessionId", "actorSessionId", "participantSessionId", "asHost"];
+
+// Discovery has no workspace hint. A projectless CWD is never an enrollment request.
+async function run(action) {
+  if (!action || action === "--help") return {
+    usage: "将 UTF-8 JSON 对象传给标准输入。格式为 {workspaceDir, ticketId?, ...该动作的参数}。调用 node scripts/exo-team.mjs resume。用 help 查字段。",
+    origin: "由所在会话与对应的正式插件提供。不能传 actor 或 sessionId。读写都不需要切换前台。",
+    reads: [...reads], examples: ["catchup", "discover", "resume", "align", "review", "wake"],
+    catchup: "旧壳先用 exo_inbox({}) 取得 projectAccess.client。以空对象列项目，传项目指纹 projectKey 和可选的 ticketId 接班。不猜目录。",
+    assist:"新版 Codex 调 exo_assist。旧会话与反重力在本机用同目录 exo-assist.mjs --help，先 plan 核对主机、型号、档位与题面；仅有授权时 start 一次。status 凭原项目与原号回查。",
+    source:"随包 exo-source.mjs --help，freeze 与 verify 按明确选择的相对路径在本机逐件比对。",
+  };
+  ensure(process.argv.length === 3 && /^[a-z_]+$/.test(action), "只接受动作名，参数经标准输入传递");
+  const ag = has("ANTIGRAVITY_CONVERSATION_ID");
+  const codex = has("CODEX_THREAD_ID");
+  ensure(!(ag && codex), "宿主上下文不唯一。请回到发起工作的原会话调用。");
+  ensure(ag || codex || reads.has(action), "当前进程没有宿主提供的会话上下文。请在原会话用正式插件执行，勿自行设置身份。");
+  let raw = "";
+  process.stdin.setEncoding("utf8");
+  for await (const chunk of process.stdin) {
+    ensure(raw.length + chunk.length < 4 * 1024 * 1024, "输入过长，请改用项目内相对路径");
+    raw += chunk;
+  }
+  const input = JSON.parse(raw.replace(/^\uFEFF/, "").trim() || "{}");
+  ensure(input && typeof input === "object" && !Array.isArray(input), "需提供 JSON 对象");
+  const { workspaceDir, ...args } = input;
+  ensure(!callerKeys.some(k => Object.hasOwn(args, k)), "身份由客户端提供，拒绝代理签字");
+  ensure(["discover", "help", "catchup"].includes(action) || workspaceDir, "请用 discover 核对项目，再提供 workspaceDir");
+  const c = await openClient(ag ? { args: [installed] } : {});
+  const invoke = async (name, payload, target = workspaceDir) => {
+    const r = await c.invoke("exo_organ", { op: "call", organId: "project-team",
+      action: name, ...(target ? { workspaceDir:target } : {}), args: payload });
+    if (!ag) return r;
+    ensure(r?.ok && r.organId === "project-team" && r.action === name && r.data, "反重力插件未返回可验证的项目结果");
+    return r.data;
+  };
+  try {
+    if (action === "catchup") return await catchup(invoke, input, ag ? "antigravity" : codex ? "codex" : null);
+    if (!reads.has(action)) {
+      let current;
+      try { current = await invoke("status", {}); }
+      catch (e) { throw Error("写前核对未完成，本次未发出写请求。" + (e?.message || "")); }
+      ensure(current.actor === (ag ? "antigravity" : "codex") && current.alignmentScope === "session",
+        "未确认宿主与会话，未写入。请在原会话检查已安装插件。");
+      ensure(current.directionRef === args.directionRef, "方向已更新或缺少 directionRef，请先 resume 核对。" +
+        (current.attention?.summary || ""));
+    }
+    await fromSelection(action, args);
+    const result = await invoke(action, args);
+    if (["resume", "status"].includes(action) && (ag || codex))
+      ensure(result.actor === (ag ? "antigravity" : "codex") && result.alignmentScope === "session",
+        "此入口未确认真实会话，禁止用它代签");
+    return result;
+  } finally { await c.close(); }
+}
+try { console.log(JSON.stringify(await run(process.argv[2]))); }
+catch (e) { console.error(e.message); process.exitCode = 1; }

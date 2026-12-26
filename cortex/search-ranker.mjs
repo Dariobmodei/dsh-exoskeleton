@@ -94,6 +94,12 @@ export function rankAndFormatCandidates({
   const merged = [...cortexCards, ...tapeCards, ...archiveCards].sort((a, b) => b.score - a.score);
   const topHits = merged.slice(0, topK);
 
+  const bucketCounts = {
+    cortex: cortexCards.length,
+    tape: tapeCards.length,
+    archive: includeArchive ? archiveCards.length : 0,
+  };
+
   if (topHits.length === 0 || topHits[0].score < ABSTAIN_MIN_SCORE) {
     return {
       ok: true,
@@ -103,7 +109,7 @@ export function rankAndFormatCandidates({
       queries: queryList,
       count: 0,
       hits: [],
-      buckets: { cortex: [], tape: [], archive: [] },
+      bucketCounts: { cortex: 0, tape: 0, archive: 0 },
       elapsedMs,
     };
   }
@@ -115,11 +121,7 @@ export function rankAndFormatCandidates({
     queries: queryList,
     count: topHits.length,
     hits: topHits,
-    buckets: {
-      cortex: cortexCards.slice(0, topK),
-      tape: tapeCards.slice(0, topK),
-      archive: includeArchive ? archiveCards.slice(0, topK) : [],
-    },
+    bucketCounts,
     elapsedMs,
   };
 }

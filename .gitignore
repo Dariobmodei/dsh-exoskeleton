@@ -8,16 +8,12 @@ dist/*
 *.log
 *.tmp
 
-# .workbench 默认整体排除，只放行构成「活体示范」的核心真值
-.workbench/*
-!.workbench/blueprint.json
-!.workbench/preview/
-!.workbench/tickets/
-
-# 工单只看已完成切片；各目录下的 evidence/ 是 QA 本地取证（截图 / 端口报告），永不入库
-.workbench/tickets/*
-!.workbench/tickets/done/
-.workbench/tickets/done/*/evidence/
+# 既有示范件保持原跟踪关系。新工单、预览和现场资料默认只留本机。
+.workbench/
 
 # 本地渲染验收截图（临时产物，不入库）
 shells/**/.shots/
+
+# 桌面端打包暂存与 QA 截图/报告产物（不入库）
+apps/desktop/.staged/
+qa-artifacts/

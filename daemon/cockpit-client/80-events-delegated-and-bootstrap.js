@@ -1,0 +1,1049 @@
+/* Exoskeleton Cockpit Client: Global Delegated Clicks, SSE Live Sync & Application Bootstrap */
+/* ===== Global Delegated Click Handler ===== */
+function bindDelegatedClickEvents() {
+  // Global delegated clicks (keeps listeners lean & dynamic-safe)
+  document.addEventListener("click", function (ev) {
+    var t = ev.target && ev.target.closest ? ev.target : null;
+    if (!t) return;
+
+    // Close preview view switcher menu & aggregated host popover on outside click
+    if (state.previewMenuOpen && !t.closest(".view-switcher-anchor")) {
+      state.previewMenuOpen = false;
+      renderPreviewSwitcher();
+    }
+    var hostBtnClick = t.closest("#hostStatusDropdownBtn");
+    if (hostBtnClick) {
+      ev.stopPropagation();
+      state.hostPopoverOpen = !state.hostPopoverOpen;
+      renderTopbarHostCapsules();
+      return;
+    }
+    if (state.hostPopoverOpen && (!t.closest("#hostStatusPopover") || t.closest("[data-close-host-pop]"))) {
+      state.hostPopoverOpen = false;
+      renderTopbarHostCapsules();
+    }
+    if (t.closest("[data-open-kits]")) {
+      openModal("kitsModal");
+      return;
+    }
+    if (t.closest("#refreshLocalAssetsBtn")) {
+      refreshLocalAssets(true).then(function () { showToast("已重新检测本机软件与扩展"); });
+      return;
+    }
+
+    var closeM = t.closest("[data-close-modal]");
+    if (closeM) { closeModal(closeM.getAttribute("data-close-modal")); return; }
+    if (t.classList && t.classList.contains("modal-backdrop")) { closeModal(t.id); return; }
+
+    var openM = t.closest("[data-open-modal]");
+    if (openM) { openModal(openM.getAttribute("data-open-modal")); return; }
+
+    var navV = t.closest(".nav-item[data-view]");
+    if (navV) { setActiveView(navV.getAttribute("data-view")); return; }
+
+    var sentT = t.closest("[data-sentinel-tab]");
+    if (sentT) { setActiveView(sentT.getAttribute("data-sentinel-tab")); return; }
+
+    var sentJump = t.closest("[data-sentinel-jump]");
+    if (sentJump) { setActiveView(sentJump.getAttribute("data-sentinel-jump")); return; }
+
+    var jumpV = t.closest("[data-jump-view]");
+    if (jumpV) { state.previewMenuOpen = false; setActiveView(jumpV.getAttribute("data-jump-view")); return; }
+
+    var openRooms = t.closest("[data-open-rooms], [data-project-rooms]");
+    if (openRooms) {
+      ev.preventDefault();
+      var targetRoomWs = openRooms.getAttribute("data-open-rooms") || "";
+      switchView("rooms", targetRoomWs ? { workspaceDir: targetRoomWs } : undefined);
+      return;
+    }
+
+    var teamLink = t.closest("[data-team-progress]");
+    if (teamLink) {
+      if (!currentWorkspaceReady() || !sameWorkspace(new URL(teamLink.href).searchParams.get("workspaceDir"), getTargetWorkspaceDir())) {
+        ev.preventDefault(); showToast("当前项目已变化，请重新同步后再查看。"); return;
+      }
+      if (typeof window.__EXO_HOST_OPEN_LINK__ === "function") {
+        ev.preventDefault(); void window.__EXO_HOST_OPEN_LINK__(teamLink.href);
+      }
+      return;
+    }
+
+    var openWide = t.closest("[data-open-wide]");
+    if (openWide) { openWideStandaloneUrl(openWide.getAttribute("data-open-wide")); return; }
+
+    var hostPeek = t.closest("[data-open-host-peek]");
+    if (hostPeek) { openSidePeek("session", { hostId: hostPeek.getAttribute("data-open-host-peek"), sessionId: "__new__" }); return; }
+
+    var sessPeek = t.closest("[data-open-session-peek]");
+    if (sessPeek) { openSidePeek("session", { hostId: sessPeek.getAttribute("data-open-session-peek"), sessionId: sessPeek.getAttribute("data-session-id") }); return; }
+
+    var relayMode = t.closest("[data-peek-relay-mode]");
+    if (relayMode) { state.peekRelayMode = relayMode.getAttribute("data-peek-relay-mode"); renderSidePeek(); return; }
+
+    if (t.closest("#peekSendBtn")) { sendPeekMessage(); return; }
+    if (t.closest("#probeBtn")) { runRealProbe(false); return; }
+    if (t.closest("#refreshHomeBtn")) { triggerFullRefresh(); showToast("正在刷新项目状态…"); return; }
+
+    var packBtn = t.closest("[data-copy-handoff-pack]");
+    if (packBtn) { copyHandoffPackForWorkspace(packBtn.getAttribute("data-copy-handoff-pack")); return; }
+
+    var swWs = t.closest("[data-switch-workspace]");
+    if (swWs) { switchWorkspace(swWs.getAttribute("data-switch-workspace")); return; }
+
+    if (t.closest("[data-retry-workspace]")) { triggerFullRefresh(); return; }
+    var appQ = t.closest("[data-approve-qid]");
+    if (appQ) { submitQuestionApproval(appQ.getAttribute("data-approve-qid"), appQ.getAttribute("data-approve-ans")); return; }
+
+    var snzQ = t.closest("[data-snooze-qid], [data-unsnooze-qid]");
+    if (snzQ) {
+      var snooze = snzQ.hasAttribute("data-snooze-qid");
+      var qid = snzQ.getAttribute(snooze ? "data-snooze-qid" : "data-unsnooze-qid");
+      var snoozeEpoch = state.workspaceEpoch;
+      if (!currentWorkspaceReady() || !qid || state.snoozeBusy[qid]) return;
+      state.snoozeBusy[qid] = true;
+      snzQ.disabled = true;
+      fetchJson("/api/exoskeleton/questions/snooze", {
+        method: "POST", headers: { "content-type": "application/json" },
+        body: JSON.stringify({ questionId: qid, snoozed: snooze, workspaceDir: getTargetWorkspaceDir() })
+      }).then(function (r) {
+        if (snoozeEpoch !== state.workspaceEpoch) return;
+        delete state.snoozeBusy[qid];
+        if (r.ok && r.data && r.data.ok === true && r.data.questionId === qid && r.data.snoozed === snooze) {
+          state.snoozedIds[qid] = snooze;
+          showToast(snooze ? "已设为稍后再看，仍待决定" : "已恢复提醒");
+          refreshWorkspacesOverview();
+        } else {
+          showToast("未能更改提醒，请重试。");
+        }
+        renderHomeStage();
+        renderGlobalBadges();
+      });
+      return;
+    }
+
+    var decProp = t.closest("[data-decide-proposal]");
+    if (decProp) { decideCoreProposal(decProp.getAttribute("data-proposal-id"), decProp.getAttribute("data-decide-proposal")); return; }
+
+    var photo = t.closest("[data-handoff-image]");
+    if (photo) { openReceivedPhoto(photo); return; }
+
+    var ackH = t.closest("[data-handoff-ack]");
+    if (ackH) {
+      var hid = ackH.getAttribute("data-handoff-ack");
+      var ackEpoch = state.workspaceEpoch;
+      if (!currentWorkspaceReady() || !hid || state.ackingHandoffIds[hid]) return;
+      state.ackingHandoffIds[hid] = true;
+      renderHomeStage();
+      fetchJson("/api/exoskeleton/bus/handoff/ack", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ noteId: hid, workspaceDir: getTargetWorkspaceDir(), actor: "human:cockpit" }) }).then(function (res) {
+        if (ackEpoch !== state.workspaceEpoch) return;
+        delete state.ackingHandoffIds[hid];
+        var note = res.data && res.data.note;
+        if (res.ok && res.data && res.data.ok === true && note && note.noteId === hid && note.deliveryStatus === "acked" && sameWorkspace(note.targetWorkspaceDir, getTargetWorkspaceDir())) {
+          showToast("已签收交接便笺");
+          refreshWorkbenchState();
+        } else {
+          showToast("签收未确认，请保留便笺并重试。");
+          renderHomeStage();
+        }
+      });
+      return;
+    }
+
+    var copyH = t.closest("[data-handoff-copy]");
+    if (copyH) {
+      var cid = copyH.getAttribute("data-handoff-copy");
+      var hitNote = (state.handoffInbox || []).find(function (x) { return x && x.noteId === cid; });
+      if (hitNote) copyToClipboard(hitNote.copyableSummary || hitNote.message || "", "已复制交接便笺");
+      return;
+    }
+
+    var decConf = t.closest("[data-decide-conflict]");
+    if (decConf) {
+      var cmpId = decConf.getAttribute("data-decide-conflict");
+      var ch = decConf.getAttribute("data-choice");
+      if (!cmpId || !ch || (state.resolvingCompareIds && state.resolvingCompareIds[cmpId])) return;
+      var hitCmp = (state.reviewCompares || []).find(function (c) { return c && c.compareId === cmpId; });
+      var targetWs = (hitCmp && hitCmp.workspaceDir) ? hitCmp.workspaceDir : getTargetWorkspaceDir();
+      var noteEl = $("compareResolveNoteInput");
+      var resolveNote = noteEl ? noteEl.value.trim() : "";
+      var decEpoch = state.workspaceEpoch;
+      state.resolvingCompareIds[cmpId] = true;
+      renderHomeStage();
+      if (state.activeView === "compare_stage") renderCompareStage();
+      fetchJson("/api/exoskeleton/review-compares/" + encodeURIComponent(cmpId) + "/resolve", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          choice: ch,
+          note: resolveNote || undefined,
+          workspaceDir: targetWs,
+          actor: "human:cockpit"
+        })
+      }).then(function (res) {
+        delete state.resolvingCompareIds[cmpId];
+        if (decEpoch !== state.workspaceEpoch) return;
+        if (res.ok && res.data && res.data.ok === true) {
+          var updatedCmp = res.data.compare;
+          var fallbackResolution = res.data.resolution || { choice: ch, note: resolveNote, resolvedAt: new Date().toISOString() };
+          state.reviewCompares = (state.reviewCompares || []).map(function (c) {
+            if (!c || c.compareId !== cmpId) return c;
+            return updatedCmp || Object.assign({}, c, {
+              needsHumanDecision: false,
+              resolution: fallbackResolution
+            });
+          });
+          var choiceToastMap = {
+            adopt_a: "已采纳方案 A 并落盘保存",
+            adopt_b: "已采纳方案 B 并落盘保存",
+            merge_compromise: "已记录合并两版方案并保存",
+            request_more_evidence: "已打回要求补充修改并保存",
+            accept_partial: "已按已有结果收口并归档",
+            dismiss: "已归档移除该复核记录",
+            retry: "已归档旧记录，可重新发起复核"
+          };
+          showToast(choiceToastMap[ch] || "已保存复核定案");
+          if (state.activeView === "compare_stage" && state.activeCompareId === cmpId) {
+            state.activeCompareId = "";
+            state.compareReturnId = "";
+            setActiveView(state.compareReturnView || "home");
+          }
+          renderHomeStage();
+          renderSideWorkbench();
+          renderSpaceTabsBar();
+          renderGlobalBadges();
+          refreshWorkbenchState();
+          refreshSurfaceState();
+          refreshWorkspacesOverview();
+          refreshCrossHarnessExtras();
+        } else {
+          var errText = (res.data && res.data.error) || res.error || ("服务返回状态 " + (res.status || "异常"));
+          showToast("复核定案保存失败：" + errText);
+          renderHomeStage();
+          if (state.activeView === "compare_stage") renderCompareStage();
+          renderGlobalBadges();
+        }
+      });
+      return;
+    }
+
+    // === Next-Gen Delegated Click Handlers: Spaces, Tabs, Workbench, Extensions, Compare, Catalog, Web-AI ===
+    var hideViewBtn = t.closest("[data-hide-space-view]");
+    if (hideViewBtn) {
+      ev.stopPropagation();
+      var hideTok = hideViewBtn.getAttribute("data-hide-space-view");
+      var spKey = getActiveSpaceKey();
+      if (!state.spaceHiddenViews[spKey]) state.spaceHiddenViews[spKey] = {};
+      state.spaceHiddenViews[spKey][hideTok] = true;
+      persistCurrentSpaceLayout(true);
+      fallbackAfterHidingSpaceView(hideTok);
+      renderSpaceTabsBar();
+      showToast("已从本项目隐藏「" + (SPACE_VIEW_LABELS[hideTok] || hideTok) + "」，随时可在「全部功能」恢复");
+      return;
+    }
+
+    var selSp = t.closest("[data-select-space]");
+    if (selSp) { selectSpace(selSp.getAttribute("data-select-space")); return; }
+
+    var renSp = t.closest("[data-rename-space]");
+    if (renSp) { ev.stopPropagation(); renameSpace(renSp.getAttribute("data-rename-space")); return; }
+
+    var delSp = t.closest("[data-delete-space]");
+    if (delSp) { ev.stopPropagation(); deleteTopicSpaceById(delSp.getAttribute("data-delete-space")); return; }
+
+    var spTab = t.closest("[data-space-tab-view]");
+    if (spTab) {
+      var vTok = spTab.getAttribute("data-space-tab-view");
+      var activeSp = getActiveSpaceObject();
+      switchView(mapSpaceViewTokenToStage(vTok), vTok === "chat" ? { workspaceDir: (activeSp && activeSp.workspaceDir) || "@all" } : undefined);
+      return;
+    }
+
+    if (t.closest("#toggleWorkbenchBtn")) {
+      if (isNarrowDrawerViewport()) {
+        state.workbenchDrawerOpen = !state.workbenchDrawerOpen;
+        syncLayoutCssVars();
+        renderSideWorkbench();
+        renderSpaceTabsBar();
+      } else {
+        state.workbenchCollapsed = !state.workbenchCollapsed;
+        syncLayoutCssVars();
+        renderSideWorkbench();
+        renderSpaceTabsBar();
+        persistCurrentSpaceLayout(true);
+      }
+      return;
+    }
+    if (t.closest("#spaceTabsAddExtBtn")) { openModal("catalogModal"); return; }
+
+    var openExtStage = t.closest("[data-open-ext-stage]");
+    if (openExtStage) { closeModal("catalogModal"); openExtensionStage(openExtStage.getAttribute("data-open-ext-stage")); return; }
+
+    var reloadExtStage = t.closest("[data-reload-ext-stage]");
+    if (reloadExtStage) { openExtensionStage(reloadExtStage.getAttribute("data-reload-ext-stage")); showToast("正在刷新扩展视图…"); return; }
+
+    var repViewBtn = t.closest("[data-replace-default-view]");
+    if (repViewBtn) {
+      replaceDefaultViewWithExtension(
+        repViewBtn.getAttribute("data-replace-default-view"),
+        repViewBtn.getAttribute("data-ext-id") || "",
+        repViewBtn.getAttribute("data-restore-builtin") === "1"
+      );
+      return;
+    }
+
+    var mountEco = t.closest("[data-mount-ecosystem]");
+    if (mountEco) { mountDetectedEcosystem(mountEco.getAttribute("data-mount-ecosystem")); return; }
+
+    var wbFold = t.closest("[data-wb-fold]");
+    if (wbFold) {
+      var fId = wbFold.getAttribute("data-wb-fold");
+      state.collapsedWidgetIds[fId] = !state.collapsedWidgetIds[fId];
+      persistCurrentSpaceLayout(true);
+      renderSideWorkbench();
+      return;
+    }
+
+    var wbPin = t.closest("[data-wb-pin]");
+    if (wbPin) {
+      var pId = wbPin.getAttribute("data-wb-pin");
+      var spCur = getActiveSpaceObject();
+      if (!spCur || !spCur.spaceId || spCur.spaceId === "@all") {
+        showToast("请先切入具体项目后再置顶卡片");
+        return;
+      }
+      var curRecipe = Object.assign({ views: ["chat"], widgets: [], pinned: [], dismissed: [] }, spCur.recipe || {});
+      var pinnedArr = Array.isArray(curRecipe.pinned) ? curRecipe.pinned.slice() : [];
+      var alreadyPinned = pinnedArr.indexOf(pId) >= 0;
+      var nextPinned = alreadyPinned
+        ? pinnedArr.filter(function (x) { return x !== pId; })
+        : pinnedArr.concat([pId]);
+      var nextRecipe = Object.assign({}, curRecipe, { pinned: nextPinned });
+      var foundInSpaces = false;
+      var optimisticSpaces = (state.spaces || []).map(function (item) {
+        if (!item) return item;
+        var hit = item.spaceId === spCur.spaceId || (spCur.workspaceDir && item.workspaceDir && sameWorkspace(item.workspaceDir, spCur.workspaceDir));
+        if (!hit) return item;
+        foundInSpaces = true;
+        return Object.assign({}, item, { recipe: nextRecipe });
+      });
+      if (!foundInSpaces) {
+        optimisticSpaces.push(Object.assign({}, spCur, { recipe: nextRecipe }));
+      }
+      state.spaces = optimisticSpaces;
+      renderSideWorkbench();
+      saveCurrentSpaceRecipe(
+        alreadyPinned ? { unpin: [pId] } : { pin: [pId] },
+        alreadyPinned ? "已取消置顶此卡片" : "已置顶此卡片，切换项目自动保留"
+      ).then(function (ok) { if (!ok) refreshSpaces(); });
+      return;
+    }
+
+    var wbDismiss = t.closest("[data-wb-dismiss]");
+    if (wbDismiss) {
+      var dId = wbDismiss.getAttribute("data-wb-dismiss");
+      saveCurrentSpaceRecipe({ dismiss: [dId] }, "已从当前项目移除此卡片");
+      return;
+    }
+
+    if (t.closest("[data-take-snapshot]")) { takeLocalSnapshotNow(); return; }
+    if (t.closest("[data-wb-revert]")) { executeRevert("", ""); return; }
+    if (t.closest("#wbRunProbeBtn")) { runRealProbe(false); return; }
+
+    if (t.closest("[data-wb-toggle-cruise]")) {
+      if ($("safetyStopBtn")) $("safetyStopBtn").click();
+      return;
+    }
+
+    if (t.closest("#wbSavePersonaBtn")) {
+      var pTxt = $("wbPersonaTextarea") ? $("wbPersonaTextarea").value.trim() : "";
+      saveCurrentSpaceRecipe({ personaNotes: pTxt }, "已保存本空间人设与梗本笔记");
+      return;
+    }
+
+    if (t.closest("#wbSaveBudgetBtn")) {
+      var rawB = $("wbBudgetInput") ? $("wbBudgetInput").value.trim() : "";
+      var bVal = rawB === "" ? null : Number(rawB);
+      if (bVal !== null && (!isFinite(bVal) || bVal < 0)) { showToast("请输入大于等于 0 的预算金额"); return; }
+      saveCurrentSpaceRecipe({ budgetLimitYuan: bVal }, bVal === null ? "已取消每日消费上限" : ("已保存今日零花钱上限：¥" + bVal));
+      return;
+    }
+
+    var openCmp = t.closest("[data-open-compare]");
+    if (openCmp) { openCompareStage(openCmp.getAttribute("data-open-compare")); return; }
+
+    if (t.closest("[data-close-compare]")) {
+      state.activeCompareId = "";
+      state.compareReturnId = "";
+      setActiveView(state.compareReturnView || "home");
+      return;
+    }
+
+    var cmpMode = t.closest("[data-compare-mode]");
+    if (cmpMode) {
+      state.compareStageMode = cmpMode.getAttribute("data-compare-mode") === "sandbox" ? "sandbox" : "evidence";
+      renderCompareStage();
+      return;
+    }
+
+    var drillBtn = t.closest("[data-drill-compare-session]");
+    if (drillBtn) {
+      var dHost = drillBtn.getAttribute("data-drill-compare-session");
+      var dSess = drillBtn.getAttribute("data-session-id") || "__new__";
+      state.compareReturnId = drillBtn.getAttribute("data-compare-id") || state.activeCompareId;
+      openSidePeek("session", { hostId: dHost, sessionId: dSess });
+      return;
+    }
+
+    var retCmp = t.closest("[data-return-compare]");
+    if (retCmp) {
+      var rcId = retCmp.getAttribute("data-return-compare");
+      closeSidePeek();
+      openCompareStage(rcId);
+      return;
+    }
+
+    var pickTpl = t.closest("[data-pick-space-tpl]");
+    if (pickTpl) {
+      state.createSpaceTemplateId = pickTpl.getAttribute("data-pick-space-tpl") || "research_dev";
+      renderCreateSpaceModal();
+      return;
+    }
+
+    var togSpView = t.closest("[data-toggle-space-view]");
+    if (togSpView) {
+      var viewIdTok = togSpView.getAttribute("data-toggle-space-view");
+      var sKey = getActiveSpaceKey();
+      if (!state.spaceHiddenViews[sKey]) state.spaceHiddenViews[sKey] = {};
+      var curSpObj = getActiveSpaceObject();
+      var curViews = (curSpObj && curSpObj.recipe && Array.isArray(curSpObj.recipe.views)) ? curSpObj.recipe.views.slice() : ["chat"];
+      var currentlyShown = (curViews.indexOf(viewIdTok) >= 0 || (viewIdTok === "home" && curSpObj.templateId === "research_dev")) && !state.spaceHiddenViews[sKey][viewIdTok];
+      if (currentlyShown) {
+        state.spaceHiddenViews[sKey][viewIdTok] = true;
+        persistCurrentSpaceLayout(true);
+        if (viewIdTok !== "chat") saveCurrentSpaceRecipe({ removeViews: [viewIdTok] }, "");
+        fallbackAfterHidingSpaceView(viewIdTok);
+        showToast("已收起「" + (SPACE_VIEW_LABELS[viewIdTok] || viewIdTok) + "」");
+      } else {
+        delete state.spaceHiddenViews[sKey][viewIdTok];
+        persistCurrentSpaceLayout(true);
+        saveCurrentSpaceRecipe({ addViews: [viewIdTok] }, "已装配「" + (SPACE_VIEW_LABELS[viewIdTok] || viewIdTok) + "」");
+        if (state.activeView === "empty_stage") {
+          setActiveView(mapSpaceViewTokenToStage(viewIdTok), viewIdTok === "chat" ? { workspaceDir: (curSpObj && curSpObj.workspaceDir) || "@all" } : undefined);
+        }
+      }
+      renderSpaceTabsBar();
+      renderCatalogModal();
+      return;
+    }
+
+    var catTab = t.closest("[data-catalog-cat]");
+    if (catTab) {
+      state.catalogActiveCategory = catTab.getAttribute("data-catalog-cat") || "all";
+      renderCatalogModal();
+      return;
+    }
+
+    var catTogW = t.closest("[data-catalog-toggle-widget]");
+    if (catTogW) {
+      var targetW = catTogW.getAttribute("data-catalog-toggle-widget");
+      var spForCat = getActiveSpaceObject();
+      if (!spForCat || !spForCat.spaceId || spForCat.spaceId === "@all") {
+        showToast("全员群聊为全局聚合视图，请先切入具体项目再添加卡片");
+        return;
+      }
+      var curWList = getVisibleWorkbenchWidgetIds(spForCat);
+      var hasW = curWList.indexOf(targetW) >= 0;
+      var nextRecipe = Object.assign({ views: ["chat"], widgets: [], pinned: [], dismissed: [] }, spForCat.recipe || {});
+      var wArr = Array.isArray(nextRecipe.widgets) ? nextRecipe.widgets.slice() : [];
+      var dArr = Array.isArray(nextRecipe.dismissed) ? nextRecipe.dismissed.slice() : [];
+      if (hasW) {
+        wArr = wArr.filter(function (x) { return x !== targetW; });
+        if (dArr.indexOf(targetW) < 0) dArr.push(targetW);
+      } else {
+        dArr = dArr.filter(function (x) { return x !== targetW; });
+        if (wArr.indexOf(targetW) < 0) wArr.push(targetW);
+        if (!isNarrowDrawerViewport()) {
+          state.workbenchCollapsed = false;
+          syncLayoutCssVars();
+          persistCurrentSpaceLayout(false);
+        }
+      }
+      nextRecipe.widgets = wArr;
+      nextRecipe.dismissed = dArr;
+      state.spaces = (state.spaces || []).map(function (item) {
+        return (item && item.spaceId === spForCat.spaceId) ? Object.assign({}, item, { recipe: nextRecipe }) : item;
+      });
+      renderCatalogModal();
+      renderSideWorkbench();
+      renderSpaceTabsBar();
+      saveCurrentSpaceRecipe(
+        hasW ? { dismiss: [targetW] } : { restore: [targetW], addWidgets: [targetW] },
+        hasW ? "已从当前项目移除卡片" : "已添加到当前项目右侧面板"
+      ).then(function (ok) { if (!ok) refreshSpaces(); });
+      return;
+    }
+
+    var catOpenV = t.closest("[data-catalog-open-view]");
+    if (catOpenV) {
+      var vTarget = catOpenV.getAttribute("data-catalog-open-view");
+      closeModal("catalogModal");
+      setActiveView(mapSpaceViewTokenToStage(vTarget));
+      return;
+    }
+
+    if (t.closest("[data-catalog-open-sessions]")) {
+      closeModal("catalogModal");
+      setActiveView("rooms");
+      return;
+    }
+
+    var bpSortBtn = t.closest("[data-bp-sort]");
+    if (bpSortBtn) {
+      state.bpSortOrder = bpSortBtn.getAttribute("data-bp-sort") === "outline" ? "outline" : "newest";
+      state.bpExpandedIds = {};
+      state.bpExpandAllMode = "";
+      renderBlueprintStage();
+      return;
+    }
+
+    if (t.closest("[data-bp-expand-toggle]")) {
+      state.bpExpandedIds = {};
+      state.bpExpandAllMode = state.bpExpandAllMode === "all" ? "none" : "all";
+      renderBlueprintStage();
+      return;
+    }
+
+    var bpTogNode = t.closest("[data-bp-toggle-node]");
+    if (bpTogNode) {
+      var tNid = bpTogNode.getAttribute("data-bp-toggle-node");
+      var nodeCard = bpTogNode.closest("[data-bp-node-id]");
+      var wasCollapsed = Boolean(nodeCard && nodeCard.classList.contains("is-collapsed"));
+      state.bpExpandedIds[tNid] = wasCollapsed;
+      renderBlueprintStage();
+      return;
+    }
+
+    if (t.closest("[data-bp-toc-expand]")) {
+      state.bpTocExpanded = !state.bpTocExpanded;
+      renderBlueprintStage();
+      return;
+    }
+
+    var bpTocJump = t.closest("[data-bp-toc-jump]");
+    if (bpTocJump) {
+      var jumpNid = bpTocJump.getAttribute("data-bp-toc-jump");
+      if (jumpNid) {
+        state.bpExpandedIds[jumpNid] = true;
+        renderBlueprintStage();
+        var targetNodeEl = document.querySelector('[data-bp-node-id="' + jumpNid.replace(/"/g, '\\"') + '"]');
+        if (targetNodeEl && typeof targetNodeEl.scrollIntoView === "function") {
+          targetNodeEl.scrollIntoView({ behavior: "smooth", block: "start" });
+        }
+      }
+      return;
+    }
+
+    var webConn = t.closest("[data-webai-connect]");
+    if (webConn) {
+      connectWebAiProvider(webConn.getAttribute("data-webai-connect"), "", "");
+      return;
+    }
+
+    var webSend = t.closest("[data-webai-send]");
+    if (webSend) {
+      var wSid = webSend.getAttribute("data-webai-send");
+      var wPid = webSend.getAttribute("data-webai-provider");
+      var wInp = $("webAiSendInput-" + wPid);
+      var wText = wInp ? wInp.value.trim() : "";
+      if (wText && wInp) wInp.value = "";
+      sendWebAiQuickMessage(wSid, wPid, wText);
+      return;
+    }
+
+    var webDisc = t.closest("[data-webai-disconnect]");
+    if (webDisc) {
+      disconnectWebAiSession(webDisc.getAttribute("data-webai-disconnect"));
+      return;
+    }
+
+    var wdAck = t.closest("[data-watchdog-ack]");
+    if (wdAck) {
+      fetchJson("/api/exoskeleton/watchdog/heartbeat", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ watchId: wdAck.getAttribute("data-watchdog-ack"), summary: "人类已接手并复位计时" }) }).then(function () {
+        showToast("已复位计时并接手处理");
+        refreshSurfaceState();
+      });
+      return;
+    }
+
+    var wdUntrack = t.closest("[data-watchdog-untrack]");
+    if (wdUntrack) {
+      fetchJson("/api/exoskeleton/watchdog/untrack", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ watchId: wdUntrack.getAttribute("data-watchdog-untrack") }) }).then(function () {
+        showToast("已停止盯防该成员");
+        refreshSurfaceState();
+      });
+      return;
+    }
+
+    if (t.closest("#runWatchdogScanBtn")) {
+      fetchJson("/api/exoskeleton/watchdog/scan", { method: "POST", headers: { "content-type": "application/json" }, body: "{}" }).then(function () {
+        showToast("已完成本机活性扫描");
+        refreshSurfaceState();
+      });
+      return;
+    }
+
+    var draftBtn = t.closest("[data-draft-act]");
+    if (draftBtn) { handleBlueprintDraftAction(draftBtn.getAttribute("data-draft-act"), draftBtn.getAttribute("data-draft-id"), draftBtn.getAttribute("data-draft-node")); return; }
+
+    var annTog = t.closest("[data-bp-annotate-toggle]");
+    if (annTog) {
+      var nid = annTog.getAttribute("data-bp-annotate-toggle");
+      state.openAnnotateNodeId = state.openAnnotateNodeId === nid ? "" : nid;
+      renderBlueprintStage();
+      return;
+    }
+    var annSub = t.closest("[data-bp-annotate-submit]");
+    if (annSub) { submitBlueprintNote(annSub.getAttribute("data-bp-annotate-submit")); return; }
+    var bpPrev = t.closest("[data-bp-preview]");
+    if (bpPrev) { state.activePreviewVersionId = bpPrev.getAttribute("data-bp-preview"); setActiveView("preview"); refreshActivePreviewSurface(true); return; }
+
+    var tkRel = t.closest("[data-ticket-release]");
+    if (tkRel) { releaseTicket(tkRel.getAttribute("data-ticket-release")); return; }
+    if (t.closest("[data-ticket-release-all]")) { releaseTicket(""); return; }
+
+    var swExt = t.closest("[data-switch-ext-view]");
+    if (swExt) { switchExtensionView(swExt.getAttribute("data-switch-ext-view"), false); return; }
+    var retExt = t.closest("[data-retry-ext-view]");
+    if (retExt) { switchExtensionView(retExt.getAttribute("data-retry-ext-view"), false); return; }
+    if (t.closest("#copyExtJsonBtn")) {
+      state.previewMenuOpen = false;
+      renderPreviewSwitcher();
+      copyToClipboard(JSON.stringify({ id: "my-custom-view", name: "自定义视图画板", slot: "view", replaces: "preview", url: "http://localhost:4179/", persist: true }, null, 2), "已复制热插拔注册 JSON 模板");
+      return;
+    }
+
+    var pvBtn = t.closest("[data-preview-ver]");
+    if (pvBtn) { state.activePreviewVersionId = pvBtn.getAttribute("data-preview-ver"); refreshActivePreviewSurface(true); return; }
+
+    var unregExt = t.closest("[data-unregister-ext]");
+    if (unregExt) {
+      fetchJson("/api/exoskeleton/extensions/unregister", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ id: unregExt.getAttribute("data-unregister-ext") }) }).then(function () {
+        showToast("已卸载扩展");
+        refreshCrossHarnessExtras();
+      });
+      return;
+    }
+
+    var refWidget = t.closest("[data-refresh-widget]");
+    if (refWidget) {
+      var wid = refWidget.getAttribute("data-refresh-widget");
+      var wObj = (state.extensions || []).find(function (e) { return e && e.id === wid; });
+      if (wObj) refreshExtensionWidgetRpc(wObj);
+      return;
+    }
+    var hideWidget = t.closest("[data-hide-widget]");
+    if (hideWidget) { state.hiddenWidgetIds[hideWidget.getAttribute("data-hide-widget")] = true; renderExtensionWidgets(); return; }
+
+    var revBtn = t.closest("[data-revert-hash]");
+    if (revBtn) { executeRevert(revBtn.getAttribute("data-revert-hash"), revBtn.getAttribute("data-revert-mode") || ""); return; }
+
+    var askAi = t.closest("[data-ask-ai]");
+    if (askAi) {
+      if (askAi.getAttribute("data-ask-ai") === "enable-git-backup") {
+        dispatchPromptToActiveHost("请帮我为当前工作区初始化本地 Git 备份并做首次留档，以便后续所有文件改动都能无损撤回。");
+      }
+      return;
+    }
+
+    var memCat = t.closest("#memFilterRow [data-cat]");
+    if (memCat) {
+      state.memFilter = memCat.getAttribute("data-cat") || "all";
+      var btns = document.querySelectorAll("#memFilterRow [data-cat]");
+      for (var i = 0; i < btns.length; i += 1) btns[i].classList.toggle("active", btns[i] === memCat);
+      renderMemoryStage();
+      return;
+    }
+    var pausePref = t.closest("[data-pause-pref]");
+    if (pausePref) {
+      var ppid = pausePref.getAttribute("data-pause-pref");
+      state.pausedPrefIds[ppid] = !state.pausedPrefIds[ppid];
+      showToast(state.pausedPrefIds[ppid] ? "已临时暂停该偏好沿用" : "已恢复该长期偏好");
+      renderMemoryStage();
+      return;
+    }
+    var revPref = t.closest("[data-revoke-pref]");
+    if (revPref) {
+      var rpid = revPref.getAttribute("data-revoke-pref");
+      state.prefBusyId = rpid;
+      renderMemoryStage();
+      fetchJson("/api/exoskeleton/memory/preferences", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ action: "revoke", id: rpid }) }).then(function () {
+        state.prefBusyId = "";
+        showToast("已撤回该条长期偏好");
+        refreshMemoryCards();
+      });
+      return;
+    }
+    var markStale = t.closest("[data-mark-mem-stale]");
+    if (markStale) { ev.stopPropagation(); markMemoryStale(markStale.getAttribute("data-mark-mem-stale"), false); return; }
+    var markRef = t.closest("[data-mark-ref-stale]");
+    if (markRef) { markMemoryStale(markRef.getAttribute("data-mark-ref-stale"), true); return; }
+    var memPeek = t.closest("[data-open-mem-peek]");
+    if (memPeek) { openSidePeek("memory", { memoryId: memPeek.getAttribute("data-open-mem-peek") }); return; }
+
+    var cmdkBtn = t.closest("[data-cmdk-idx]");
+    if (cmdkBtn) {
+      var idx = Number(cmdkBtn.getAttribute("data-cmdk-idx"));
+      var it = state.cmdkItems[idx];
+      closeModal("cmdkModal");
+      if (it) it.run();
+      return;
+    }
+
+    // Desktop discovery portal handlers
+    var connAi = t.closest("[data-connect-ai]");
+    if (connAi) {
+      state.desktopConnecting = true;
+      renderHomeStage();
+      fetchJson("/api/exoskeleton/desktop/connect-ai", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ id: connAi.getAttribute("data-connect-ai") }) }).then(function (res) {
+        state.desktopConnecting = false;
+        showToast(res.ok && res.data && res.data.ok === true && res.data.installed
+          ? (res.data.message || "已安装连接件，请重启软件确认连接。")
+          : ((res.data && res.data.error) || "未确认安装成功，请重试。"));
+        refreshDesktopDiscovery();
+      });
+      return;
+    }
+    if (t.closest("#recheckDesktopRestartBtn")) { triggerFullRefresh(); showToast("正在重新检查连接状态…"); return; }
+    if (t.closest("#freeBrowseBtn") || t.closest("#freeBrowseTopBtn")) { state.freeBrowseMode = true; renderHomeStage(); return; }
+    if (t.closest("#copyConnectPromptBtn")) { copyToClipboard("请访问本机外骨骼目录 " + (state.daemonOrigin || "http://localhost") + "/api/exoskeleton/agent/manifest 并按指引接入外骨骼。", "已复制给 AI 的接入指令"); return; }
+    if (t.closest("#toggleCustomDirBtn")) { state.customDirOpen = !state.customDirOpen; renderHomeStage(); return; }
+    if (t.closest("#toggleDirectBrainBtn")) { state.wantDirectBrainForm = !state.wantDirectBrainForm; renderHomeStage(); return; }
+    if (t.closest("#openKitsFromDiscoverBtn")) { openModal("kitsModal"); return; }
+    if (t.closest("#saveDirectBrainBtn")) {
+      var keyVal = $("directBrainKeyInput") ? $("directBrainKeyInput").value.trim() : "";
+      if (!keyVal) { showToast("请先粘贴接入密码"); return; }
+      if (state.savingBrain) return;
+      state.savingBrain = true;
+      fetchJson("/api/exoskeleton/desktop/direct-brain", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ apiKey: keyVal }) }).then(function (res) {
+        state.savingBrain = false;
+        if (!res.ok || !res.data || res.data.ok !== true || res.data.configured !== true) {
+          showToast((res.data && res.data.error) || "未确认保存，请重试。");
+          return;
+        }
+        showToast("已在本机保存接入密码，尚未测试连接。");
+        if ($("directBrainKeyInput") && $("directBrainKeyInput").value.trim() === keyVal) {
+          $("directBrainKeyInput").value = "";
+          state.wantDirectBrainForm = false;
+          renderHomeStage();
+        }
+      });
+      return;
+    }
+    if (t.closest("#installCustomDirBtn")) {
+      var host = $("customDirHost") && $("customDirHost").value;
+      if (!host) { showToast("请先选择对应的 AI 软件。"); return; }
+      var dirVal = $("customDirPathInput") ? $("customDirPathInput").value.trim() : "";
+      if (!dirVal) { showToast("请先填写安装目录"); return; }
+      fetchJson("/api/exoskeleton/desktop/connect-ai", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ id: host, customDir: dirVal }) }).then(function (res) {
+        showToast(res.ok && res.data && res.data.ok === true && res.data.id === host && res.data.installed
+          ? "已写入指定目录，请重启或刷新对应软件后确认连接。"
+          : ((res.data && res.data.error) || "未确认安装成功，请核对目录。"));
+        refreshDesktopDiscovery();
+      });
+      return;
+    }
+    if (t.closest("#openDirectGuideBtn")) { showToast("前往常用大模型开放平台申请接口密钥后粘贴到此处即可。"); return; }
+
+    var starterAct = t.closest("[data-starter-action]");
+    if (starterAct) {
+      var actName = starterAct.getAttribute("data-starter-action");
+      if (actName === "kits") openModal("kitsModal");
+      else if (actName === "pref") { setActiveView("memory"); if ($("addPrefForm")) $("addPrefForm").classList.remove("hidden"); }
+      else if (actName === "blueprint") setActiveView("blueprint");
+      else if (actName === "mobile") openModal("pairModal");
+      return;
+    }
+
+    // Connect Hub shortcuts
+    if (t.closest("#connectOpenVitalsBtn")) { openSidePeek("vitals"); refreshVitals(true); return; }
+    if (t.closest("#connectOpenKitsBtn")) { openModal("kitsModal"); return; }
+    if (t.closest("#connectOpenSettingsBtn")) { openModal("settingsModal"); return; }
+
+    // Policy buttons inside Settings & Home
+    if (t.closest("#toggleNoExtraCostBtn")) {
+      if (state.policyBusy || !state.policies) return;
+      var desired = !(state.policies.resourceBounds && state.policies.resourceBounds.noExtraCost);
+      state.policyBusy = true;
+      $("toggleNoExtraCostBtn").disabled = true;
+      fetchJson("/api/exoskeleton/policies", {
+        method: "POST", headers: { "content-type": "application/json" },
+        body: JSON.stringify({ resourceBounds: { noExtraCost: desired } })
+      }).then(function (r) {
+        return fetchJson("/api/exoskeleton/policies").then(function (check) {
+          state.policyBusy = false;
+          var bounds = check.ok && check.data && check.data.ok !== false && check.data.resourceBounds;
+          if (bounds && typeof bounds.noExtraCost === "boolean") state.policies = check.data;
+          if (r.ok && r.data && r.data.ok !== false && bounds && bounds.noExtraCost === desired) {
+            showToast(desired ? "已开启不额外花钱边界" : "已关闭不额外花钱边界");
+          } else {
+            showToast(bounds ? "费用设置未确认，请核对当前开关。" : "未能核对费用设置，显示上次确认的状态。");
+          }
+          renderSettingsPolicyBox();
+        });
+      });
+      return;
+    }
+    var revPol = t.closest("[data-revoke-policy]");
+    if (revPol) {
+      fetchJson("/api/exoskeleton/policies", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ action: "revoke_rule", ruleId: revPol.getAttribute("data-revoke-policy") }) }).then(function (r) {
+        if (!r.ok || !r.data || r.data.ok === false) { showToast("撤回未确认，请重试。"); return; }
+        state.policies = r.data;
+        showToast("已撤回调度规则");
+        renderSettingsPolicyBox();
+      });
+      return;
+    }
+    if (t.closest("#toggleQuietWindowBtn")) {
+      if (state.policyBusy || !state.policies) return;
+      var curQw = state.policies.quietWindow || {};
+      var wantQuiet = !Boolean(curQw.currentlyActive || curQw.enabled);
+      state.policyBusy = true;
+      if ($("toggleQuietWindowBtn")) $("toggleQuietWindowBtn").disabled = true;
+      fetchJson("/api/exoskeleton/policies", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          quietWindow: {
+            enabled: wantQuiet,
+            label: wantQuiet ? "专注免打扰" : "",
+            untilIso: null
+          }
+        })
+      }).then(function (r) {
+        return fetchJson("/api/exoskeleton/policies").then(function (check) {
+          state.policyBusy = false;
+          if (check.ok && check.data && check.data.ok !== false) state.policies = check.data;
+          var actualQw = state.policies && state.policies.quietWindow;
+          var actualOn = Boolean(actualQw && (actualQw.currentlyActive || actualQw.enabled));
+          if (r.ok && r.data && r.data.ok !== false && actualOn === wantQuiet) {
+            showToast(wantQuiet ? "已开启专注免打扰时段" : "已关闭专注免打扰时段");
+          } else {
+            showToast("免打扰状态未确认，请重新核对");
+          }
+          renderSettingsPolicyBox();
+          renderHomeStage();
+        });
+      });
+      return;
+    }
+    if (t.closest("#openQuietDigestBtn") || t.closest("#settingsQuietDigestBtn")) {
+      fetchJson("/api/exoskeleton/policies/digest", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ consume: false }) }).then(function (r) {
+        showToast("专注时段暂存了 " + ((r.data && r.data.totalCount) || 0) + " 条提醒");
+      });
+      return;
+    }
+
+    // Kits tabs & docs & genre
+    var kitSw = t.closest("[data-kit-id]");
+    if (kitSw) {
+      var kid = kitSw.getAttribute("data-kit-id");
+      var kObj = (state.kitsList || []).find(function (x) { return x && x.id === kid; });
+      if (kObj) {
+        var firstD = Array.isArray(kObj.docs) && kObj.docs[0];
+        if (firstD) loadKitDoc(kObj.id, firstD.id);
+        else { state.kitsActiveKitId = kObj.id; renderKitsModal(); }
+      }
+      return;
+    }
+    var docBtn = t.closest("[data-kit-doc-id]");
+    if (docBtn) { loadKitDoc(state.kitsActiveKitId, docBtn.getAttribute("data-kit-doc-id")); return; }
+    var genBtn = t.closest("[data-slop-genre]");
+    if (genBtn) {
+      state.kitsSlopGenre = genBtn.getAttribute("data-slop-genre") || "prose";
+      var gBtns = document.querySelectorAll("#kitsGenreGroup [data-slop-genre]");
+      for (var g = 0; g < gBtns.length; g += 1) gBtns[g].classList.toggle("active", gBtns[g] === genBtn);
+      return;
+    }
+  });
+}
+
+/* ===== Global Event Registration Coordinator ===== */
+function bindEvents() {
+  bindDirectControlEvents();
+  bindDelegatedClickEvents();
+  bindKeyboardAndBridgeEvents();
+}
+
+/* ===== Pure SSE Event-Driven Live Sync (Zero Polling Timers) ===== */
+function connectSse() {
+  if (typeof EventSource !== "function") return;
+  if (state.sseSource) {
+    try { state.sseSource.close(); } catch (e) {}
+    state.sseSource = null;
+  }
+  try {
+    var es = new EventSource(withWorkspaceQuery(API + "/events"));
+    state.sseSource = es;
+    var sseRefreshTimer = null;
+    var onState = function () {
+      if (sseRefreshTimer) return;
+      sseRefreshTimer = setTimeout(function () {
+        sseRefreshTimer = null;
+        refreshWorkbenchState();
+        refreshWorkspacesOverview();
+        refreshVitals(false);
+        refreshMobileHosts();
+      }, 260);
+    };
+    es.addEventListener("shell.updated", function () {
+      onState();
+      refreshOnboarding();
+      refreshDesktopDiscovery();
+      refreshCrossHarnessExtras();
+    });
+    es.addEventListener("state.changed", onState);
+    es.addEventListener("blueprint.updated", onState);
+    es.addEventListener("preview.updated", function () {
+      onState();
+      if (state.activeView === "preview") refreshActivePreviewSurface(true);
+    });
+    es.addEventListener("preview.approved", onState);
+    es.addEventListener("ticket.dispatched", onState);
+    es.addEventListener("ticket.released", onState);
+    es.addEventListener("ticket.submitted", onState);
+    es.addEventListener("ticket.completed", onState);
+    es.addEventListener("ticket.reworked", onState);
+    es.addEventListener("artifact.human_modified", onState);
+    es.addEventListener("task.handoff_ready", onState);
+    es.addEventListener("surface.updated", function () { refreshSurfaceState(); });
+    es.addEventListener("watchdog.needs_human_rescue", function () { refreshSurfaceState(); });
+    es.addEventListener("watchdog.auto_recovered", function () { refreshSurfaceState(); });
+    es.addEventListener("safety.emergency_stop", function () { refreshSafetyStatus(); });
+    es.addEventListener("safety.resumed", function () { refreshSafetyStatus(); });
+    es.addEventListener("policy.updated", function () { refreshCrossHarnessExtras(); });
+    es.addEventListener("policy.alert_held", function () { refreshCrossHarnessExtras(); });
+    es.addEventListener("review.compared", function () { refreshCrossHarnessExtras(); refreshWorkspacesOverview(); });
+    es.addEventListener("review.resolved", function () { refreshCrossHarnessExtras(); refreshWorkspacesOverview(); });
+    es.addEventListener("session.message_sent", function () { refreshCrossHarnessExtras(); });
+    es.addEventListener("session.message_queued", function () { refreshCrossHarnessExtras(); });
+    es.addEventListener("extensions.updated", function () { refreshCrossHarnessExtras(); });
+    es.addEventListener("extensions.view_replaced", function () { refreshCrossHarnessExtras(); refreshSpaces(); });
+    es.addEventListener("space.created", function () { refreshSpaces(); });
+    es.addEventListener("space.recipe_updated", function () { refreshSpaces(); });
+    es.addEventListener("space.deleted", function () { refreshSpaces(); });
+    es.addEventListener("workspaces.updated", function () { refreshSpaces(); refreshWorkbenchState(); refreshWorkspacesOverview(); });
+    es.addEventListener("web_ai.session_connected", function () { refreshWebAiStatus(); refreshCrossHarnessExtras(); });
+    es.addEventListener("web_ai.session_disconnected", function () { refreshWebAiStatus(); refreshCrossHarnessExtras(); });
+    es.addEventListener("web_ai.message_replied", function () { refreshWebAiStatus(); });
+    es.addEventListener("question.snoozed", function () { refreshWorkspacesOverview(); renderHomeStage(); });
+    es.addEventListener("frp.started", function () { refreshFrpConfig(); refreshRemoteStatus(); });
+    es.addEventListener("frp.config.updated", function () { refreshFrpConfig(); refreshRemoteStatus(); });
+    es.addEventListener("mobile.relay.result", function () { refreshMobileHosts(); });
+    es.addEventListener("e2ee.stream.connected", function () { refreshMobileHosts(); });
+    es.addEventListener("e2ee.stream.disconnected", function () { refreshMobileHosts(); });
+    es.addEventListener("mobile.usb_ignited", function () { refreshMobileHosts(); });
+    window.addEventListener("beforeunload", function () { try { es.close(); } catch (e) {} });
+  } catch (e) {}
+}
+
+/* ===== Bootstrap ===== */
+var refreshInFlight = null;
+function triggerFullRefresh() {
+  if (refreshInFlight) return refreshInFlight;
+  refreshInFlight = Promise.all([
+    refreshHealthMeta(),
+    refreshVitals(false),
+    refreshWorkbenchState(),
+    refreshWorkspacesOverview(),
+    refreshSpaces(),
+    refreshWebAiStatus(),
+    refreshMemoryCards(),
+    refreshUndoList(),
+    refreshMobileHosts(),
+    refreshSurfaceState(),
+    refreshSafetyStatus(),
+    refreshBlindReview(),
+    refreshCrossHarnessExtras(),
+    refreshDesktopDiscovery(),
+    refreshLocalAssets(false)
+  ]).then(function () { refreshInFlight = null; }, function () { refreshInFlight = null; });
+  return refreshInFlight;
+}
+
+function init() {
+  if (isDesktopApp()) {
+    document.documentElement.classList.add("is-desktop-app");
+    var shellNode = document.querySelector(".cockpit-shell");
+    if (shellNode) shellNode.classList.add("is-desktop-app");
+  }
+  state.advancedPorts = readPref(ADV_KEY) === "1";
+
+  var params = new URLSearchParams(window.location.search || "");
+  var qWs = params.get("workspaceDir");
+  if (qWs && qWs.trim()) state.selectedWorkspaceDir = qWs.trim();
+  else if (BOOT && typeof BOOT.workspaceDir === "string" && BOOT.workspaceDir.trim()) state.selectedWorkspaceDir = BOOT.workspaceDir.trim();
+
+  var qVer = params.get("versionId");
+  if (qVer && qVer.trim()) state.activePreviewVersionId = qVer.trim();
+
+  var qTheme = params.get("theme");
+  var docTheme = document.documentElement.getAttribute("data-theme");
+  if (qTheme === "dark" || qTheme === "light") applyTheme(qTheme, false);
+  else applyTheme(docTheme === "dark" ? "dark" : "light", false);
+
+  if (params.get("advanced") === "1") state.advancedPorts = true;
+  applyAdvancedPrefs();
+
+  var qView = params.get("viewTab") || params.get("panel") || "";
+  var initialView = (qView === "rooms" || qView === "blueprint" || qView === "preview" || qView === "collab" || qView === "memory" || qView === "vault" || qView === "local_apps" || qView === "connect")
+    ? qView : "home";
+  setSidebarOpen(!isEmbeddedHost() && !isNarrowDrawerViewport());
+
+  bindEvents();
+  initPaneResizers();
+  applySpaceLayoutForKey(getActiveSpaceKey());
+  window.__EXO_TRIGGER_REFRESH__ = triggerFullRefresh;
+  setActiveView(initialView);
+  renderAllVisible();
+  syncRemoteWebUrlGate(false);
+
+  if (params.get("view") === "classic") openClassicWorkbench();
+
+  Promise.all([
+    refreshHealthMeta(),
+    refreshVitals(true),
+    refreshWorkbenchState(),
+    refreshWorkspacesOverview(),
+    refreshSpaces(),
+    refreshWebAiStatus(),
+    refreshOnboarding(),
+    refreshMemoryCards(),
+    refreshUndoList(),
+    refreshMobilePass(false),
+    refreshPairUri(),
+    refreshRemoteStatus(),
+    refreshFrpConfig(),
+    refreshMobileHosts(),
+    refreshSurfaceState(),
+    refreshSafetyStatus(),
+    refreshBlindReview(),
+    refreshCrossHarnessExtras(),
+    refreshDesktopDiscovery(),
+    refreshLocalAssets(false)
+  ]);
+
+  connectSse();
+}
+
+function boot() {
+  var hostReady = window.__EXO_HOST_READY__;
+  if (hostReady && typeof hostReady.then === "function") {
+    var started = false;
+    var startOnce = function () { if (!started) { started = true; init(); } };
+    var fb = setTimeout(startOnce, 2500);
+    hostReady.then(function () { clearTimeout(fb); startOnce(); }, function () { clearTimeout(fb); startOnce(); });
+  } else {
+    init();
+  }
+}

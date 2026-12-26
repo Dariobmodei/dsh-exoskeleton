@@ -165,6 +165,13 @@ describe("prototype preview and /preview route", () => {
     expect(approved.versions[1].approvedAt).toBeTruthy();
 
     expect(() => store.managePreview({ op: "switch", versionId: "ghost" })).toThrow(/ghost/);
+
+    // Deleting a registered preview file on disk filters it out of loadLivePreview() so UI never exposes 404 entries
+    rmSync(join(dir, ".workbench", "preview", "v2", "index.html"));
+    const live = store.loadLivePreview();
+    expect(live.versions.map((v) => v.versionId)).toEqual(["v1"]);
+    expect(live.currentVersionId).toBe("v1");
+    expect(live.approvedVersionId).toBeNull();
   });
 
   it("serves preview HTML and relative static assets while rejecting traversal with 403", async () => {
@@ -743,14 +750,17 @@ describe("three-layer restoration: per-node preview binding, 1-to-N ticket slici
     expect(md).toContain("## 本单施工任务\n\n为 .wb-mini 添加右下角拖拽手柄");
     expect(md).not.toContain("## 形状 · Form");
 
-    // Removing a parent unlinks its child's parentId cleanly
-    const rem = (await kernel.handleTool("wb_plan", { action: "remove", id: "tabletop" })) as { removed: boolean; blueprint: { nodes: BlueprintNode[] } };
+    // Removing a parent unlinks its child's parentId cleanly without dumping full blueprint nodes in the write receipt
+    const rem = (await kernel.handleTool("wb_plan", { action: "remove", id: "tabletop" })) as { removed: boolean; nodeCount: number; blueprint?: unknown };
     expect(rem.removed).toBe(true);
-    expect(rem.blueprint.nodes.map((n) => n.id)).toEqual(["tabletop-zoom"]);
-    expect(rem.blueprint.nodes[0].parentId).toBeUndefined();
+    expect(rem.nodeCount).toBe(1);
+    expect(rem.blueprint).toBeUndefined();
+    const afterDoc = JSON.parse(readFileSync(join(dir, ".workbench", "blueprint.json"), "utf8")) as { nodes: BlueprintNode[] };
+    expect(afterDoc.nodes.map((n) => n.id)).toEqual(["tabletop-zoom"]);
+    expect(afterDoc.nodes[0].parentId).toBeUndefined();
   });
 
-  it("adopts/discards floating drafts (merge, note, new) and auto-closes matching topic drafts on commit", async () => {
+  it("keeps same-topic drafts open on commit, adopts/discards/unadopts cleanly without duplicate paragraphs (v0.3 sec.17 regression)", async () => {
     const dir = makeTemp();
     const kernel = await makeKernel(dir);
     await kernel.handleTool("wb_plan", { action: "commit", id: "sec-1", title: "跨端触手", summary: "自动连通外部客户端。" });
@@ -765,16 +775,51 @@ describe("three-layer restoration: per-node preview binding, 1-to-N ticket slici
     await kernel.handleTool("wb_plan", { action: "discard_draft", draftId: dDiscard.id }, { actor: "human" });
     await kernel.handleTool("wb_plan", { action: "adopt_draft", draftId: dNew.id, mode: "new", title: "内置说明书" }, { actor: "human" });
 
-    // Auto-close drafts sharing topic === node.id on direct commit without explicit draftId
-    await kernel.handleTool("wb_plan", { action: "draft", topic: "sec-1", summary: "待整合补充" });
-    await kernel.handleTool("wb_plan", { action: "commit", id: "sec-1", title: "跨端触手", summary: "含待整合补充后的终态。" });
+    // v0.3 Section 17 minimal regression: two mutually exclusive drafts under same section
+    const optA = (await kernel.handleTool("wb_plan", { action: "draft", topic: "sec-1", summary: "方案A：常驻调度助手" })) as TimelineEvent;
+    const optB = (await kernel.handleTool("wb_plan", { action: "draft", topic: "sec-1", summary: "方案B：按需唤醒现有主控" })) as TimelineEvent;
 
+    // Editing section title/summary via commit MUST NOT auto-close either same-topic draft
+    const commitRes = (await kernel.handleTool("wb_plan", {
+      action: "commit",
+      id: "sec-1",
+      title: "跨端触手与调度",
+      summary: "自动连通外部客户端并保持标题清晰。",
+    })) as { openDraftsForNode?: Array<{ draftId: string }>; nextHints?: string[] };
+    expect(commitRes.openDraftsForNode?.map((d) => d.draftId)).toEqual([optA.id, optB.id]);
+    expect(commitRes.nextHints?.[0]).toContain("2 条未决草稿");
+
+    // Adopt only optA -> optB MUST stay open
+    await kernel.handleTool("wb_plan", { action: "adopt_draft", draftId: optA.id, nodeId: "sec-1", mode: "merge" }, { actor: "human" });
     const contribs = kernel.getChassis().getStateContributions?.() ?? {};
-    const bpState = contribs.blueprint?.() as { nodes: BlueprintNode[]; scratchpad: TimelineEvent[] };
-    expect(bpState.scratchpad).toEqual([]);
-    const sec1 = bpState.nodes.find((n) => n.id === "sec-1")!;
+    let bpState = contribs.blueprint?.() as { nodes: BlueprintNode[]; scratchpad: TimelineEvent[] };
+    expect(bpState.scratchpad.map((d) => d.id)).toEqual([optB.id]);
+    let sec1 = bpState.nodes.find((n) => n.id === "sec-1")!;
+    expect(sec1.title).toBe("跨端触手与调度");
+    expect(sec1.summary).toContain("方案A：常驻调度助手");
+
+    // Unadopt optA -> optA returns to open scratchpad, title stays edited, summary has no duplicate or leftover optA paragraph
+    const unRes = (await kernel.handleTool("wb_plan", { action: "unadopt_draft", draftId: optA.id }, { actor: "human" })) as { reopened: boolean };
+    expect(unRes.reopened).toBe(true);
+    bpState = contribs.blueprint?.() as { nodes: BlueprintNode[]; scratchpad: TimelineEvent[] };
+    expect(bpState.scratchpad.map((d) => d.id)).toEqual([optA.id, optB.id]);
+    sec1 = bpState.nodes.find((n) => n.id === "sec-1")!;
+    expect(sec1.title).toBe("跨端触手与调度");
+    expect(sec1.summary).toBe("自动连通外部客户端并保持标题清晰。");
+    expect(sec1.summary).not.toContain("方案A：常驻调度助手");
+
+    // Re-adopting optA still produces exactly one paragraph (no duplicate)
+    await kernel.handleTool("wb_plan", { action: "adopt_draft", draftId: optA.id, nodeId: "sec-1", mode: "merge" }, { actor: "human" });
+    bpState = contribs.blueprint?.() as { nodes: BlueprintNode[]; scratchpad: TimelineEvent[] };
+    sec1 = bpState.nodes.find((n) => n.id === "sec-1")!;
+    expect(sec1.summary?.split("方案A：常驻调度助手").length).toBe(2);
     expect(sec1.notes?.map((n) => n.text)).toContain("不得修改受保护内置二进制。");
     expect(bpState.nodes.some((n) => n.id === "manual-panel" && n.title === "内置说明书")).toBe(true);
+
+    // Explicit draftId on commit closes only that specified draft
+    await kernel.handleTool("wb_plan", { action: "commit", id: "sec-1", draftId: optB.id, title: "跨端触手与调度", summary: "采用按需唤醒终态。" });
+    bpState = contribs.blueprint?.() as { nodes: BlueprintNode[]; scratchpad: TimelineEvent[] };
+    expect(bpState.scratchpad).toEqual([]);
   });
 
   it("leaves no orphan backlog folder on invalid dependsOn and blocks preview junctions escaping workspace", async () => {

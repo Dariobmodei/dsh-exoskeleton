@@ -3,6 +3,9 @@
  * direct-brain configuration & chat (`daemon/ai-discovery-routes.mjs`).
  * Pure Node ESM, zero external dependencies, <= 340 LOC.
  */
+import { callDirectModel, prepareDirectDraft, readDirectJsonBody } from "./direct-media.mjs";
+import { readJsonBody as readJsonBodyShared, sendJson as sendJsonDefault } from "../core/shared-http.mjs";
+import { cleanStr as cleanStrShared } from "../core/shared-text-ws.mjs";
 import { existsSync, readFileSync, rmSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
@@ -27,32 +30,9 @@ const PROVIDER_PRESETS = {
 const HABIT_TRIGGER_RE = /(?:记住我的|帮我记住|请记住|记住习惯|以后都|长期习惯|平时习惯|不要再问我)/;
 const DIRECT_SYSTEM_PROMPT = "你是桌面外骨骼的贴身助手，用自然简洁的大白话交流，不要用技术黑话。首次交流先简短问候，帮用户立刻办成眼前小事。若用户明确交代了长期习惯、写作风格或做事偏好，请正常回复并在末尾附一行：<remember title=\"简短标题\">要记住的正面内容</remember>；其余时候不要输出该标签。";
 
-const cleanStr = (v, max = 300) => { const s = typeof v === "string" ? v.trim() : ""; return s.length > max ? s.slice(0, max) : s; };
+const cleanStr = (v, max = 300) => cleanStrShared(v, max);
 const makeTsTag = () => new Date().toISOString().replace(/[:.]/g, "-");
-const sendJsonDefault = (res, status, body) => {
-  if (!res || res.writableEnded) return;
-  res.statusCode = status;
-  res.setHeader?.("content-type", "application/json; charset=utf-8");
-  res.setHeader?.("cache-control", "no-store");
-  res.end?.(JSON.stringify(body));
-};
-async function readJsonDefault(req) {
-  const raw = req?.body;
-  if (raw !== undefined) {
-    const p = typeof raw === "string" ? (raw.trim() ? JSON.parse(raw) : {}) : raw;
-    if (!p || typeof p !== "object" || Array.isArray(p)) throw new Error("请求内容格式不对");
-    return p;
-  }
-  let text = "", bytes = 0;
-  for await (const chunk of req) {
-    const s = typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8");
-    if ((bytes += Buffer.byteLength(s, "utf8")) > MAX_BODY_BYTES) throw new Error("请求内容过大");
-    text += s;
-  }
-  const p = text.trim() ? JSON.parse(text) : {};
-  if (!p || typeof p !== "object" || Array.isArray(p)) throw new Error("请求内容格式不对");
-  return p;
-}
+const readJsonDefault = (req) => readJsonBodyShared(req, MAX_BODY_BYTES);
 function hasExoMcpEntry(filePath) {
   const servers = readJsonObjSafe(filePath)?.mcpServers;
   return Boolean(servers && typeof servers === "object" && !Array.isArray(servers) && Object.keys(servers).some((k) => k.toLowerCase().includes("exoskeleton")));
@@ -84,39 +64,6 @@ export function detectDirectProvider({ apiKey = "", provider = "", baseUrl = "",
   return { provider: id, providerName: preset.name, baseUrl: resolvedBase, model: rawModel || preset.model };
 }
 
-async function callDirectModel(cfg, messages, fetchImpl) {
-  if (typeof fetchImpl !== "function") throw new Error("当前环境无法发起网络请求");
-  const ctrl = new AbortController(), timer = setTimeout(() => ctrl.abort(), 30_000);
-  timer.unref?.();
-  const postJson = async (url, headers, body) => {
-    const res = await fetchImpl(url, { method: "POST", signal: ctrl.signal, headers: { "content-type": "application/json", ...headers }, body: JSON.stringify(body) });
-    if (!res?.ok) throw new Error(`模型接口返回状态 ${res?.status || 0}`);
-    return res.json();
-  };
-  try {
-    const base = cfg.baseUrl.replace(/\/+$/, "");
-    const nonSys = messages.filter((m) => m.role !== "system");
-    if (cfg.provider === "gemini") {
-      const data = await postJson(`${base}/models/${encodeURIComponent(cfg.model)}:generateContent`, { "x-goog-api-key": cfg.apiKey }, {
-        systemInstruction: { parts: [{ text: DIRECT_SYSTEM_PROMPT }] },
-        contents: nonSys.map((m) => ({ role: m.role === "assistant" ? "model" : "user", parts: [{ text: m.content }] })),
-      });
-      const parts = data?.candidates?.[0]?.content?.parts;
-      return Array.isArray(parts) ? parts.map((p) => p?.text || "").join("").trim() : "";
-    }
-    if (cfg.provider === "anthropic") {
-      const data = await postJson(`${base}/messages`, { "x-api-key": cfg.apiKey, "anthropic-version": "2023-06-01" }, {
-        model: cfg.model, max_tokens: 1024, system: DIRECT_SYSTEM_PROMPT,
-        messages: nonSys.map((m) => ({ role: m.role, content: m.content })),
-      });
-      return Array.isArray(data?.content) ? data.content.map((b) => b?.text || "").join("").trim() : "";
-    }
-    const url = /\/chat\/completions$/i.test(base) ? base : (/\/v\d+$/i.test(base) ? `${base}/chat/completions` : `${base}/v1/chat/completions`);
-    const data = await postJson(url, { authorization: `Bearer ${cfg.apiKey}` }, { model: cfg.model, messages, temperature: 0.4 });
-    return cleanStr(data?.choices?.[0]?.message?.content ?? data?.output_text ?? "", 8000);
-  } finally { clearTimeout(timer); }
-}
-
 export function mountAiDiscoveryRoutes(webServer, opts = {}) {
   if (!webServer || typeof webServer.register !== "function") throw new TypeError("mountAiDiscoveryRoutes requires WebServer.register()");
   const exoHome = resolve(String(opts.exoHome || join(homedir(), ".exoskeleton")));
@@ -136,8 +83,12 @@ export function mountAiDiscoveryRoutes(webServer, opts = {}) {
   const getOrigin = typeof opts.getOrigin === "function" ? opts.getOrigin : () => (typeof webServer.getOrigin === "function" ? webServer.getOrigin() : "");
   const checkAccess = typeof opts.checkAccess === "function" ? opts.checkAccess : () => ({ ok: true, status: 200, error: "" });
   const readJsonBody = typeof opts.readJsonBody === "function" ? opts.readJsonBody : readJsonDefault;
+  const readDirectBody = typeof opts.readDirectBody === "function"
+    ? opts.readDirectBody
+    : (typeof opts.readJsonBody === "function" ? opts.readJsonBody : readDirectJsonBody);
   const sendJson = typeof opts.sendJson === "function" ? opts.sendJson : sendJsonDefault;
   const getConnectedShells = typeof opts.getConnectedShells === "function" ? opts.getConnectedShells : () => [];
+  const isHostDispatchable = typeof opts.isHostDispatchable === "function" ? opts.isHostDispatchable : () => false;
   const fetchImpl = typeof opts.fetchFn === "function" ? opts.fetchFn : globalThis.fetch;
   const cortex = opts.cortex || null, surface = opts.surface || null;
 
@@ -185,7 +136,7 @@ export function mountAiDiscoveryRoutes(webServer, opts = {}) {
       return {
         id: t.id, name: t.name, tier: t.tier, mode: t.mode, configPath: t.configPath,
         canAutoConnect: Boolean(t.canAutoConnect), installReady: Boolean(t.canAutoConnect),
-        installed, live, dispatchable: isShellDispatchable(liveShell), connected: installed || live, needsRestart: installed && !live,
+        installed, live, dispatchable: isShellDispatchable(liveShell) || Boolean(isHostDispatchable(t.id, liveShell)), connected: installed || live, needsRestart: installed && !live,
       };
     });
     const localEndpoint = buildLocalEndpointInfo({ origin: getOrigin(), runtimeFilePath, pkgRoot });
@@ -233,7 +184,7 @@ export function mountAiDiscoveryRoutes(webServer, opts = {}) {
     const prevServers = existingObj.mcpServers && typeof existingObj.mcpServers === "object" && !Array.isArray(existingObj.mcpServers) ? { ...existingObj.mcpServers } : {};
     prevServers.exoskeleton = { command: execPath, args: [bridgeScriptPath] };
     atomicWriteText(cfgPath, `${JSON.stringify({ ...existingObj, mcpServers: prevServers }, null, 2)}\n`);
-    return { ok: true, id, name: target.name, installed: true, live, connected: true, needsRestart: !live, configPath: cfgPath, backupPath, message: `已连上 ${target.name}，原有配置已自动留存备份。` };
+    return { ok: true, id, name: target.name, installed: true, live, connected: true, needsRestart: !live, configPath: cfgPath, backupPath, message: live ? `已连上 ${target.name}，原有配置已自动留存备份。` : `已写入 ${target.name} 配置并保留备份，尚未确认在线。` };
   }
 
   function disconnectAi(id) {
@@ -271,8 +222,7 @@ export function mountAiDiscoveryRoutes(webServer, opts = {}) {
     return { ok: true, id, name: target.name, installed: false, live, connected: false, needsRestart: false, restoredFromBackup, message: `已安全断开 ${target.name}，原有配置已恢复。` };
   }
 
-  const readBrainState = () => {
-    const raw = readJsonObjSafe(brainConfigPath);
+  const readBrainState = (raw = readJsonObjSafe(brainConfigPath)) => {
     if (!raw?.apiKey?.trim?.()) return { configured: false, provider: "", providerName: "", baseUrl: "", model: "", maskedKey: "" };
     return { configured: true, provider: String(raw.provider || ""), providerName: String(raw.providerName || ""), baseUrl: String(raw.baseUrl || ""), model: String(raw.model || ""), maskedKey: maskApiKey(raw.apiKey) };
   };
@@ -304,7 +254,15 @@ export function mountAiDiscoveryRoutes(webServer, opts = {}) {
       if (!gate.ok) { sendJson(res, gate.status, { ok: false, error: gate.error }); return; }
       const method = String(req.method || "GET").toUpperCase();
       if (!methods.includes(method)) { res.setHeader?.("allow", methods.join(", ")); sendJson(res, 405, { ok: false, error: `不支持 ${method} 请求` }); return; }
-      try { await fn(req, res, method); } catch (err) { sendJson(res, 400, { ok: false, error: err instanceof Error ? err.message : String(err) }); }
+      try { await fn(req, res, method); } catch (err) {
+        const status = Number.isInteger(err?.status) && err.status >= 400 && err.status < 600 ? err.status : 400;
+        sendJson(res, status, {
+          ok: false,
+          ...(err?.reason ? { reason: err.reason } : {}),
+          ...(err?.details ? { details: err.details } : {}),
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
     },
   });
 
@@ -324,24 +282,43 @@ export function mountAiDiscoveryRoutes(webServer, opts = {}) {
       if (!apiKey) { sendJson(res, 400, { ok: false, error: "请先粘贴接入密码（API Key）" }); return; }
       const meta = detectDirectProvider({ apiKey, provider: body.provider, baseUrl: body.baseUrl, model: body.model });
       atomicWriteText(brainConfigPath, `${JSON.stringify({ version: 1, ...meta, apiKey, updatedAt: new Date().toISOString() }, null, 2)}\n`);
-      sendJson(res, 200, { ok: true, ...readBrainState(), message: `已保存 ${meta.providerName} 接入密码，现在可以直接聊了。` });
+      sendJson(res, 200, { ok: true, ...readBrainState(), message: `已在本机保存 ${meta.providerName} 接入密码，尚未测试连接。` });
     }),
     reg("/api/exoskeleton/desktop/direct-chat", ["POST"], async (req, res) => {
+      // Compare the selection with the exact config used by fetch, after the whole upload.
+      const body = await readDirectBody(req);
       const cfg = readJsonObjSafe(brainConfigPath);
       if (!cfg?.apiKey) { sendJson(res, 400, { ok: false, reason: "not_configured", error: "还没有配置接入密码，请先连上本机 AI 软件或粘贴接入密码。" }); return; }
-      const body = await readJsonBody(req), message = cleanStr(body.message || body.text, 6000);
-      if (!message) { sendJson(res, 400, { ok: false, error: "请输入想说的内容" }); return; }
-      const attLines = (Array.isArray(body.attachments) ? body.attachments : []).slice(0, 6).map((a) => {
-        const name = cleanStr(a?.name, 120), txt = cleanStr(a?.content || a?.preview, 1200);
-        return name ? `[附带文件：${name}]${txt ? `\n${txt}` : ""}` : "";
-      }).filter(Boolean);
-      const userContent = attLines.length ? `${message}\n\n${attLines.join("\n\n")}` : message;
+      const target = opts.directSelection?.(readBrainState(cfg));
+      if (body?.directTarget !== undefined && (!target || body.directTarget !== target)) {
+        sendJson(res, 409, {ok:false, reason:"selection_changed", error:"直连目标已变化，整批未发送。请刷新后重新选择。"});
+        return;
+      }
+      const draft = prepareDirectDraft(body);
+      if (draft.summary.binaryCount && opts.directSelection && !body.directTarget) {
+        sendJson(res, 400, {ok:false, reason:"selection_required", error:"发送图片或 PDF 前请先选择收件目标。"});
+        return;
+      }
       const history = (Array.isArray(body.history) ? body.history : []).slice(-10)
         .filter((m) => m && (m.role === "user" || m.role === "assistant") && typeof m.content === "string" && m.content.trim())
         .map((m) => ({ role: m.role, content: cleanStr(m.content, 3000) }));
-      const rawReply = await callDirectModel(cfg, [{ role: "system", content: DIRECT_SYSTEM_PROMPT }, ...history, { role: "user", content: userContent }], fetchImpl);
-      const { cleanReply, savedMemory } = maybeSaveMemory(message, rawReply || "我收到了，这就帮你接着处理。");
-      sendJson(res, 200, { ok: true, reply: cleanReply || "好的，已经帮你记下来了。", provider: cfg.provider, providerName: cfg.providerName, model: cfg.model, savedMemory, memoryAssembled: Boolean(savedMemory) });
+      const rawReply = await callDirectModel({ cfg, systemPrompt: DIRECT_SYSTEM_PROMPT, history, draft, fetchImpl });
+      if (!rawReply?.trim()) {
+        sendJson(res, 502, {ok:false, reason:"empty_reply", error:"模型接口没有返回可读回复，已保留草稿。请先核对调用结果。"});
+        return;
+      }
+      const { cleanReply, savedMemory } = maybeSaveMemory(draft.message, rawReply);
+      sendJson(res, 200, {
+        ok: true,
+        ...(body.directTarget ? {target} : {}),
+        reply: cleanReply || (savedMemory ? "好的，已经帮你记下来了。" : "模型只返回了一条建议，未保存。"),
+        provider: cfg.provider,
+        providerName: cfg.providerName,
+        model: cfg.model,
+        savedMemory,
+        memoryAssembled: Boolean(savedMemory),
+        attachmentsAccepted: draft.summary,
+      });
     }),
   ];
   return { discoverAis, connectAi, disconnectAi, getDirectBrainState: readBrainState, dispose() { while (disposers.length) { try { disposers.pop()?.(); } catch {} } } };

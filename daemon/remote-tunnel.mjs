@@ -33,22 +33,65 @@ const MAX_NONCE_CACHE = 4096;
 const DEFAULT_SLEEP_IDLE_MS = 120_000;
 const DEFAULT_DISCOVERY_PORT = 8956;
 const E2EE_426_ERROR = "远程访问必须使用端到端加密通道（exo-e2ee-v1）";
+const E2EE_426_HINT = "这是外骨骼公网加密安全门卫，不支持浏览器明文直接打开。请在电脑端外骨骼点击「手机配对」，把配对链接或 6 位连接码粘贴到手机 ShellMind App 中使用。";
 const CF_INSTALL_HINT = "winget install Cloudflare.cloudflared";
 const CF_URL_RE = /https:\/\/[a-z0-9-]+\.trycloudflare\.com/i;
 
-function isAllowedE2eeInnerPath(rawPath) {
+const E2EE_ALLOWED_EXACT = new Set([
+  "/api/exoskeleton/v1/e2ee/ping",
+  "/api/exoskeleton/e2ee/stream/status",
+  "/api/exoskeleton/remote/status",
+  "/api/exoskeleton/mobile/status",
+  "/api/exoskeleton/mobile/chat",
+  "/api/exoskeleton/mobile/room",
+  "/api/exoskeleton/mobile/update",
+  "/api/exoskeleton/mobile/material",
+  "/api/exoskeleton/mobile/session-media",
+  "/api/exoskeleton/mobile/approve",
+  "/api/exoskeleton/mobile/hosts",
+  "/api/exoskeleton/mobile/sessions",
+  "/api/exoskeleton/mobile/relay/pull",
+  "/api/exoskeleton/mobile/relay/ack",
+  "/api/exoskeleton/mobile/relay/result",
+  "/api/exoskeleton/mobile/relay/status",
+  "/api/exoskeleton/mobile/usb-ignite",
+  "/api/exoskeleton/mobile/files/recent",
+  "/api/exoskeleton/mobile/files/download",
+  "/api/exoskeleton/workspaces/overview",
+  "/api/exoskeleton/project/resume",
+  "/api/exoskeleton/questions/snooze",
+  "/api/exoskeleton/handoff/pack",
+  "/api/exoskeleton/handoff/ready",
+  "/api/exoskeleton/handoff/ack-ready",
+  "/api/exoskeleton/surface/state",
+  "/api/exoskeleton/watchdog/status",
+  "/api/exoskeleton/sessions",
+  "/api/exoskeleton/sessions/send",
+  "/api/exoskeleton/sessions/status",
+  "/api/exoskeleton/sessions/delivery",
+  "/api/exoskeleton/sessions/ack",
+  "/api/exoskeleton/bus/handoff",
+  "/api/exoskeleton/memory/search",
+  "/api/exoskeleton/memory/read",
+  "/api/exoskeleton/memory/cards",
+  "/api/exoskeleton/memory/propose",
+  "/api/exoskeleton/memory/mark-stale",
+  "/api/exoskeleton/safety/status",
+  "/api/exoskeleton/safety/stop",
+  "/api/exoskeleton/safety/resume",
+  "/api/workbench-v2/state",
+  "/api/workbench-v2/capabilities",
+]);
+const E2EE_ALLOWED_PREFIXES = ["/api/workbench-v2/mobile/"];
+
+export function isAllowedE2eeInnerPath(rawPath) {
   if (typeof rawPath !== "string" || !rawPath.startsWith("/") || rawPath.startsWith("//")) return null;
   if (/[\0\r\n\\]|%2e|%2f|%5c/i.test(rawPath) || rawPath.includes("..")) return null;
   let parsed;
   try { parsed = new URL(rawPath, "http://127.0.0.1"); } catch { return null; }
   if (parsed.origin !== "http://127.0.0.1") return null;
   const p = parsed.pathname;
-  if (p === "/api/exoskeleton/v1/e2ee" || p.startsWith("/api/exoskeleton/v1/e2ee/")) return null;
-  const ok = p.startsWith("/api/exoskeleton/")
-    || p === "/api/workbench-v2/capabilities" || p.startsWith("/api/workbench-v2/capabilities/")
-    || p === "/api/workbench-v2/state"
-    || p.startsWith("/api/workbench-v2/bus/")
-    || p.startsWith("/api/workbench-v2/mobile/");
+  const ok = E2EE_ALLOWED_EXACT.has(p) || E2EE_ALLOWED_PREFIXES.some((pre) => p.startsWith(pre));
   return ok ? `${p}${parsed.search}` : null;
 }
 
@@ -75,6 +118,17 @@ export function mountRemoteTunnelRoutes(webServer, opts = {}) {
   const sleepGuard = createSleepGuard({ idleReleaseMs: opts.sleepIdleMs || DEFAULT_SLEEP_IDLE_MS, driver: opts.sleepGuardDriver });
   const cf = { proc: null, running: false, publicUrl: "", error: "" };
   const udp = { socket: null, port: 0 };
+  let frpPublicUrl = "";
+
+  function setFrpPublicUrl(rawUrl) {
+    const clean = typeof rawUrl === "string" ? rawUrl.trim().replace(/\/+$/, "") : "";
+    if (!clean) { frpPublicUrl = ""; return frpPublicUrl; }
+    try {
+      const u = new URL(clean);
+      if (u.protocol === "http:" || u.protocol === "https:") { frpPublicUrl = u.origin; return frpPublicUrl; }
+    } catch {}
+    return frpPublicUrl;
+  }
 
   const persistState = () => {
     if (!statePath) return;
@@ -99,7 +153,7 @@ export function mountRemoteTunnelRoutes(webServer, opts = {}) {
     const { mc, lanPort, hasCompanionPort } = resolvePorts();
     const mcCandidates = hasCompanionPort ? mc.candidateUrls : [];
     const scanned = scanInterfaceEndpoints(netIfFn, lanPort, mcCandidates);
-    const remoteUrls = [...new Set([cf.publicUrl, keyState.customRemoteUrl, ...scanned.tailscaleUrls, ...scanned.ipv6Urls].filter(Boolean))];
+    const remoteUrls = [...new Set([frpPublicUrl, cf.publicUrl, keyState.customRemoteUrl, ...scanned.tailscaleUrls, ...scanned.ipv6Urls].filter(Boolean))];
     const usbUrl = lanPort > 0 ? `http://127.0.0.1:${lanPort}` : "";
     return { ...scanned, usbUrl, remoteUrls };
   }
@@ -134,12 +188,19 @@ export function mountRemoteTunnelRoutes(webServer, opts = {}) {
     } catch {}
   }
 
-  async function dispatchInternal(method, path, body, authHeader = "") {
+  async function dispatchInternal(method, path, body, authHeader = "", isRemoteE2ee = false) {
     let status = 200;
     const chunks = [];
     const synReq = {
       method, url: path,
-      headers: { host: "127.0.0.1", "content-type": "application/json", ...(authHeader ? { authorization: authHeader } : {}) },
+      // Server-side provenance, never inferred from a client-supplied HTTP header.
+      exoAuthenticatedEnvelope: isRemoteE2ee === true,
+      headers: {
+        host: "127.0.0.1",
+        "content-type": "application/json",
+        ...(authHeader ? { authorization: authHeader } : {}),
+        ...(isRemoteE2ee ? { "x-exo-via": "remote-e2ee", "x-exo-remote-authenticated": "1" } : {}),
+      },
       socket: { remoteAddress: "127.0.0.1" },
       ...(body !== undefined ? { body } : {}),
     };
@@ -160,6 +221,7 @@ export function mountRemoteTunnelRoutes(webServer, opts = {}) {
     return {
       ok: true, hostId: keyState.hostId, hostName, ...u, discoveryPort: udp.port,
       cloudflare: { installed: Boolean(findCfFn()), running: cf.running, publicUrl: cf.publicUrl, error: cf.error },
+      frpPublicUrl,
       customRemoteUrl: keyState.customRemoteUrl, sleepGuard: sleepGuard.status(),
       e2ee: { enabled: true, keyId: keyState.keyId },
     };
@@ -237,7 +299,7 @@ export function mountRemoteTunnelRoutes(webServer, opts = {}) {
         sleepGuard.touch();
         const m = String(inner.method || "GET").toUpperCase();
         const safePath = (m === "GET" || m === "POST") ? isAllowedE2eeInnerPath(inner.path) : null;
-        const result = safePath ? await dispatchInternal(m, safePath, m === "POST" ? inner.body : undefined, auth) : { status: 403, data: { ok: false, error: "该接口未开放远程加密派发" } };
+        const result = safePath ? await dispatchInternal(m, safePath, m === "POST" ? inner.body : undefined, auth, true) : { status: 403, data: { ok: false, error: "该接口未开放远程加密派发" } };
         const respEnv = encryptE2eeEnvelope({ keyBuf: keyState.keyBuf, keyId: keyState.keyId, plaintextObj: result, ts: nowFn(), nonce, isResponse: true });
         res.setHeader?.("x-exo-enc", E2EE_ENC_HEADER);
         res.setHeader?.("x-exo-key-id", keyState.keyId);
@@ -301,15 +363,16 @@ export function mountRemoteTunnelRoutes(webServer, opts = {}) {
     getKeyMeta: () => ({ hostId: keyState.hostId, hostName, keyId: keyState.keyId, e2eeKey: keyState.e2eeKey }),
     getDiscoveryPort: () => udp.port,
     getRemoteStatus,
+    setFrpPublicUrl,
     getPairMeta: () => ({ hostId: keyState.hostId, hostName, keyId: keyState.keyId, e2eeKey: keyState.e2eeKey, ...scanUrls() }),
     touchActivity: () => sleepGuard.touch(),
     enforceRemoteE2eeGuard(req, res) {
-      const hasRemoteHdr = Boolean(headerValue(req, "cf-connecting-ip") || headerValue(req, "x-forwarded-for") || headerValue(req, "forwarded"));
+      const hasRemoteHdr = Boolean(headerValue(req, "cf-connecting-ip") || headerValue(req, "x-forwarded-for") || headerValue(req, "x-real-ip") || headerValue(req, "forwarded") || headerValue(req, "x-exo-via"));
       const rawAddr = String(req?.socket?.remoteAddress ?? req?.connection?.remoteAddress ?? "").trim();
       if (!hasRemoteHdr && !(rawAddr && !isLoopbackAddr(rawAddr))) return false;
       let pathname = "/"; try { pathname = new URL(req.url || "/", "http://127.0.0.1").pathname; } catch {}
-      if (pathname === "/api/exoskeleton/v1/e2ee" || pathname === "/health") return false;
-      sendJson(res, 426, { ok: false, error: E2EE_426_ERROR });
+      if (pathname === "/api/exoskeleton/v1/e2ee" || pathname === "/api/exoskeleton/v1/e2ee/ping" || pathname === "/health") return false;
+      sendJson(res, 426, { ok: false, error: E2EE_426_ERROR, hint: E2EE_426_HINT });
       return true;
     },
     dispose() {

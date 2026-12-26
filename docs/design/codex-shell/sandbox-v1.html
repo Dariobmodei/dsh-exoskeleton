@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="zh-CN"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>外骨骼 · 换一个会话，接着做</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f4f5f2;color:#182e2a;font:15px/1.68 "Microsoft YaHei UI",system-ui,sans-serif}
+main{width:min(1010px,92%);margin:0 auto;padding:26px 0}header,nav,.row,footer,.actions{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
+header{padding-bottom:18px;border-bottom:1px solid #dce0da}header strong{font-size:17px}header span{font-size:13px;color:#596b65}
+small,.label{font-size:12px;letter-spacing:.04em;color:#506862}h1,h2,h3,p{margin:0}h1{font-size:clamp(25px,4vw,36px);line-height:1.3;margin:27px 0 6px;letter-spacing:-.035em}
+h2{font-size:21px}h3{font-size:15px;margin-bottom:5px}p{color:#4a5d58}nav{margin:20px 0 16px}button{font:inherit;font-size:14px;color:inherit;border:1px solid #ccd6d1;border-radius:8px;padding:8px 14px;background:#fff;cursor:pointer}
+button:hover{border-color:#196657}button:focus-visible{outline:3px solid #dc9a36;outline-offset:3px}button[aria-pressed=true],button.primary{color:white;background:#155449;border-color:#155449}
+nav div{display:flex;gap:7px;flex-wrap:wrap}article,aside{border-radius:14px;background:white;border:1px solid #dce4de;padding:24px;min-width:0}
+.grid{display:grid;grid-template-columns:1.25fr 1fr;gap:16px}.rule{padding:15px 0;border-bottom:1px solid #e7ebe6}.rule:last-child{border:none;padding-bottom:0}
+#tag{display:inline-flex;padding:3px 10px;border-radius:20px;color:#865114;background:#fff3d9;font-size:13px}#tag[data-good=true]{color:#105e45;background:#dbf5e5}
+code{font:13px/1.6 Consolas,monospace;color:#315b54}#events{padding:0 0 0 20px;margin:8px 0 0}li{padding:0 0 8px 5px;font-size:14px;color:#435953}li::marker{color:#267663}
+.actions{justify-content:flex-start;margin-top:13px;gap:8px}#notice{padding:15px 19px;background:#e1eee9;border-radius:10px;margin:15px 0 4px;color:#20574b}
+#notice:empty{display:none}aside{display:flex;flex-direction:column;gap:13px}aside .row{align-items:start}
+#next{color:#143e35;font-size:19px;line-height:1.5;margin:4px 0 7px}
+footer{padding:14px 0;font-size:12px;color:#526b64}.quiet{padding:5px 10px;background:transparent;border-color:transparent;text-decoration:underline}
+@media(max-width:730px){.grid{grid-template-columns:1fr}article,aside{padding:18px}main{padding:17px 0}button{padding:9px 11px}h1{margin-top:20px}}
+</style></head><body>
+<main>
+<header><strong>外骨骼　／　Codex 接班演练</strong><span>沙盘 v1　·　全部为示例数据</span></header>
+<h1>换一个会话，接着做</h1>
+<p>试着切换项目、修改成品，再让没有聊天记录的助手接班。观察它还能依据什么作出判断。</p>
+<nav aria-label="演练项目"><div><button id="a">项目 A · 桌面</button><button id="b">项目 B · 手机</button></div><button id="join" class="primary">模拟空白会话接手</button></nav>
+<div class="grid"><article>
+<div class="row"><code id="key"></code><span id="tag"></span></div>
+<div class="rule"><h2 id="name"></h2><p id="goal"></p></div>
+<div class="rule"><h3>已经确定</h3><p id="rule"></p></div>
+<div class="rule"><h3>仍在讨论</h3><p id="draft"></p></div>
+<div class="rule"><h3>试着改变现场</h3><p id="file"></p>
+<div class="actions"><button id="edit">提交新版</button><button id="old">尝试沿用旧结论</button><button id="self">开发者自签</button></div></div>
+</article><aside>
+<div><div class="label">接手者的下一步</div><h2 id="next"></h2><p id="why"></p></div>
+<div><h3>独立验收演练</h3><div class="actions"><button id="pass">实测通过</button><button id="fail">退回修改</button><button id="unknown">尚未验证</button></div></div>
+<div><h3>本项目记录</h3><ol id="events"></ol></div>
+</aside></div>
+<div id="notice" role="status" aria-live="polite"></div>
+<footer><span>切换只改变视图。演练不会提交真实工单、发送消息或保存个人记忆。</span><button id="reset" class="quiet">重置演练</button></footer>
+</main><script>
+const el=id=>document.getElementById(id), show=(id,t)=>el(id).textContent=t;
+let current,projects;
+const statuses={
+  pending:['待独立验收','从成品入口实测当前版本','开发自测已完成，但还没有独立验收记录。'],
+  unknown:['尚未验证','补齐缺失的实测条件','已记录未覆盖路径。保留工单，不能推断为通过。'],
+  fail:['需返工','按失败证据修改，再提交新版','保留本版记录，修改后需要重新验证。'],
+  pass:['本版已验收','可以继续已授权的下一步','仅此版本的演练用例通过。未决意见仍然开放。']
+};
+function reset(){
+ current='a';
+ projects={
+ a:{label:'桌面',goal:'换到新会话后，准确找回指定项目的蓝图、沙盘和工单。',rule:'先完成 Codex 壳。记忆和压缩沿用 Codex，暂缓独立记忆工程。',draft:'首次进入时，先展示待决事项还是完整项目目录？',file:'desktop-shell',v:2,status:'pending',events:['v2 开发自测完成，已交卷','v1 曾通过独立验收']},
+ b:{label:'手机',goal:'手机离线再连接时，只显示属于该项目的一次决定。',rule:'使用手机原生界面。断线先核实原任务，不能重复投递。',draft:'断线提醒是否需要单独的静音选项？',file:'mobile-answer',v:1,status:'unknown',events:['v1 尚未在手机上实测','v1 已交付，等待设备']}
+ };
+ render('两个项目工单同号。当前只显示项目 A 的信息。')
+}
+function render(message){
+ const p=projects[current], s=statuses[p.status];
+ for(const k of ['a','b'])el(k).setAttribute('aria-pressed',String(current===k));
+ show('key','PROJECT '+current.toUpperCase()+'   /   T-0001   /   v'+p.v);show('tag',s[0]);el('tag').dataset.good=String(p.status==='pass');
+ show('name',p.label+' · 交接体验');for(const k of ['goal','rule','draft'])show(k,p[k]);
+ show('file','当前成品　'+p.file+'-v'+p.v);show('next',s[1]);show('why',s[2]);
+ el('events').replaceChildren(...p.events.slice(0,4).map(t=>{const item=document.createElement('li');item.textContent=t;return item}));
+ show('notice',message)
+}
+for(const key of ['a','b'])el(key).onclick=()=>{current=key;render('已切到项目 '+key.toUpperCase()+'。另一项目的成品、草稿和验收都保持不变。')};
+el('join').onclick=()=>{const p=projects[current];render('接班简报　'+p.label+' · T-0001 · v'+p.v+'。'+p.rule+' 当前状态为“'+statuses[p.status][0]+'”。下一步，'+statuses[p.status][1]+'。')};
+el('self').onclick=()=>render('已拦截。开发者能说明自测结果，独立验收要由另一位实际使用者完成。');
+el('old').onclick=()=>render('已拦截。当前版本是 v'+projects[current].v+'，其他版本或其他项目的结论不能给它放行。');
+el('edit').onclick=()=>{const p=projects[current];p.status='pending';p.events.unshift('v'+(++p.v)+' 已交卷，需独立复验');render('已提交新版。旧证据保留，不能自动转移到新版本。')};
+for(const state of ['pass','fail','unknown'])el(state).onclick=()=>{const p=projects[current];
+ if(['fail','pass'].includes(p.status))return render('本轮已有明确结果。如需演练新一轮，请先提交新版。');
+ if(p.status===state)return render('已存在同样的记录，无需重复提交。');
+ p.status=state;p.events.unshift('v'+p.v+' 独立验收演练 · '+statuses[state][0]);render('仅更新了 '+p.label+' 项目 v'+p.v+' 的模拟记录。真实工单未改变。')};
+el('reset').onclick=reset;reset();
+</script></body></html>

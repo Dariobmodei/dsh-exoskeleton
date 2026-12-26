@@ -2,8 +2,10 @@
  * Single source of truth for Magnetic Snap-In assembly state & 4-element Task Glass (`daemon/surface-routes.mjs`).
  * Pure Node ESM, zero external dependencies, <= 350 LOC.
  */
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { existsSync, readFileSync } from "node:fs";
+import { atomicWriteJson } from "../core/shared-fs.mjs";
+import { readJsonBody as readJsonBodyShared, sendJson } from "../core/shared-http.mjs";
+import { dirname, join, normalize } from "node:path";
 
 const MAX_BODY_BYTES = 512 * 1024, DEFAULT_STALL_MS = 60_000;
 const VALID_ATTENTION = new Set(["idle", "hands_off", "need_human", "stalled", "done"]);
@@ -21,55 +23,57 @@ const DEFAULT_ATTENTION_TEXT = {
 };
 export const SURFACE_MODULE_CATALOG = [
   { id: "glass", title: "任务进度", summary: "实时查看当前任务阶段进度、并行状态与产出" },
-  { id: "mobile", title: "连接手机", summary: "局域网直连手机后台执行与屏幕回传" },
+  { id: "mobile", title: "连接手机", summary: "局域网或公网加密直连手机协同与屏幕回传" },
   { id: "memory", title: "我的记忆", summary: "跨端搜索、沉淀与确认个人记忆" },
   { id: "preview", title: "预览", summary: "网页原型、图集与表格同源预览与验收" },
-  { id: "undo", title: "撤销修改", summary: "未提交改动自动备份与一键版本撤回" },
+  { id: "undo", title: "撤销修改", summary: "普通文件夹改前无损快照与 Git 一键撤回" },
   { id: "fleet", title: "任务协作图", summary: "多助手并行进度与实时协作记录" },
+  { id: "blueprint", title: "项目方案", summary: "查看与编辑项目方案章节、批注与待定草稿" },
+  { id: "decision", title: "方案对比", summary: "并列对比多方独立评审结论、分歧点与待确认项" },
+  { id: "rooms", title: "多 AI 群聊", summary: "同一项目内让多个 AI 助手同屏讨论、分工与接力" },
+  { id: "assets", title: "本机软件与项目", summary: "查看本机已装 AI 软件、项目目录与可用插件清单" },
 ];
 const MODULE_IDS = new Set(SURFACE_MODULE_CATALOG.map((m) => m.id));
+const SPACE_WIDGET_IDS = new Set([
+  "decisions",
+  "progress",
+  "snapshots",
+  "preview_card",
+  "autonomous_watch",
+  "persona_notes",
+  "budget_guard",
+  "telemetry",
+  "workflow_loop",
+  "extension_quick",
+  "academic_kit",
+]);
+const SAFE_EXT_WIDGET_RE = /^ext:[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/;
+const DEFAULT_SCOPE_KEY = "__global__";
+const isValidModuleId = (id) => MODULE_IDS.has(id) || SPACE_WIDGET_IDS.has(id) || SAFE_EXT_WIDGET_RE.test(id);
 const clean = (v, max = 200) => { const s = typeof v === "string" ? v.trim() : ""; return s.length > max ? `${s.slice(0, max - 1)}…` : s; };
+const HEARTBEAT_ROUND_RE = /(?:反重力)?(?:推理)?心跳(?:\s*[·•\-—:]\s*|\s+)(第\s*\d+\s*轮)/i;
+const SURFACE_NOISE_EXACT_RE = /^(?:(?:反重力)?(?:推理)?心跳(?:活动)?|反重力活动|反重力回合结束|回合结束|NO_TOOL_CALL|PreInvocation|PostInvocation|SessionStart|SessionEnd|Stop|SubagentStart|SubagentStop|heartbeat)(?:\s*[·•\-—:|]\s*(?:NO_TOOL_CALL|反重力回合结束|回合结束|heartbeat|done|idle))*\s*$/i;
+function sanitizeSurfaceSummary(raw, max = 160) {
+  const s = clean(raw, max);
+  if (!s) return "";
+  const roundMatch = HEARTBEAT_ROUND_RE.exec(s);
+  if (roundMatch) {
+    return clean(`正在推进中（${roundMatch[1].replace(/\s+/g, " ").trim()}）`, max);
+  }
+  if (SURFACE_NOISE_EXACT_RE.test(s)) {
+    return /回合结束|NO_TOOL_CALL/i.test(s) ? "" : "正在推进中";
+  }
+  const stripped = s
+    .replace(/(?:\s*[·•\-—:|]\s*)?(?:反重力推理心跳|反重力回合结束|NO_TOOL_CALL)(?:\s*[·•\-—:|]\s*)?/gi, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  return clean(stripped, max);
+}
 const toIso = (v, fb = "") => {
   if (typeof v === "string" && v.trim()) { const t = Date.parse(v); if (Number.isFinite(t)) return new Date(t).toISOString(); }
   return typeof v === "number" && Number.isFinite(v) ? new Date(v).toISOString() : fb;
 };
-function sendJson(res, status, body) {
-  if (!res || res.writableEnded) return;
-  res.statusCode = status;
-  res.setHeader?.("content-type", "application/json; charset=utf-8");
-  res.setHeader?.("cache-control", "no-store");
-  res.end?.(JSON.stringify(body));
-}
-
-async function readJsonBody(req) {
-  if (req?.body !== undefined) {
-    const p = typeof req.body === "string" ? (req.body.trim() ? JSON.parse(req.body) : {}) : req.body;
-    if (!p || typeof p !== "object" || Array.isArray(p)) throw new Error("请求体必须是 JSON 对象");
-    return p;
-  }
-  let text = "", bytes = 0;
-  if (req && typeof req[Symbol.asyncIterator] === "function") {
-    for await (const chunk of req) {
-      const s = typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8");
-      if ((bytes += Buffer.byteLength(s, "utf8")) > MAX_BODY_BYTES) throw new Error("请求体超过大小限制");
-      text += s;
-    }
-  }
-  let p = {};
-  try { p = text.trim() ? JSON.parse(text) : {}; } catch { throw new Error("无效的 JSON 请求体"); }
-  if (!p || typeof p !== "object" || Array.isArray(p)) throw new Error("请求体必须是 JSON 对象");
-  return p;
-}
-
-function atomicWriteJson(filePath, data) {
-  mkdirSync(dirname(filePath), { recursive: true });
-  const payload = `${JSON.stringify(data, null, 2)}\n`;
-  const tmp = `${filePath}.${process.pid}.${Date.now()}.tmp`;
-  writeFileSync(tmp, payload, "utf8");
-  try { renameSync(tmp, filePath); } catch {
-    try { writeFileSync(filePath, payload, "utf8"); } finally { try { rmSync(tmp, { force: true }); } catch {} }
-  }
-}
+const readJsonBody = (req) => readJsonBodyShared(req, MAX_BODY_BYTES);
 
 function normSteps(raw) {
   if (!Array.isArray(raw)) return null;
@@ -89,12 +93,20 @@ function normLanes(raw, nowIso) {
     if (!x || typeof x !== "object") return null;
     const name = clean(x.name || x.id, 60);
     if (!name) return null;
+    const watchId = clean(x.watchId, 120);
+    const targetHostId = clean(x.targetHostId, 80);
+    const targetSessionId = clean(x.targetSessionId, 120);
+    const upstreamIds = Array.isArray(x.upstreamIds) ? x.upstreamIds.filter((u) => typeof u === "string" && u.trim()).map((u) => clean(u, 120)).slice(0, 16) : null;
     return {
       id: clean(x.id, 60) || `lane-${i + 1}`,
       name,
       status: VALID_LANE.has(x.status) ? x.status : "running",
       step: clean(x.step, 140) || "执行中",
       lastActionAt: toIso(x.lastActionAt, nowIso),
+      ...(watchId ? { watchId } : {}),
+      ...(targetHostId ? { targetHostId } : {}),
+      ...(targetSessionId ? { targetSessionId } : {}),
+      ...(upstreamIds && upstreamIds.length > 0 ? { upstreamIds } : {}),
     };
   }).filter(Boolean);
 }
@@ -126,35 +138,125 @@ export function mountSurfaceRoutes(webServer, opts = {}) {
   const stallMs = typeof opts.stallThresholdMs === "number" && opts.stallThresholdMs > 0 ? opts.stallThresholdMs : DEFAULT_STALL_MS;
   const prefsPath = typeof opts.exoHome === "string" && opts.exoHome.trim() ? join(opts.exoHome.trim(), "surface-prefs.json") : "";
 
-  const pinnedSet = new Set();
-  const assembledMap = new Map();
-  let updatedAt = new Date(nowFn()).toISOString();
-  const taskGlass = {
-    attentionState: "idle",
-    attentionText: DEFAULT_ATTENTION_TEXT.idle,
-    goal: "",
-    lastActionAt: null,
-    lastActionSummary: "",
-    steps: [],
-    lanes: [],
-    artifacts: [],
+  const normWsKey = (raw) => {
+    const s = typeof raw === "string" ? raw.trim() : "";
+    if (!s) return "";
+    const n = normalize(s).replace(/\\/g, "/").replace(/\/+$/, "");
+    return process.platform === "win32" ? n.toLowerCase() : n;
   };
+
+  function createBucket(initialAt, { spaceId = "", workspaceDir = "" } = {}) {
+    return {
+      spaceId,
+      workspaceDir,
+      pinnedSet: new Set(),
+      assembledMap: new Map(),
+      customCardsMap: new Map(),
+      updatedAt: initialAt,
+      taskGlass: {
+        attentionState: "idle",
+        attentionText: DEFAULT_ATTENTION_TEXT.idle,
+        goal: "",
+        lastActionAt: null,
+        lastActionSummary: "",
+        steps: [],
+        lanes: [],
+        artifacts: [],
+      },
+    };
+  }
+
+  const initAt = new Date(nowFn()).toISOString();
+  const buckets = new Map();
+  buckets.set(DEFAULT_SCOPE_KEY, createBucket(initAt));
+
+  function parseScopeTarget(input) {
+    if (typeof input === "string") {
+      return { spaceId: "", workspaceDir: input.trim() };
+    }
+    if (input && typeof input === "object") {
+      return {
+        spaceId: clean(input.spaceId, 80),
+        workspaceDir: typeof input.workspaceDir === "string" ? input.workspaceDir.trim() : "",
+      };
+    }
+    return { spaceId: "", workspaceDir: "" };
+  }
+
+  function resolveScopeKey({ spaceId = "", workspaceDir = "" } = {}) {
+    if (spaceId) return `space:${spaceId}`;
+    const wsKey = normWsKey(workspaceDir);
+    if (wsKey) return `ws:${wsKey}`;
+    return DEFAULT_SCOPE_KEY;
+  }
+
+  function getOrCreateBucket(scopeInput) {
+    const { spaceId, workspaceDir } = parseScopeTarget(scopeInput);
+    const scopeKey = resolveScopeKey({ spaceId, workspaceDir });
+    let bucket = buckets.get(scopeKey);
+    if (!bucket) {
+      bucket = createBucket(new Date(nowFn()).toISOString(), { spaceId, workspaceDir });
+      buckets.set(scopeKey, bucket);
+    } else {
+      if (spaceId && !bucket.spaceId) bucket.spaceId = spaceId;
+      if (workspaceDir && !bucket.workspaceDir) bucket.workspaceDir = workspaceDir;
+    }
+    return { scopeKey, bucket, explicitSpaceId: spaceId, explicitWorkspaceDir: workspaceDir };
+  }
 
   if (prefsPath && existsSync(prefsPath)) {
     try {
       const saved = JSON.parse(readFileSync(prefsPath, "utf8"));
-      const at = toIso(saved?.updatedAt, updatedAt);
+      const at = toIso(saved?.updatedAt, initAt);
+      const defaultBucket = buckets.get(DEFAULT_SCOPE_KEY);
       for (const id of Array.isArray(saved?.pinned) ? saved.pinned : []) {
-        if (typeof id === "string" && MODULE_IDS.has(id)) {
-          pinnedSet.add(id);
-          assembledMap.set(id, { id, pinned: true, trigger: "human", reason: "已固定在桌面", assembledAt: at });
+        if (typeof id === "string" && isValidModuleId(id)) {
+          defaultBucket.pinnedSet.add(id);
+          defaultBucket.assembledMap.set(id, { id, pinned: true, trigger: "human", reason: "已固定在桌面", assembledAt: at });
+        }
+      }
+      if (saved?.byScope && typeof saved.byScope === "object" && !Array.isArray(saved.byScope)) {
+        for (const [scopeKey, entry] of Object.entries(saved.byScope)) {
+          if (!scopeKey || scopeKey === DEFAULT_SCOPE_KEY || !entry || typeof entry !== "object") continue;
+          const bAt = toIso(entry.updatedAt, at);
+          const b = createBucket(bAt, {
+            spaceId: clean(entry.spaceId, 80),
+            workspaceDir: typeof entry.workspaceDir === "string" ? entry.workspaceDir.trim() : "",
+          });
+          for (const id of Array.isArray(entry.pinned) ? entry.pinned : []) {
+            if (typeof id === "string" && isValidModuleId(id)) {
+              b.pinnedSet.add(id);
+              b.assembledMap.set(id, { id, pinned: true, trigger: "human", reason: "已固定在桌面", assembledAt: bAt });
+            }
+          }
+          buckets.set(scopeKey, b);
         }
       }
     } catch { /* ignore corrupted prefs */ }
   }
+
   const savePrefs = () => {
     if (!prefsPath) return;
-    try { atomicWriteJson(prefsPath, { version: 1, pinned: [...pinnedSet], updatedAt }); } catch {}
+    try {
+      const defaultBucket = buckets.get(DEFAULT_SCOPE_KEY);
+      const byScope = {};
+      for (const [scopeKey, b] of buckets.entries()) {
+        if (scopeKey === DEFAULT_SCOPE_KEY) continue;
+        if (b.pinnedSet.size === 0) continue;
+        byScope[scopeKey] = {
+          ...(b.spaceId ? { spaceId: b.spaceId } : {}),
+          ...(b.workspaceDir ? { workspaceDir: b.workspaceDir } : {}),
+          pinned: [...b.pinnedSet],
+          updatedAt: b.updatedAt,
+        };
+      }
+      atomicWriteJson(prefsPath, {
+        version: 1,
+        pinned: [...defaultBucket.pinnedSet],
+        ...(Object.keys(byScope).length > 0 ? { byScope } : {}),
+        updatedAt: defaultBucket.updatedAt,
+      });
+    } catch {}
   };
 
   function resolveTargetWorkspace(requestedWs) {
@@ -170,67 +272,244 @@ export function mountSurfaceRoutes(webServer, opts = {}) {
     return cleanReq;
   }
 
-  function buildCatalog(requestedWs) {
+  function buildCatalog(requestedWs, bucket) {
     let snap = null;
     const wsDir = resolveTargetWorkspace(requestedWs);
     try { snap = typeof opts.getStateSnapshot === "function" ? opts.getStateSnapshot(wsDir || undefined) : null; } catch {}
     const mobileOn = mobileOnlineFrom(snap);
-    const hasGit = !wsDir || existsSync(join(wsDir, ".git"));
+    const hasDir = !wsDir || existsSync(wsDir);
     return SURFACE_MODULE_CATALOG.map((item) => {
       let available = true, lockedReason = "";
-      if (item.id === "mobile" && !mobileOn) { available = false; lockedReason = "手机连同一 Wi-Fi 自动亮起"; }
-      else if (item.id === "undo" && !hasGit) { available = false; lockedReason = "打开 Git 工作区后自动亮起"; }
-      return { ...item, available, lockedReason, assembled: assembledMap.has(item.id), pinned: pinnedSet.has(item.id) };
+      if (item.id === "mobile" && !mobileOn) { available = false; lockedReason = "手机连同一 Wi-Fi 或公网中转后自动亮起"; }
+      else if (item.id === "undo" && !hasDir) { available = false; lockedReason = "打开任意项目或普通文件夹后自动亮起（免 Git 也可无损快照）"; }
+      return { ...item, available, lockedReason, assembled: bucket.assembledMap.has(item.id), pinned: bucket.pinnedSet.has(item.id) };
     });
   }
 
-  function buildTaskGlass() {
+  function mapWatchdogToLane(w, baseLane = null) {
+    const state = w.state || "active";
+    const status = state === "done"
+      ? "done"
+      : (state === "waiting_upstream"
+        ? "waiting"
+        : (state === "stalled_auto_nudged" || state === "needs_human_rescue" ? "stalled" : "running"));
+    const defaultStep = state === "waiting_upstream"
+      ? `等待前置完成：${(w.pendingUpstreamIds || []).join("、") || "上游任务"}`
+      : (state === "stalled_auto_nudged"
+        ? `静置 ${w.idleSeconds || 0}s，看门狗已静默戳醒（${w.autoNudgeCount || 0}/${w.maxAutoNudges ?? 2}）`
+        : (state === "needs_human_rescue"
+          ? (w.rescueReason || `已静置 ${w.idleSeconds || 0}s，自动叫醒未恢复`)
+          : (w.lastHeartbeatSummary || "活跃推进中")));
+    return {
+      ...(baseLane ? baseLane : {
+        id: w.watchId,
+        name: clean(w.label, 60) || w.watchId,
+        source: "watchdog",
+      }),
+      watchId: w.watchId,
+      status,
+      watchdogState: state,
+      step: baseLane?.step && state === "active" ? baseLane.step : defaultStep,
+      lastActionAt: w.lastHeartbeatAt || baseLane?.lastActionAt || null,
+      secondsSinceLastAction: typeof w.idleSeconds === "number" ? w.idleSeconds : 0,
+      idleSeconds: typeof w.idleSeconds === "number" ? w.idleSeconds : 0,
+      autoNudgeCount: Number(w.autoNudgeCount || 0),
+      maxAutoNudges: Number(w.maxAutoNudges ?? 2),
+      ...(Array.isArray(w.pendingUpstreamIds) && w.pendingUpstreamIds.length > 0 ? { waitingOn: w.pendingUpstreamIds } : {}),
+      ...(Array.isArray(w.completedUpstreamIds) && w.completedUpstreamIds.length > 0 ? { completedUpstreamIds: w.completedUpstreamIds } : {}),
+      ...(w.targetHostId ? { targetHostId: w.targetHostId } : {}),
+      ...(w.targetSessionId ? { targetSessionId: w.targetSessionId } : {}),
+      ...(w.cooldownRemainingSeconds > 0 ? { cooldownRemainingSeconds: w.cooldownRemainingSeconds } : {}),
+      ...(state === "needs_human_rescue" ? { needsHumanRescue: true, rescueReason: w.rescueReason || "" } : { needsHumanRescue: false }),
+    };
+  }
+
+  function buildTaskGlass(wsDir = "", bucket = buckets.get(DEFAULT_SCOPE_KEY)) {
+    const taskGlass = bucket.taskGlass;
     const nowMs = nowFn();
+    let wdSnap = null;
+    if (typeof opts.getWatchdogStatus === "function") {
+      try {
+        wdSnap = opts.getWatchdogStatus({ workspaceDir: wsDir || undefined, nowMs, includeCompleted: true });
+      } catch {
+        wdSnap = null;
+      }
+    }
+    const wdItems = Array.isArray(wdSnap?.items) ? wdSnap.items : [];
+    const watchById = new Map(wdItems.filter((w) => w && w.watchId).map((w) => [w.watchId, w]));
+    const matchedWatchIds = new Set();
+
+    const lanes = taskGlass.lanes.map((l) => {
+      const hit = watchById.get(l.watchId || l.id);
+      if (hit) {
+        matchedWatchIds.add(hit.watchId);
+        return mapWatchdogToLane(hit, l);
+      }
+      const lm = l.lastActionAt ? Date.parse(l.lastActionAt) : NaN;
+      const lStall = l.status === "running" && Number.isFinite(lm) && (nowMs - lm) > stallMs;
+      return { ...l, status: lStall ? "stalled" : l.status, secondsSinceLastAction: Number.isFinite(lm) ? Math.max(0, Math.floor((nowMs - lm) / 1000)) : null };
+    });
+
+    for (const w of wdItems) {
+      if (!w || w.status !== "running" || matchedWatchIds.has(w.watchId)) continue;
+      lanes.push(mapWatchdogToLane(w, null));
+    }
+
+    lanes.sort((a, b) => {
+      const ra = a.watchdogState === "needs_human_rescue" ? -1 : (LANE_RANK[a.status] ?? 9);
+      const rb = b.watchdogState === "needs_human_rescue" ? -1 : (LANE_RANK[b.status] ?? 9);
+      return ra - rb;
+    });
+
     const lastMs = taskGlass.lastActionAt ? Date.parse(taskGlass.lastActionAt) : NaN;
     const secAgo = Number.isFinite(lastMs) ? Math.max(0, Math.floor((nowMs - lastMs) / 1000)) : null;
-    const stalled = taskGlass.attentionState === "hands_off" && Number.isFinite(lastMs) && (nowMs - lastMs) > stallMs;
-    const attentionState = stalled ? "stalled" : taskGlass.attentionState;
-    const attentionText = stalled ? DEFAULT_ATTENTION_TEXT.stalled : (taskGlass.attentionText || DEFAULT_ATTENTION_TEXT[attentionState] || "");
-    const lanes = taskGlass.lanes
-      .map((l) => {
-        const lm = l.lastActionAt ? Date.parse(l.lastActionAt) : NaN;
-        const lStall = l.status === "running" && Number.isFinite(lm) && (nowMs - lm) > stallMs;
-        return { ...l, status: lStall ? "stalled" : l.status, secondsSinceLastAction: Number.isFinite(lm) ? Math.max(0, Math.floor((nowMs - lm) / 1000)) : null };
-      })
-      .sort((a, b) => (LANE_RANK[a.status] ?? 9) - (LANE_RANK[b.status] ?? 9));
+    const runningWdCount = Number(wdSnap?.counts?.running || 0);
+    const waitingUpCount = Number(wdSnap?.counts?.waitingUpstream || 0);
+    const onlyWaitingUpstream = runningWdCount > 0 && runningWdCount === waitingUpCount && !lanes.some((l) => l.status === "stalled");
+    const passiveStalled = taskGlass.attentionState === "hands_off" && Number.isFinite(lastMs) && (nowMs - lastMs) > stallMs && !onlyWaitingUpstream;
+    const needsHumanCount = Number(wdSnap?.needsHumanCount || 0);
+
+    let attentionState = passiveStalled ? "stalled" : taskGlass.attentionState;
+    let attentionText = passiveStalled ? DEFAULT_ATTENTION_TEXT.stalled : (taskGlass.attentionText || DEFAULT_ATTENTION_TEXT[attentionState] || "");
+    if (needsHumanCount > 0) {
+      attentionState = "need_human";
+      attentionText = `有 ${needsHumanCount} 项任务失速自动叫醒未恢复，等你接手`;
+    }
+
+    const watchdogSummary = wdSnap && typeof wdSnap === "object"
+      ? {
+          runningCount: Number(wdSnap.counts?.running || 0),
+          activeCount: Number(wdSnap.counts?.active || 0),
+          waitingUpstreamCount: Number(wdSnap.counts?.waitingUpstream || 0),
+          stalledAutoNudgedCount: Number(wdSnap.counts?.stalledAutoNudged || 0),
+          needsHumanCount,
+          totalAutoNudges: Number(wdSnap.stats?.totalAutoNudges || 0),
+          autoRecoveredCount: Number(wdSnap.stats?.autoRecoveredCount || 0),
+          needsHumanItems: Array.isArray(wdSnap.needsHumanItems) ? wdSnap.needsHumanItems.slice(0, 10) : [],
+        }
+      : null;
+
     return {
       attentionState,
       attentionText,
       goal: taskGlass.goal,
       lastActionAt: taskGlass.lastActionAt,
-      lastActionSummary: taskGlass.lastActionSummary,
+      lastActionSummary: sanitizeSurfaceSummary(taskGlass.lastActionSummary, 160),
       secondsSinceLastAction: secAgo,
-      stalled: attentionState === "stalled",
+      stalled: attentionState === "stalled" || needsHumanCount > 0,
       steps: taskGlass.steps.map((s) => ({ ...s })),
       lanes,
       artifacts: taskGlass.artifacts.map((a) => ({ ...a })),
+      ...(watchdogSummary ? { watchdog: watchdogSummary } : {}),
     };
   }
 
-  function getState(requestedWs) {
-    const wsDir = resolveTargetWorkspace(requestedWs);
-    const assembled = [...assembledMap.values()].sort((a, b) => {
+  function normCustomCard(raw, nowIso, fallbackWs) {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+    const id = clean(raw.id, 64).replace(/[^a-zA-Z0-9._:-]+/g, "-");
+    const title = clean(raw.title, 120);
+    if (!id || !title) return null;
+    const tone = ["neutral", "info", "warn", "ok"].includes(raw.tone) ? raw.tone : (raw.needHuman ? "warn" : "info");
+    const actions = Array.isArray(raw.actions)
+      ? raw.actions.slice(0, 6).map((a) => {
+          if (!a || typeof a !== "object") return null;
+          const label = clean(a.label, 48);
+          if (!label) return null;
+          const kind = ["send_chat", "open_preview", "approve_question", "copy", "dismiss"].includes(a.kind) ? a.kind : "send_chat";
+          return {
+            label,
+            kind,
+            primary: a.primary === true,
+            ...(clean(a.prompt, 400) ? { prompt: clean(a.prompt, 400) } : {}),
+            ...(clean(a.questionId, 100) ? { questionId: clean(a.questionId, 100) } : {}),
+            ...(clean(a.choice, 120) ? { choice: clean(a.choice, 120) } : {}),
+            ...(clean(a.versionId, 80) ? { versionId: clean(a.versionId, 80) } : {}),
+            ...(clean(a.copyText, 600) ? { copyText: clean(a.copyText, 600) } : {}),
+          };
+        }).filter(Boolean)
+      : [];
+    const wsDir = clean(raw.workspaceDir || fallbackWs, 400);
+    return {
+      id,
+      title,
+      badge: clean(raw.badge, 40),
+      tone,
+      needHuman: raw.needHuman === true,
+      summary: clean(raw.summary, 600),
+      evidence: clean(raw.evidence, 400),
+      artifactPath: clean(raw.artifactPath, 260),
+      ...(wsDir ? { workspaceDir: wsDir } : {}),
+      actions,
+      updatedAt: nowIso,
+    };
+  }
+
+  function getState(requestedTarget) {
+    const { scopeKey, bucket, explicitSpaceId, explicitWorkspaceDir } = getOrCreateBucket(requestedTarget);
+    const wsDir = explicitWorkspaceDir ? resolveTargetWorkspace(explicitWorkspaceDir) : resolveTargetWorkspace(bucket.workspaceDir || undefined);
+    const wsKey = normWsKey(wsDir);
+    const assembled = [...bucket.assembledMap.values()].sort((a, b) => {
       if (a.id === "glass" && b.id !== "glass") return -1;
       if (b.id === "glass" && a.id !== "glass") return 1;
       if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
       return String(b.assembledAt).localeCompare(String(a.assembledAt));
     });
+    const customCards = [...bucket.customCardsMap.values()]
+      .filter((c) => scopeKey !== DEFAULT_SCOPE_KEY || !wsKey || !c.workspaceDir || normWsKey(c.workspaceDir) === wsKey)
+      .sort((a, b) => (b.needHuman === a.needHuman ? String(b.updatedAt).localeCompare(String(a.updatedAt)) : (b.needHuman ? 1 : -1)));
+    const effectiveSpaceId = explicitSpaceId || bucket.spaceId || "";
     return {
       ok: true,
+      scopeKey,
+      ...(effectiveSpaceId ? { spaceId: effectiveSpaceId } : {}),
       ...(wsDir ? { workspaceDir: wsDir } : {}),
       assembled,
-      catalog: buildCatalog(wsDir || undefined),
-      taskGlass: buildTaskGlass(),
-      updatedAt,
+      customCards,
+      catalog: buildCatalog(wsDir || undefined, bucket),
+      taskGlass: buildTaskGlass(wsDir || "", bucket),
+      updatedAt: bucket.updatedAt,
     };
   }
 
-  function patchGlass(p, nowIso) {
+  function applyStepUpdate(taskGlass, rawUpdate) {
+    if (!rawUpdate || typeof rawUpdate !== "object" || Array.isArray(rawUpdate)) return false;
+    const title = clean(rawUpdate.title || rawUpdate.label, 120);
+    if (!title) return false;
+    const status = VALID_STEP.has(rawUpdate.status) ? rawUpdate.status : "in_progress";
+    const hasDetail = typeof rawUpdate.detail === "string";
+    const detail = hasDetail ? clean(rawUpdate.detail, 180) : undefined;
+    const hasSec = typeof rawUpdate.elapsedSec === "number" && Number.isFinite(rawUpdate.elapsedSec) && rawUpdate.elapsedSec >= 0;
+    const elapsedSec = hasSec ? Math.round(rawUpdate.elapsedSec) : undefined;
+    const existingIdx = taskGlass.steps.findIndex((st) => clean(st?.title, 120) === title);
+    if (existingIdx >= 0) {
+      const prev = taskGlass.steps[existingIdx];
+      taskGlass.steps[existingIdx] = {
+        ...prev,
+        title,
+        status,
+        ...(hasDetail ? (detail ? { detail } : {}) : (prev.detail ? { detail: prev.detail } : {})),
+        ...(hasSec ? { elapsedSec } : (prev.elapsedSec !== undefined ? { elapsedSec: prev.elapsedSec } : {})),
+      };
+      if (hasDetail && !detail) delete taskGlass.steps[existingIdx].detail;
+    } else if (taskGlass.steps.length < 8) {
+      taskGlass.steps.push({
+        title,
+        status,
+        ...(detail ? { detail } : {}),
+        ...(elapsedSec !== undefined ? { elapsedSec } : {}),
+      });
+    } else {
+      taskGlass.steps[taskGlass.steps.length - 1] = {
+        title,
+        status,
+        ...(detail ? { detail } : {}),
+        ...(elapsedSec !== undefined ? { elapsedSec } : {}),
+      };
+    }
+    return true;
+  }
+
+  function patchGlass(taskGlass, p, nowIso) {
     if (!p || typeof p !== "object") return false;
     let touched = false;
     if (typeof p.goal === "string") { taskGlass.goal = clean(p.goal, 160); touched = true; }
@@ -243,7 +522,10 @@ export function mountSurfaceRoutes(webServer, opts = {}) {
       touched = true;
     }
     if (typeof p.lastActionSummary === "string") {
-      taskGlass.lastActionSummary = clean(p.lastActionSummary, 160);
+      const cleanedSummary = sanitizeSurfaceSummary(p.lastActionSummary, 160);
+      if (cleanedSummary || !p.lastActionSummary.trim()) {
+        taskGlass.lastActionSummary = cleanedSummary;
+      }
       taskGlass.lastActionAt = toIso(p.lastActionAt, nowIso);
       touched = true;
     } else if (p.lastActionAt) {
@@ -251,6 +533,12 @@ export function mountSurfaceRoutes(webServer, opts = {}) {
       touched = true;
     }
     const s = normSteps(p.steps); if (s !== null) { taskGlass.steps = s; touched = true; }
+    if (p.stepUpdate && typeof p.stepUpdate === "object") {
+      if (applyStepUpdate(taskGlass, p.stepUpdate)) {
+        if (!p.lastActionAt) taskGlass.lastActionAt = nowIso;
+        touched = true;
+      }
+    }
     const l = normLanes(p.lanes, nowIso); if (l !== null) { taskGlass.lanes = l; touched = true; }
     const a = normArtifacts(p.artifacts); if (a !== null) { taskGlass.artifacts = a; touched = true; }
     if (touched && !taskGlass.lastActionAt && taskGlass.attentionState !== "idle") taskGlass.lastActionAt = nowIso;
@@ -258,40 +546,70 @@ export function mountSurfaceRoutes(webServer, opts = {}) {
   }
 
   function assemble(body = {}) {
+    const scopeTarget = {
+      spaceId: clean(body.spaceId, 80),
+      workspaceDir: typeof body.workspaceDir === "string" ? body.workspaceDir.trim() : "",
+    };
+    const { bucket } = getOrCreateBucket(scopeTarget);
+    const { pinnedSet, assembledMap, customCardsMap, taskGlass } = bucket;
     const nowIso = new Date(nowFn()).toISOString();
     const trigger = VALID_TRIGGER.has(body.trigger) ? body.trigger : "agent";
     const reason = clean(body.reason, 160);
     const dismissed = new Set();
     for (const raw of Array.isArray(body.dismiss) ? body.dismiss : []) {
       const id = typeof raw === "string" ? raw.trim() : "";
-      if (!MODULE_IDS.has(id)) continue;
+      if (!isValidModuleId(id)) continue;
       dismissed.add(id);
       if (trigger === "human") { pinnedSet.delete(id); assembledMap.delete(id); }
       else if (!pinnedSet.has(id)) assembledMap.delete(id);
     }
     for (const raw of Array.isArray(body.modules) ? body.modules : []) {
       const id = typeof raw === "string" ? raw.trim() : "";
-      if (!MODULE_IDS.has(id)) continue;
+      if (!isValidModuleId(id)) continue;
       const prev = assembledMap.get(id);
       assembledMap.set(id, { id, pinned: pinnedSet.has(id), trigger, reason: reason || prev?.reason || "", assembledAt: nowIso });
     }
+    const hasTopGlassPatch = [
+      "goal", "attentionState", "attentionText", "lastActionSummary", "lastActionAt",
+      "steps", "stepUpdate", "lanes", "artifacts",
+    ].some((k) => body[k] !== undefined);
     const gPatch = body.taskGlass && typeof body.taskGlass === "object"
-      ? body.taskGlass
-      : (["goal", "attentionState", "attentionText", "lastActionSummary", "lastActionAt", "steps", "lanes", "artifacts"].some((k) => body[k] !== undefined) ? body : null);
-    if (patchGlass(gPatch, nowIso) && !dismissed.has("glass") && taskGlass.attentionState !== "idle" && !assembledMap.has("glass")) {
+      ? {
+          ...body.taskGlass,
+          ...(body.stepUpdate !== undefined && body.taskGlass.stepUpdate === undefined ? { stepUpdate: body.stepUpdate } : {}),
+          ...(body.lastActionSummary !== undefined && body.taskGlass.lastActionSummary === undefined ? { lastActionSummary: body.lastActionSummary } : {}),
+        }
+      : (hasTopGlassPatch ? body : null);
+    if (patchGlass(taskGlass, gPatch, nowIso) && !dismissed.has("glass") && taskGlass.attentionState !== "idle" && !assembledMap.has("glass")) {
       assembledMap.set("glass", { id: "glass", pinned: pinnedSet.has("glass"), trigger, reason: reason || taskGlass.goal || "展示当前任务进度", assembledAt: nowIso });
     }
-    updatedAt = nowIso;
+    const reqWs = scopeTarget.workspaceDir || undefined;
+    for (const rawId of Array.isArray(body.dismissCards) ? body.dismissCards : []) {
+      const cid = typeof rawId === "string" ? rawId.trim() : "";
+      if (cid) customCardsMap.delete(cid);
+    }
+    for (const rawCard of Array.isArray(body.customCards) ? body.customCards : []) {
+      const card = normCustomCard(rawCard, nowIso, reqWs || "");
+      if (card) {
+        customCardsMap.set(card.id, card);
+        if (customCardsMap.size > 16) {
+          const oldestKey = customCardsMap.keys().next().value;
+          if (oldestKey) customCardsMap.delete(oldestKey);
+        }
+      }
+    }
+    bucket.updatedAt = nowIso;
     if (trigger === "human" && dismissed.size > 0) savePrefs();
-    const reqWs = typeof body.workspaceDir === "string" && body.workspaceDir.trim() ? body.workspaceDir.trim() : undefined;
-    const snap = getState(reqWs);
+    const snap = getState(scopeTarget.spaceId || scopeTarget.workspaceDir ? scopeTarget : undefined);
     emitEvent("surface.updated", snap);
     return snap;
   }
 
-  function setPin(moduleId, pinned) {
+  function setPin(moduleId, pinned, scopeTarget) {
     const id = typeof moduleId === "string" ? moduleId.trim() : "";
-    if (!MODULE_IDS.has(id)) throw new Error(`未知的模块标识：${id || "(空)"}`);
+    if (!isValidModuleId(id)) throw new Error(`未知的模块标识：${id || "(空)"}`);
+    const { bucket } = getOrCreateBucket(scopeTarget);
+    const { pinnedSet, assembledMap } = bucket;
     const nowIso = new Date(nowFn()).toISOString();
     const prev = assembledMap.get(id);
     if (pinned) {
@@ -301,20 +619,27 @@ export function mountSurfaceRoutes(webServer, opts = {}) {
       pinnedSet.delete(id);
       if (prev) assembledMap.set(id, { ...prev, pinned: false });
     }
-    updatedAt = nowIso;
+    bucket.updatedAt = nowIso;
     savePrefs();
-    const snap = getState();
+    const snap = getState(scopeTarget);
     emitEvent("surface.updated", snap);
     return snap;
   }
 
   function recordAutoPulse(pulse = {}) {
     if (!pulse || typeof pulse !== "object") return getState();
+    const scopeTarget = {
+      spaceId: clean(pulse.spaceId, 80),
+      workspaceDir: typeof pulse.workspaceDir === "string" ? pulse.workspaceDir.trim() : "",
+    };
+    const { bucket } = getOrCreateBucket(scopeTarget);
+    const { pinnedSet, assembledMap, taskGlass } = bucket;
     const nowIso = new Date(nowFn()).toISOString();
-    const summary = clean(pulse.actionSummary, 160);
+    const rawSummary = clean(pulse.actionSummary, 160);
+    const summary = sanitizeSurfaceSummary(rawSummary, 160);
     const autoMod = typeof pulse.autoModule === "string" ? pulse.autoModule.trim() : "";
-    const reason = clean(pulse.reason, 160) || summary;
-    if (autoMod && MODULE_IDS.has(autoMod)) {
+    const reason = sanitizeSurfaceSummary(pulse.reason, 160) || summary;
+    if (autoMod && isValidModuleId(autoMod)) {
       const prev = assembledMap.get(autoMod);
       assembledMap.set(autoMod, {
         id: autoMod,
@@ -325,6 +650,7 @@ export function mountSurfaceRoutes(webServer, opts = {}) {
       });
     }
     if (summary) { taskGlass.lastActionSummary = summary; taskGlass.lastActionAt = toIso(pulse.at, nowIso); }
+    else if (rawSummary) { taskGlass.lastActionAt = toIso(pulse.at, nowIso); }
     if (typeof pulse.goal === "string" && pulse.goal.trim()) taskGlass.goal = clean(pulse.goal, 160);
     if (typeof pulse.attentionState === "string" && VALID_ATTENTION.has(pulse.attentionState)) {
       taskGlass.attentionState = pulse.attentionState;
@@ -343,10 +669,18 @@ export function mountSurfaceRoutes(webServer, opts = {}) {
         if (taskGlass.artifacts.length > 12) taskGlass.artifacts.length = 12;
       }
     }
-    updatedAt = nowIso;
-    const snap = getState();
+    bucket.updatedAt = nowIso;
+    const snap = getState(scopeTarget.spaceId || scopeTarget.workspaceDir ? scopeTarget : undefined);
     emitEvent("surface.updated", snap);
     return snap;
+  }
+
+  function listSpaceStates() {
+    const out = {};
+    for (const [scopeKey, b] of buckets.entries()) {
+      out[scopeKey] = getState(scopeKey === DEFAULT_SCOPE_KEY ? undefined : { spaceId: b.spaceId, workspaceDir: b.workspaceDir });
+    }
+    return out;
   }
 
   const reg = (path, method, fn) => webServer.register({
@@ -358,19 +692,39 @@ export function mountSurfaceRoutes(webServer, opts = {}) {
       try { await fn(req, res); } catch (err) { sendJson(res, 400, { ok: false, error: err instanceof Error ? err.message : String(err) }); }
     },
   });
-  const parseQueryWs = (req) => {
-    try { return new URL(req?.url || "/", "http://127.0.0.1").searchParams.get("workspaceDir")?.trim() || undefined; }
-    catch { return undefined; }
+  const parseQueryScope = (req) => {
+    try {
+      const sp = new URL(req?.url || "/", "http://127.0.0.1").searchParams;
+      const workspaceDir = sp.get("workspaceDir")?.trim() || "";
+      const spaceId = sp.get("spaceId")?.trim() || "";
+      return (workspaceDir || spaceId) ? { workspaceDir, spaceId } : undefined;
+    } catch {
+      return undefined;
+    }
   };
   const disposers = [
-    reg("/api/exoskeleton/surface/state", "GET", (req, res) => sendJson(res, 200, getState(parseQueryWs(req)))),
+    reg("/api/exoskeleton/surface/state", "GET", (req, res) => sendJson(res, 200, getState(parseQueryScope(req)))),
     reg("/api/exoskeleton/surface/assemble", "POST", async (req, res) => {
       const b = await readJsonBody(req);
-      const qWs = parseQueryWs(req);
-      sendJson(res, 200, assemble(qWs && !b.workspaceDir ? { ...b, workspaceDir: qWs } : b));
+      const qScope = parseQueryScope(req);
+      sendJson(res, 200, assemble({
+        ...(qScope || {}),
+        ...b,
+      }));
     }),
-    reg("/api/exoskeleton/surface/pin", "POST", async (req, res) => { const b = await readJsonBody(req); sendJson(res, 200, setPin(b.moduleId, b.pinned)); }),
-    reg("/api/exoskeleton/surface/pulse", "POST", async (req, res) => sendJson(res, 200, recordAutoPulse(await readJsonBody(req)))),
+    reg("/api/exoskeleton/surface/pin", "POST", async (req, res) => {
+      const b = await readJsonBody(req);
+      const qScope = parseQueryScope(req);
+      const scope = (b.spaceId || b.workspaceDir || qScope)
+        ? { spaceId: b.spaceId || qScope?.spaceId || "", workspaceDir: b.workspaceDir || qScope?.workspaceDir || "" }
+        : undefined;
+      sendJson(res, 200, setPin(b.moduleId, b.pinned, scope));
+    }),
+    reg("/api/exoskeleton/surface/pulse", "POST", async (req, res) => {
+      const b = await readJsonBody(req);
+      const qScope = parseQueryScope(req);
+      sendJson(res, 200, recordAutoPulse({ ...(qScope || {}), ...b }));
+    }),
   ];
-  return { getState, assemble, setPin, recordAutoPulse, dispose() { while (disposers.length) { try { disposers.pop()?.(); } catch {} } } };
+  return { getState, assemble, setPin, recordAutoPulse, listSpaceStates, dispose() { while (disposers.length) { try { disposers.pop()?.(); } catch {} } } };
 }

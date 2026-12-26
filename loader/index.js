@@ -9,8 +9,11 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createBootloader } from "./bootloader.js";
 import { createHostBridge, cursorEventFor } from "./host-bridge.js";
+import { historySessions, mountDshHistory } from "./dsh-visible-history.js";
+import { sendDshMobileTurn, sendDshRoomTurn, sendDshRelayTurn } from "./dsh-mobile-turn.js";
 import {
   computeShellHash,
+  createDshHistoryReader,
   createDshSessionRuntime,
   getHostService,
   loadDefineTool,
@@ -68,6 +71,9 @@ export function apply(ctx, config = {}) {
 
   let lastHostSessionId = null;
   let hostSessionRuntime = null;
+  let historyMounted = false;
+  let historyController = null;
+  const currentHistoryReader = () => createDshHistoryReader(getHostService(ctx, "sessionController") ?? historyController);
   let hostWebServer = null;
   let lastKnownApiBase = null;
   let lastKnownOrigin = null;
@@ -104,10 +110,45 @@ export function apply(ctx, config = {}) {
         mode: "command",
       },
       {
+        id: "session.sendSelected",
+        label: "按指定会话及精确选型发送",
+        description: "核对原窗口当前供应商和型号，或严格按目录选择新会话。选型未确认时不发送正文。",
+        mode: "rpc",
+        endpoint: `${clean}/host/sessions/send`,
+      },
+      {
         id: "desktop.cua",
         label: "DSH 桌面操控与礼貌让路护栏",
         description: "借助 DSH 执行桌面自动操作并受人工键鼠让路保护。",
         mode: "command",
+      },
+      {
+        id: "session.list",
+        label: "DSH 活跃会话与在线模型目录",
+        description: "实时查询当前 DSH 活跃会话清单及可用大脑模型（含 DS Flash 等）。",
+        mode: "rpc",
+        endpoint: `${clean}/host/sessions`,
+      },
+      ...(historyMounted && currentHistoryReader() && typeof getHostService(ctx, "agents")?.list === "function" ? [{
+        id: "session.history",
+        label: "读取已选 DSH 会话可见消息",
+        description: "按项目与原会话核对，仅返回公开消息，不唤醒或执行。",
+        mode: "rpc",
+        endpoint: `${clean}/host/sessions/history`,
+      }] : []),
+      {
+        id: "session.sendMessage",
+        label: "向 DSH 指定既有会话或新建会话发消息",
+        description: "向 DSH 任意既有会话发消息，或按指定模型新建对话执行并可选等待回复。",
+        mode: "rpc",
+        endpoint: `${clean}/host/sessions/send`,
+      },
+      {
+        id: "brain.models",
+        label: "DSH 在线模型借脑能力",
+        description: "暴露 DSH 当前已配置的在线模型供跨宿主借脑调用。",
+        mode: "rpc",
+        endpoint: `${clean}/host/sessions`,
       },
     ];
   };
@@ -891,6 +932,11 @@ export function apply(ctx, config = {}) {
 
     ctx.on("dispose", () => {
       disposeJobsEvents();
+      historyMounted = false;
+      historyController = null;
+      while (hostSessionRoutesDisposers.length) {
+        try { hostSessionRoutesDisposers.pop()?.(); } catch { /* already unmounted */ }
+      }
       if (shellBridge) void shellBridge.dispose().catch(() => {});
       removeRuntimeEndpoint(endpointPath, process.pid);
       hostBridge.disposeHostLlmAdapters();
@@ -911,20 +957,122 @@ export function apply(ctx, config = {}) {
     void pool.stopAll();
   });
 
+  let hostSessionRoutesDisposers = [];
+  const registerHostSessionRoutes = (ws) => {
+    if (!ws || typeof ws.register !== "function") return;
+    historyMounted = false;
+    while (hostSessionRoutesDisposers.length > 0) {
+      try { hostSessionRoutesDisposers.pop()?.(); } catch {}
+    }
+    const isLoopbackReq = (req) => {
+      const ra = String(req?.socket?.remoteAddress || "127.0.0.1").replace(/^::ffff:/i, "");
+      if (ra !== "127.0.0.1" && ra !== "::1" && ra !== "localhost") return false;
+      const fwd = req?.headers?.["x-forwarded-for"] || req?.headers?.["cf-connecting-ip"];
+      return !fwd;
+    };
+    const sendJson = (res, status, data) => {
+      if (!res || res.writableEnded) return;
+      res.statusCode = status;
+      res.setHeader?.("content-type", "application/json; charset=utf-8");
+      res.setHeader?.("cache-control", "no-store");
+      res.end?.(JSON.stringify(data));
+    };
+    const readBody = async (req) => {
+      if (req?.body !== undefined) return typeof req.body === "string" ? (req.body.trim() ? JSON.parse(req.body) : {}) : req.body;
+      let raw = "";
+      for await (const chunk of req) raw += typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8");
+      return raw.trim() ? JSON.parse(raw) : {};
+    };
+
+    try {
+      const d1 = ws.register({
+        kind: "exact",
+        path: "/api/workbench-v2/host/sessions",
+        auth: "anonymous",
+        handler: async (req, res) => {
+          if (!isLoopbackReq(req)) { sendJson(res, 403, { ok: false, error: "仅允许本机回环访问" }); return; }
+          const liveSessions = typeof hostBridge.listLiveSessions === "function" ? hostBridge.listLiveSessions() : [];
+          const seen = new Set(liveSessions.map((s) => s.id));
+          if (lastHostSessionId && !seen.has(lastHostSessionId)) {
+            liveSessions.push({ id: lastHostSessionId, title: "DSH 当前活跃会话", workspaceDir: pool?.getActiveWorkspaceDir?.() || initialWorkspaceDir, runState: "RUN_STATE_IDLE" });
+          }
+          let models = [];
+          try {
+            const cfg = await webServerHandlers.getConfig();
+            for (const g of Array.isArray(cfg?.availableModelGroups) ? cfg.availableModelGroups : []) {
+              for (const m of Array.isArray(g?.models) ? g.models : []) {
+                if (m?.id) models.push({ provider: m.provider || g.provider || "", id: m.id, label: m.name || m.id });
+              }
+            }
+          } catch {}
+          sendJson(res, 200, { ok: true, hostId: "dsh", sessions: liveSessions, models });
+        },
+      });
+      if (typeof d1 === "function") hostSessionRoutesDisposers.push(d1);
+      const closeHistory = mountDshHistory(ws, { isLoopbackReq, sendJson, readBody,
+        sessions: sid => historySessions(getHostService(ctx, "agents"), sid), runtime: currentHistoryReader });
+      historyMounted = true;
+      if (typeof closeHistory === "function") hostSessionRoutesDisposers.push(closeHistory);
+    } catch {}
+
+    try {
+      const d2 = ws.register({
+        kind: "exact",
+        path: "/api/workbench-v2/host/sessions/send",
+        auth: "anonymous",
+        handler: async (req, res) => {
+          if (!isLoopbackReq(req)) { sendJson(res, 403, { ok: false, error: "仅允许本机回环访问" }); return; }
+          let body = {};
+          try { body = await readBody(req); } catch (err) { sendJson(res, 400, { ok: false, error: err.message }); return; }
+          const message = typeof body.message === "string" ? body.message.trim() : "";
+          if (!message) { sendJson(res, 400, { ok: false, error: "需要提供非空消息正文 message" }); return; }
+          if (body.pairedMobileTurn === true || body.projectRoomTurn === true) {
+            const sendTurn = body.projectRoomTurn === true ? sendDshRoomTurn : sendDshMobileTurn;
+            const result = await sendTurn({ ...body, message }, {
+              controller: () => getHostService(ctx, "sessionController") ?? historyController,
+              agents: () => getHostService(ctx, "agents"),
+            });
+            sendJson(res, result.ok ? 200 : 409, result.ok ? result :
+              { ...result, hostId:"dsh", deliveryId:body.deliveryId });
+            return;
+          }
+          const result = await sendDshRelayTurn({ ...body, message }, {
+            controller: () => getHostService(ctx, "sessionController") ?? historyController,
+            agents: () => getHostService(ctx, "agents"),
+            spawn: (opts, sc) => createHostSessionRuntime(sc)?.spawn(opts),
+            getConfig: () => webServerHandlers.getConfig(),
+            defaultWorkspace: () => pool?.getActiveWorkspaceDir?.() || initialWorkspaceDir,
+          });
+          sendJson(res, result.ok ? 200 : 409, result.ok ? result :
+              { ...result, hostId:"dsh", deliveryId:body.deliveryId });
+        },
+      });
+      if (typeof d2 === "function") hostSessionRoutesDisposers.push(d2);
+    } catch {}
+  };
+
   if (typeof ctx?.inject === "function") {
     ctx.inject(["webServer"], (scoped) => {
       if (!scoped?.webServer) return;
       hostWebServer = scoped.webServer;
       primaryLoader.attachWebServer(scoped.webServer);
+      registerHostSessionRoutes(scoped.webServer);
       resolveApiBase();
       for (const delay of [1000, 3000, 8000]) { const t = setTimeout(resolveApiBase, delay); t.unref?.(); }
       recoverHandoffIfAny();
     });
     ctx.inject(["llm"], (scoped) => { if (scoped?.llm) hostBridge.syncHostLlmAdapters(primaryLoader.getKernel(), scoped.llm); });
     ctx.inject(["sessionController"], (scoped) => {
+      historyController = getHostService(ctx, "sessionController") ? null : scoped?.sessionController ?? null;
+      if (shellBridge && lastKnownApiBase) {
+        void shellBridge.sync({ provides: buildDshProvides(lastKnownApiBase) }).catch(() => {});
+      }
       const rt = createHostSessionRuntime(scoped?.sessionController);
       if (rt) { hostSessionRuntime = rt; pool.registerRuntimeOnAll(rt); }
       recoverHandoffIfAny();
+      return () => {
+        if (historyController === scoped?.sessionController) historyController = null;
+      };
     });
     ctx.inject(["systemPrompt"], (scoped) => {
       if (typeof scoped?.systemPrompt?.section !== "function") return;

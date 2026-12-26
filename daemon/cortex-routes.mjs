@@ -6,32 +6,16 @@
  * Pure Node ESM, zero external dependencies.
  */
 
+import {
+  headerValue,
+  isLoopbackAddress,
+  isLoopbackHostHeader,
+  readJsonBody as readJsonBodyShared,
+  sendJson,
+} from "../core/shared-http.mjs";
+
 const MAX_JSON_BODY_BYTES = 2 * 1024 * 1024;
-
-function sendJson(res, status, body) {
-  if (res.writableEnded) return;
-  res.statusCode = status;
-  res.setHeader("content-type", "application/json; charset=utf-8");
-  res.setHeader("cache-control", "no-store");
-  res.end(JSON.stringify(body));
-}
-
-function headerValue(req, name) {
-  const headers = req?.headers ?? {};
-  const wanted = name.toLowerCase();
-  for (const key of Object.keys(headers)) {
-    if (key.toLowerCase() !== wanted) continue;
-    const raw = headers[key];
-    const val = Array.isArray(raw) ? raw[0] : raw;
-    return typeof val === "string" ? val.trim() : "";
-  }
-  return "";
-}
-
-function isLoopbackAddress(rawAddr) {
-  const clean = String(rawAddr || "").trim().replace(/^::ffff:/i, "").toLowerCase();
-  return clean === "127.0.0.1" || clean === "::1";
-}
+const readJsonBody = (req) => readJsonBodyShared(req, MAX_JSON_BODY_BYTES);
 
 function isPrivateOrLoopbackAddress(rawAddr) {
   const clean = String(rawAddr || "").trim().replace(/%\S+$/, "").replace(/^::ffff:/i, "").toLowerCase();
@@ -47,17 +31,6 @@ function isPrivateOrLoopbackAddress(rawAddr) {
   if (a === 172 && b >= 16 && b <= 31) return true;
   if (a === 100 && b >= 64 && b <= 127) return true;
   return a === 169 && b === 254;
-}
-
-function isLoopbackHostHeader(hostHeader) {
-  if (!hostHeader) return true;
-  const lower = hostHeader.trim().toLowerCase();
-  if (lower.startsWith("[::1]")) {
-    const rest = lower.slice(5);
-    return rest === "" || /^:\d+$/.test(rest);
-  }
-  const hostname = lower.split(":")[0] ?? "";
-  return hostname === "127.0.0.1" || hostname === "localhost";
 }
 
 function defaultCheckLocalAccess(req, verifyBearerToken) {
@@ -104,34 +77,6 @@ function defaultCheckLocalAccess(req, verifyBearerToken) {
     }
   }
   return { ok: true, status: 200, error: "" };
-}
-
-async function readJsonBody(req) {
-  if (req?.body !== undefined) {
-    const parsed = typeof req.body === "string" ? (req.body.trim() ? JSON.parse(req.body) : {}) : req.body;
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-      throw new Error("Request body must be a JSON object");
-    }
-    return parsed;
-  }
-  let text = "";
-  let bytes = 0;
-  for await (const chunk of req) {
-    const part = typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8");
-    bytes += Buffer.byteLength(part, "utf8");
-    if (bytes > MAX_JSON_BODY_BYTES) throw new Error("Request body too large");
-    text += part;
-  }
-  let parsed = {};
-  try {
-    parsed = text.trim() ? JSON.parse(text) : {};
-  } catch {
-    throw new Error("Invalid JSON body");
-  }
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-    throw new Error("Request body must be a JSON object");
-  }
-  return parsed;
 }
 
 function parseBoolParam(val, fallback) {
@@ -539,6 +484,40 @@ export function mountCortexRoutes(webServer, { cortex, ensureAuth, verifyBearerT
         ...(Array.isArray(body.whitelist) ? { whitelist: body.whitelist } : {}),
       });
       sendJson(res, 200, result);
+    }),
+  );
+
+  // 17. GET | POST /api/exoskeleton/memory/preferences (long-term inheritable preferences)
+  disposers.push(
+    registerEndpoint("/api/exoskeleton/memory/preferences", ["GET", "POST"], async (req, res, method) => {
+      if (method === "GET") {
+        const url = new URL(req.url || "/", "http://127.0.0.1");
+        const includeInactive = parseBoolParam(url.searchParams.get("includeInactive"), false);
+        sendJson(res, 200, cortex.listPreferences({ includeInactive }));
+        return;
+      }
+      const body = await readJsonBody(req);
+      if (body.action === "revoke" || body.revoke === true) {
+        sendJson(res, 200, cortex.revokePreference(body));
+        return;
+      }
+      sendJson(res, 200, cortex.savePreference(body));
+    }),
+  );
+
+  // 18. POST /api/exoskeleton/memory/ephemeral (single-run isolated facts in tape/ephemeral)
+  disposers.push(
+    registerEndpoint("/api/exoskeleton/memory/ephemeral", ["POST"], async (req, res) => {
+      const body = await readJsonBody(req);
+      sendJson(res, 200, cortex.saveEphemeralFacts(body));
+    }),
+  );
+
+  // 19. POST /api/exoskeleton/memory/recall-recipe ("照上次的来，这次换成...")
+  disposers.push(
+    registerEndpoint("/api/exoskeleton/memory/recall-recipe", ["POST"], async (req, res) => {
+      const body = await readJsonBody(req);
+      sendJson(res, 200, cortex.recallRecipe(body));
     }),
   );
 

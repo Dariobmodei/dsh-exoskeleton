@@ -1,15 +1,18 @@
-import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
+import { taskRecord } from "../../core/room-record.ts";
+import { existsSync, mkdirSync, readdirSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { TimelineReaderWriter } from "../../core/contracts.ts";
 import { BlueprintStore } from "./blueprint.ts";
 import { summarizeBatchProgress } from "./ticket-batches.ts";
 import {
-  assertTicketId, compileWorkerPacket, readTicketMeta, SAFE_ID, sanitizePrefix,
-  TICKET_COLUMNS, validateDependsOn, writeMetaAtomic,
-  type DispatchInput, type InterveneDelivery, type InterveneResult, type NodeProgress,
+  assertTicketId, compileWorkerPacket, SAFE_ID,
+  validateDependsOn, writeMetaAtomic,
+  type DispatchInput, type NodeProgress,
   type PreviewRef, type QuickDispatchInput, type TicketCard, type TicketColumn,
   type TicketMeta, type TicketSnapshot,
 } from "./ticket-packet.ts";
+
+export { interveneTicket, reworkTicket, submitTicket } from "./ticket-delivery.ts";
 
 export interface BoardHelpers {
   workspaceDir: string;
@@ -52,20 +55,35 @@ export function dispatchTicket(h: BoardHelpers, input: DispatchInput): TicketMet
   const urgent = input.urgent === true ? true : undefined;
   const tier = input.tier === "errand_no_qa" ? "errand_no_qa" : undefined;
   const skipQa = resolveSkipQa(roleId, input.skipQa, tier, h.isRoleSkipQa) ? true : undefined;
+  const autoReworkOnFail = input.autoReworkOnFail === true ? true : undefined;
+  const maxReworkRounds = typeof input.maxReworkRounds === "number" && Number.isFinite(input.maxReworkRounds) && input.maxReworkRounds >= 1
+    ? Math.min(10, Math.floor(input.maxReworkRounds))
+    : undefined;
+  const autoContinueOnPass = input.autoContinueOnPass === true ? true : undefined;
+  const requireHumanDecision = input.requireHumanDecision === true ? true : undefined;
   const dir = join(h.ticketsRoot, "backlog", ticketId);
   const ticketPath = h.rel(join(dir, "ticket.md"));
   const sliceTitle = typeof input?.title === "string" && input.title.trim() ? input.title.trim() : undefined;
   const task = typeof input?.task === "string" && input.task.trim() ? input.task.trim() : undefined;
   const displayTitle = sliceTitle ?? node.title;
+  const previewRef = input.previewRef ?? h.previewRef(node.previewVersionId ?? bp.previewVersionId);
   const packet = compileWorkerPacket({
     node, roleId, title: sliceTitle, task, principles: bp.principles,
-    previewRef: input.previewRef ?? h.previewRef(node.previewVersionId ?? bp.previewVersionId), extraNote: input.extraNote,
+    previewRef, extraNote: input.extraNote,
   });
   const meta: TicketMeta = {
     ticketId, nodeId, title: displayTitle, roleId, actor, createdAt: new Date().toISOString(), ticketPath,
+    ...(input.executionMode === "participants" ? { executionMode: "participants" } : {}),
     ...(skipQa ? { skipQa } : {}), ...(tier ? { tier } : {}), ...(reuseFrom ? { reuseFrom } : {}),
     ...(held ? { held } : {}), ...(urgent ? { urgent } : {}), ...(dependsOn ? { dependsOn } : {}),
+    ...(autoReworkOnFail ? { autoReworkOnFail } : {}),
+    ...(maxReworkRounds ? { maxReworkRounds } : {}),
+    ...(autoContinueOnPass ? { autoContinueOnPass } : {}),
+    ...(requireHumanDecision ? { requireHumanDecision } : {}),
   };
+  if (meta.executionMode && (skipQa || tier || autoReworkOnFail || autoContinueOnPass || h.isRoleSkipQa?.(roleId))) {
+    throw new Error("已有参与者的工单须独立验收，不能跳过验收或自动循环");
+  }
   mkdirSync(dir, { recursive: true });
   writeFileSync(join(dir, "ticket.md"), packet, "utf8");
   writeMetaAtomic(join(dir, "meta.json"), meta);
@@ -74,6 +92,8 @@ export function dispatchTicket(h: BoardHelpers, input: DispatchInput): TicketMet
     : `派发蓝图节点「${node.title}」至 ${roleId}`;
   h.log("dispatch", ticketId, actor, logMsg, roleId, {
     nodeId, roleId, ...(skipQa ? { skipQa } : {}), ...(tier ? { tier } : {}),
+    ...taskRecord(displayTitle, task || node.summary, input.extraNote,
+      typeof previewRef === "object" ? previewRef?.versionId : undefined),
     ...(reuseFrom ? { reuseFrom } : {}), ...(held ? { held } : {}), ...(dependsOn ? { dependsOn } : {}),
   });
   const payload = { ...meta, dir };
@@ -95,6 +115,12 @@ export function quickTicket(h: BoardHelpers, input: QuickDispatchInput): TicketM
   const urgent = input.urgent === true ? true : undefined;
   const tier = input.tier === "errand_no_qa" ? "errand_no_qa" : undefined;
   const skipQa = resolveSkipQa(roleId, input.skipQa, tier, h.isRoleSkipQa) ? true : undefined;
+  const autoReworkOnFail = input.autoReworkOnFail === true ? true : undefined;
+  const maxReworkRounds = typeof input.maxReworkRounds === "number" && Number.isFinite(input.maxReworkRounds) && input.maxReworkRounds >= 1
+    ? Math.min(10, Math.floor(input.maxReworkRounds))
+    : undefined;
+  const autoContinueOnPass = input.autoContinueOnPass === true ? true : undefined;
+  const requireHumanDecision = input.requireHumanDecision === true ? true : undefined;
   const dir = join(h.ticketsRoot, "backlog", ticketId);
   const ticketPath = h.rel(join(dir, "ticket.md"));
   const verify = typeof input.verifyHint === "string" && input.verifyHint.trim() ? input.verifyHint.trim() : "完成修改后运行真实校验并调 wb_submit 交卷。";
@@ -112,12 +138,17 @@ export function quickTicket(h: BoardHelpers, input: QuickDispatchInput): TicketM
     ticketId, nodeId: "", title, roleId, actor, createdAt: new Date().toISOString(), ticketPath, quick: true,
     ...(skipQa ? { skipQa } : {}), ...(tier ? { tier } : {}), ...(reuseFrom ? { reuseFrom } : {}),
     ...(held ? { held } : {}), ...(urgent ? { urgent } : {}), ...(dependsOn ? { dependsOn } : {}),
+    ...(autoReworkOnFail ? { autoReworkOnFail } : {}),
+    ...(maxReworkRounds ? { maxReworkRounds } : {}),
+    ...(autoContinueOnPass ? { autoContinueOnPass } : {}),
+    ...(requireHumanDecision ? { requireHumanDecision } : {}),
   };
   mkdirSync(dir, { recursive: true });
   writeFileSync(join(dir, "ticket.md"), lines.join("\n\n"), "utf8");
   writeMetaAtomic(join(dir, "meta.json"), meta);
   h.log("quick", ticketId, actor, `轻量直派「${title}」至 ${roleId}`, roleId, {
     quick: true, roleId, ...(skipQa ? { skipQa } : {}), ...(tier ? { tier } : {}),
+    ...taskRecord(title, goal, note, undefined, verify),
     ...(reuseFrom ? { reuseFrom } : {}), ...(held ? { held } : {}), ...(dependsOn ? { dependsOn } : {}),
   });
   const payload = { ...meta, dir };
@@ -146,10 +177,11 @@ export function releaseTickets(h: BoardHelpers, ticketId?: string, actor = "coor
   return { released };
 }
 
-export function startTicket(h: BoardHelpers, ticketId: string, actor = "worker"): TicketMeta & { column: "in-progress"; dir: string } {
+export function startTicket(h: BoardHelpers, ticketId: string, actor = "worker", mode?: "participants"): TicketMeta & { column: "in-progress"; dir: string } {
   const id = assertTicketId(ticketId), found = h.mustFind(id);
   if (found.column === "in-progress") {
     const meta = h.readMeta(found.dir, id);
+    if (mode && meta.executionMode !== mode) throw new Error("不能接管施工中的调度工单");
     if (!meta.workerSessionId && !meta.slotId) {
       h.emit("ticket.started", {
         ticketId: id,
@@ -176,7 +208,15 @@ export function startTicket(h: BoardHelpers, ticketId: string, actor = "worker")
       throw new Error(`工单 ${id} 前置依赖尚未完成（${unmet.join(", ")}），无法开始施工`);
     }
   }
-  if (preMeta.held) { delete preMeta.held; writeMetaAtomic(join(found.dir, "meta.json"), preMeta); }
+  if (mode && (preMeta.workerSessionId || preMeta.slotId || preMeta.skipQa || preMeta.tier === "errand_no_qa" ||
+    preMeta.autoReworkOnFail || preMeta.autoContinueOnPass || h.isRoleSkipQa?.(preMeta.roleId))) {
+    throw new Error("不能接管已派发、自动流转或免验收的工单");
+  }
+  if (preMeta.held || mode) {
+    delete preMeta.held;
+    if (mode) preMeta.executionMode = mode;
+    writeMetaAtomic(join(found.dir, "meta.json"), preMeta);
+  }
   const dir = h.move(id, found.dir, "in-progress"), meta = h.readMeta(dir, id);
   h.log("start", id, actor, `开始施工 ${id}`, meta.roleId);
   h.emit("ticket.started", {
@@ -190,94 +230,6 @@ export function startTicket(h: BoardHelpers, ticketId: string, actor = "worker")
     dir,
   });
   return { ...meta, column: "in-progress", dir };
-}
-
-export function submitTicket(
-  h: BoardHelpers,
-  ticketId: string,
-  usageGuide: string,
-  actor = "worker",
-): TicketMeta & { column: "in-review" | "done"; dir: string; usageGuidePath: string } {
-  const id = assertTicketId(ticketId);
-  if (typeof usageGuide !== "string" || !usageGuide.trim()) throw new Error("wb_submit 需要非空的 usageGuide");
-  const found = h.mustFind(id);
-  if (found.column === "done") throw new Error(`工单 ${id} 已完成，无法重复交卷`);
-  const beforeMeta = h.readMeta(found.dir, id);
-  const fastSettle = Boolean(
-    beforeMeta.skipQa === true ||
-    beforeMeta.tier === "errand_no_qa" ||
-    (beforeMeta.roleId && h.isRoleSkipQa?.(beforeMeta.roleId)),
-  );
-  writeFileSync(join(found.dir, "usage-guide.md"), usageGuide, "utf8");
-  if (fastSettle) {
-    const dir = h.move(id, found.dir, "done"), meta = h.readMeta(dir, id);
-    const usageGuidePath = h.rel(join(dir, "usage-guide.md"));
-    const conclusion = usageGuide.slice(0, 1500);
-    h.log("complete", id, actor, `外勤免审结单 ${id}：${usageGuide.trim().slice(0, 120)}`, meta.roleId, {
-      ticketId: id, roleId: meta.roleId, skipQa: true, conclusion,
-    });
-    const completed = { ...meta, column: "done" as const, dir, usageGuidePath, skipQa: true, conclusion };
-    h.emit("ticket.completed", { ...completed });
-    return completed;
-  }
-  const dir = found.column === "in-review" ? found.dir : h.move(id, found.dir, "in-review"), meta = h.readMeta(dir, id);
-  h.log("submit", id, actor, `提交工单 ${id} 进入黑盒待验`, meta.roleId);
-  const submitted = { ...meta, column: "in-review" as const, dir, usageGuidePath: h.rel(join(dir, "usage-guide.md")) };
-  h.emit("ticket.submitted", { ...submitted });
-  return submitted;
-}
-
-export function reworkTicket(h: BoardHelpers, ticketId: string, reason: string, actor = "coordinator"): TicketMeta & { column: "in-progress"; dir: string; reason: string } {
-  const id = assertTicketId(ticketId);
-  if (typeof reason !== "string" || !reason.trim()) throw new Error("rework 需要非空的返工原因 reason");
-  const found = h.mustFind(id);
-  const dir = found.column === "in-progress" ? found.dir : h.move(id, found.dir, "in-progress");
-  const file = join(dir, "ticket.md");
-  const existing = existsSync(file) ? readFileSync(file, "utf8") : "";
-  const marker = "## 返工记录";
-  const lead = existing.length > 0 && !existing.endsWith("\n") ? "\n" : "";
-  const entry = `- [${new Date().toISOString()}] ${reason}\n`;
-  appendFileSync(file, existing.includes(marker) ? `${lead}${entry}` : `${lead}\n${marker}\n\n${entry}`, "utf8");
-  const meta = h.readMeta(dir, id);
-  meta.reworkCount = (meta.reworkCount ?? 0) + 1;
-  writeMetaAtomic(join(dir, "meta.json"), meta);
-  h.log("rework", id, actor, `退回返工 ${id}（第 ${meta.reworkCount} 次）：${reason.trim()}`, meta.roleId);
-  const reworked = { ...meta, column: "in-progress" as const, dir, reason: reason.trim() };
-  h.emit("ticket.reworked", { ...reworked });
-  return reworked;
-}
-
-export async function interveneTicket(h: BoardHelpers, ticketId: string, text: string, prefix?: string): Promise<InterveneResult> {
-  const id = assertTicketId(ticketId);
-  if (typeof text !== "string" || !text.trim()) throw new Error("intervene 需要非空的干预内容 text");
-  const found = h.mustFind(id);
-  const at = new Date().toISOString();
-  const tag = sanitizePrefix(prefix);
-  const line = `[${tag} | ${at}] ${text}`;
-  const file = join(found.dir, "ticket.md");
-  const existing = existsSync(file) ? readFileSync(file, "utf8") : "";
-  appendFileSync(file, `${existing.length > 0 && !existing.endsWith("\n") ? "\n" : ""}${line}\n`, "utf8");
-  const meta = h.readMeta(found.dir, id);
-  h.log("intervene", id, "human", line, meta.roleId, { prefix: tag, text });
-  const pending: Array<Promise<InterveneDelivery>> = [];
-  h.emit("ticket.intervene", {
-    event: "ticket.intervene", ticketId: id, nodeId: meta.nodeId, roleId: meta.roleId,
-    prefix: tag, text, at, line, ticketPath: meta.ticketPath,
-    ack: (receipt: InterveneDelivery | Promise<InterveneDelivery>) => { pending.push(Promise.resolve(receipt)); },
-  });
-  if (pending.length === 0) {
-    return { ticketId: id, at, line, ticketPath: meta.ticketPath, delivered: false, reason: "已写入工单文件，当前无运行中执行代理可实时推送" };
-  }
-  const settled = await Promise.all(
-    pending.map((p) => p.catch((err) => ({ delivered: false, reason: err instanceof Error ? err.message : String(err) } as InterveneDelivery))),
-  );
-  const delivered = settled.find((item) => item.delivered);
-  if (delivered) return { ticketId: id, at, line, ticketPath: meta.ticketPath, delivered: true, ...(delivered.sessionId ? { sessionId: delivered.sessionId } : {}) };
-  const first = settled[0];
-  const reason = first?.reason === "no-active-worker" || !first?.reason
-    ? "已写入工单文件，当前无运行中执行代理可实时推送"
-    : `已写入工单文件，实时推送未送达（${first.reason}）`;
-  return { ticketId: id, at, line, ticketPath: meta.ticketPath, delivered: false, ...(first?.sessionId ? { sessionId: first.sessionId } : {}), reason };
 }
 
 export function buildBoardSnapshot(h: BoardHelpers): TicketSnapshot {
@@ -300,12 +252,21 @@ export function buildBoardSnapshot(h: BoardHelpers): TicketSnapshot {
         const batchProgress = summarizeBatchProgress(meta.batches);
         return {
           ticketId: name, nodeId: meta.nodeId, title: meta.title, roleId: meta.roleId,
+          ...(meta.executionMode ? { executionMode: meta.executionMode } : {}),
           createdAt: meta.createdAt, ticketPath: h.rel(join(itemDir, "ticket.md")),
           ...(meta.held ? { held: true } : {}), ...(meta.urgent ? { urgent: true } : {}),
           ...(meta.skipQa ? { skipQa: true } : {}), ...(meta.tier ? { tier: meta.tier } : {}),
           ...(deps?.length ? { dependsOn: deps } : {}), ...(unmet?.length ? { unmetDeps: unmet } : {}),
           ...(meta.workerSessionId ? { workerSessionId: meta.workerSessionId } : {}),
           ...(meta.slotId ? { slotId: meta.slotId } : {}), ...(meta.reworkCount ? { reworkCount: meta.reworkCount } : {}),
+          ...(meta.autoReworkOnFail ? { autoReworkOnFail: true } : {}),
+          ...(meta.maxReworkRounds ? { maxReworkRounds: meta.maxReworkRounds } : {}),
+          ...(meta.autoContinueOnPass ? { autoContinueOnPass: true } : {}),
+          ...(meta.requireHumanDecision ? { requireHumanDecision: true } : {}),
+          ...(meta.deliveryVersion ? { deliveryVersion: meta.deliveryVersion } : {}),
+          ...(meta.deliveredBy ? { deliveredBy: meta.deliveredBy } : {}),
+          ...(meta.lastVerification ? { lastVerification: meta.lastVerification } : {}),
+          ...(meta.humanDecision ? { humanDecision: meta.humanDecision } : {}),
           ...(existsSync(join(itemDir, "review.md")) ? { hasReview: true } : {}),
           ...(batchProgress ? { batchProgress } : {}),
         };

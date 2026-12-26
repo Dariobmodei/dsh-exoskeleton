@@ -5,8 +5,9 @@
  * Persists idempotent cursor & derived compiled view inside `cache/views/` only.
  * Pure Node ESM, zero external dependencies, strictly <= 340 LOC.
  */
-import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, statSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readSync, statSync } from "node:fs";
 import { join } from "node:path";
+import { readJsonSafe as readJsonSafeRaw } from "../core/shared-fs.mjs";
 import { atomicWriteJson, sha256 } from "./fs-utils.mjs";
 
 const TAPE_FILE_RE = /^events-\d{4}-\d{2}\.jsonl$/;
@@ -33,11 +34,8 @@ function viewsPaths(exoHome) {
 }
 
 function readJsonSafe(filePath, fallback) {
-  if (!existsSync(filePath)) return fallback;
-  try {
-    const parsed = JSON.parse(readFileSync(filePath, "utf8"));
-    return parsed && typeof parsed === "object" ? parsed : fallback;
-  } catch { return fallback; }
+  const parsed = readJsonSafeRaw(filePath, null);
+  return parsed && typeof parsed === "object" ? parsed : fallback;
 }
 
 function listTapeFiles(tapeDir) {

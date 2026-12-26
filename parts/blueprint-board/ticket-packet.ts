@@ -8,10 +8,69 @@ import type { TicketBatch, TicketBatchProgress } from "./ticket-batches.ts";
 export interface PreviewRef { versionId: string; filePath: string; label?: string; approved?: boolean; }
 export interface CompilePacketInput { node: BlueprintNode; roleId: string; title?: string; task?: string; principles?: string[]; previewRef?: string | PreviewRef; extraNote?: string; }
 export type TicketTier = "standard" | "errand_no_qa";
-export interface DispatchInput { nodeId: string; roleId?: string; title?: string; task?: string; extraNote?: string; actor?: string; previewRef?: string | PreviewRef; reuseFrom?: string; hold?: boolean; urgent?: boolean; dependsOn?: string[]; skipQa?: boolean; tier?: TicketTier; }
-export interface QuickDispatchInput { title: string; goal: string; roleId?: string; verifyHint?: string; extraNote?: string; actor?: string; reuseFrom?: string; hold?: boolean; urgent?: boolean; dependsOn?: string[]; skipQa?: boolean; tier?: TicketTier; }
+export interface VerificationRecord {
+  id: string;
+  testedVersion: string;
+  verdict: "pass" | "fail" | "blocked" | "unverified";
+  actor: string;
+  environment?: string;
+  coveredScope?: string[];
+  uncoveredScope?: string[];
+  operations?: string[];
+  evidenceImages?: string[];
+  reviewPath?: string;
+  reportSummary: string;
+  staleForCurrentVersion?: boolean;
+  at: string;
+}
+export interface HumanTicketDecision {
+  answer: string;
+  actor: string;
+  at: string;
+  artifactVersion?: string;
+  questionId?: string;
+}
+export interface DispatchInput {
+  nodeId: string;
+  executionMode?: "participants";
+  roleId?: string;
+  title?: string;
+  task?: string;
+  extraNote?: string;
+  actor?: string;
+  previewRef?: string | PreviewRef;
+  reuseFrom?: string;
+  hold?: boolean;
+  urgent?: boolean;
+  dependsOn?: string[];
+  skipQa?: boolean;
+  tier?: TicketTier;
+  autoReworkOnFail?: boolean;
+  maxReworkRounds?: number;
+  autoContinueOnPass?: boolean;
+  requireHumanDecision?: boolean;
+}
+export interface QuickDispatchInput {
+  title: string;
+  goal: string;
+  roleId?: string;
+  verifyHint?: string;
+  extraNote?: string;
+  actor?: string;
+  reuseFrom?: string;
+  hold?: boolean;
+  urgent?: boolean;
+  dependsOn?: string[];
+  skipQa?: boolean;
+  tier?: TicketTier;
+  autoReworkOnFail?: boolean;
+  maxReworkRounds?: number;
+  autoContinueOnPass?: boolean;
+  requireHumanDecision?: boolean;
+}
 export interface TicketMeta {
   ticketId: string;
+  executionMode?: "participants";
   nodeId: string;
   title: string;
   roleId: string;
@@ -27,6 +86,20 @@ export interface TicketMeta {
   urgent?: boolean;
   dependsOn?: string[];
   reworkCount?: number;
+  autoReworkOnFail?: boolean;
+  maxReworkRounds?: number;
+  autoContinueOnPass?: boolean;
+  requireHumanDecision?: boolean;
+  deliveryVersion?: string;
+  deliveryCount?: number;
+  deliveredBy?: string;
+  deliveredAt?: string;
+  deliverables?: string[];
+  deliveryState?: "delivered" | "accepted_awaiting_artifact";
+  missingDeliverables?: string[];
+  lastVerification?: VerificationRecord;
+  verifications?: VerificationRecord[];
+  humanDecision?: HumanTicketDecision;
   workDir?: string;
   branch?: string;
   slotId?: string;
@@ -36,6 +109,7 @@ export interface TicketMeta {
 }
 export interface TicketCard {
   ticketId: string;
+  executionMode?: "participants";
   nodeId: string;
   title: string;
   roleId: string;
@@ -50,6 +124,14 @@ export interface TicketCard {
   workerSessionId?: string;
   slotId?: string;
   reworkCount?: number;
+  autoReworkOnFail?: boolean;
+  maxReworkRounds?: number;
+  autoContinueOnPass?: boolean;
+  requireHumanDecision?: boolean;
+  deliveryVersion?: string;
+  deliveredBy?: string;
+  lastVerification?: VerificationRecord;
+  humanDecision?: HumanTicketDecision;
   hasReview?: boolean;
   batchProgress?: TicketBatchProgress;
 }

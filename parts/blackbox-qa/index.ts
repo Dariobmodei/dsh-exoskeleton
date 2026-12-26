@@ -1,13 +1,10 @@
-import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { basename, isAbsolute, join, resolve } from "node:path";
+import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { basename, isAbsolute, join, relative, resolve } from "node:path";
 import {
   WORKBENCH_DIR_NAME,
   resolveTicketsRoot,
   type PartDefinition,
   type PartEnv,
-  type TicketFinalizeHook,
-  type TimelineEvent,
-  type TimelineReaderWriter,
 } from "../../core/contracts.ts";
 import {
   WB_REVIEW_PARAMETERS,
@@ -23,6 +20,16 @@ import {
   type BlackboxReviewInput,
   type Verdict,
 } from "./validator.ts";
+import {
+  cleanStringList,
+  recordAndEmitReview,
+  unlockDependentBacklogTickets,
+  writeMetaAtomicRaw,
+  type SubmitBlackboxReviewInput,
+  type SubmitBlackboxReviewResult,
+  type VerificationSlotRecord,
+} from "./review-helpers.ts";
+import { handleAutoReworkOrEscalate, runFinalizeHooks } from "./review-rework.ts";
 
 export {
   formatReviewMarkdown,
@@ -32,125 +39,11 @@ export {
   type BlackboxReviewInput,
   type Verdict,
 };
-
-export interface SubmitBlackboxReviewInput extends BlackboxReviewInput {
-  ticketsRoot: string;
-  timeline: TimelineReaderWriter;
-  emit: (event: string, payload: unknown) => void;
-  ticketId: string;
-  lesson?: string;
-  actor?: string;
-  workspaceDir?: string;
-  finalizeHooks?: TicketFinalizeHook[];
-}
-
-export interface SubmitBlackboxReviewResult {
-  ticketId: string;
-  verdict: Verdict;
-  missingBlocks: string[];
-  report: string;
-  reviewMarkdown: string;
-  reviewPath: string;
-  moved: boolean;
-  merged: boolean;
-  conflict?: boolean;
-  mergeDetail?: string;
-  blueprintCheck?: string;
-  evidenceImages?: string[];
-  ticketDir: string;
-  ticketEvent: TimelineEvent;
-  lessonEvent?: TimelineEvent;
-}
-
-interface OutcomeInput {
-  input: SubmitBlackboxReviewInput;
-  ticketId: string;
-  actor: string;
-  verdict: Verdict;
-  requestedVerdict?: Verdict;
-  missingBlocks: string[];
-  report: string;
-  reviewMarkdown: string;
-  reviewPath: string;
-  ticketDir: string;
-  moved: boolean;
-  merged: boolean;
-  conflict?: boolean;
-  mergeDetail?: string;
-  blueprintCheck?: string;
-  evidenceImages?: string[];
-}
-
-function recordAndEmitReview(p: OutcomeInput): SubmitBlackboxReviewResult {
-  const { input, ticketId, actor, verdict, requestedVerdict, missingBlocks, report, reviewMarkdown, reviewPath, ticketDir, moved, merged, conflict, mergeDetail, blueprintCheck, evidenceImages } = p;
-  const hasEvidence = Array.isArray(evidenceImages) && evidenceImages.length > 0;
-  const summary = conflict !== undefined && verdict === "blocked" && requestedVerdict === "pass"
-    ? `QA pass blocked on merge: ${ticketId} kept in in-review`
-    : `QA ${verdict}: ${ticketId}${moved ? " moved to done" : " kept in in-review"}`;
-  const ticketEvent = input.timeline.append({
-    kind: "ticket",
-    topic: ticketId,
-    actor,
-    summary,
-    data: {
-      ticketId,
-      verdict,
-      ...(requestedVerdict && requestedVerdict !== verdict ? { requestedVerdict } : {}),
-      missingBlocks,
-      moved,
-      merged,
-      ...(conflict !== undefined ? { conflict } : {}),
-      ...(mergeDetail ? { mergeDetail } : {}),
-      reviewPath,
-      ...(blueprintCheck ? { blueprintCheck } : {}),
-      ...(hasEvidence ? { evidenceImages } : {}),
-    },
-  });
-  const lesson = input.lesson?.trim();
-  const lessonEvent = lesson
-    ? input.timeline.append({
-        kind: "lesson",
-        topic: ticketId,
-        actor,
-        summary: lesson,
-        data: { ticketId, verdict, ...(conflict ? { conflict: true } : {}), source: "blackbox-qa" },
-      })
-    : undefined;
-  input.emit("qa.reviewed", {
-    ...ticketEvent,
-    ticketId,
-    verdict,
-    ...(requestedVerdict && requestedVerdict !== verdict ? { requestedVerdict } : {}),
-    missingBlocks,
-    report,
-    ...(blueprintCheck ? { blueprintCheck } : {}),
-    ...(hasEvidence ? { evidenceImages } : {}),
-    moved,
-    merged,
-    ...(conflict !== undefined ? { conflict } : {}),
-    ...(mergeDetail ? { mergeDetail } : {}),
-    reviewPath,
-    event: ticketEvent,
-    ...(lessonEvent ? { lessonEvent } : {}),
-  });
-  return {
-    ticketId,
-    verdict,
-    missingBlocks,
-    report,
-    reviewMarkdown,
-    reviewPath,
-    moved,
-    merged,
-    ...(conflict !== undefined ? { conflict } : {}),
-    ...(mergeDetail ? { mergeDetail } : {}),
-    ...(blueprintCheck ? { blueprintCheck } : {}),
-    ...(hasEvidence ? { evidenceImages } : {}),
-    ticketDir,
-    ticketEvent,
-    ...(lessonEvent ? { lessonEvent } : {}),
-  };
-}
+export type {
+  SubmitBlackboxReviewInput,
+  SubmitBlackboxReviewResult,
+  VerificationSlotRecord,
+};
 
 export async function submitBlackboxReview(
   input: SubmitBlackboxReviewInput,
@@ -191,15 +84,50 @@ export async function submitBlackboxReview(
     : ticketsParent;
   const workspaceDir = input.workspaceDir ? resolve(input.workspaceDir) : inferredWorkspace;
   const meta = readTicketMeta(sourceDir);
+  const actor = typeof input.actor === "string" && input.actor.trim() ? input.actor.trim() : "qa";
+  const deliveredBy = typeof meta?.deliveredBy === "string" ? meta.deliveredBy.trim() : "";
+  const currentDeliveryVersion = typeof meta?.deliveryVersion === "string" && meta.deliveryVersion.trim()
+    ? meta.deliveryVersion.trim()
+    : "v1";
+  const requestedTestedVersion = typeof input.testedVersion === "string" && input.testedVersion.trim()
+    ? input.testedVersion.trim()
+    : currentDeliveryVersion;
+
+  // Hard separation of duties: developer cannot self-sign their own delivery as "pass"
+  if (review.verdict === "pass" && deliveredBy && deliveredBy.toLowerCase() === actor.toLowerCase()) {
+    throw new Error(
+      `开发交付者 "${deliveredBy}" 不能为自己提交的版本（${currentDeliveryVersion}）自签验收通过，请由独立验收者从用户入口实操核验。`,
+    );
+  }
+  // Version binding: old-version pass cannot silently verify a newer delivery
+  if (review.verdict === "pass" && meta?.deliveryVersion && requestedTestedVersion !== currentDeliveryVersion) {
+    throw new Error(
+      `验收针对的版本 "${requestedTestedVersion}" 与当前交付版本 "${currentDeliveryVersion}" 不一致，旧版验收凭据不能直接放行新版。`,
+    );
+  }
+
   requireBlueprintCheckWhenCommitted(workspaceDir, meta, review.verdict, blueprintCheck);
 
-  const actor = typeof input.actor === "string" && input.actor.trim() ? input.actor.trim() : "qa";
   const markdown = formatReviewMarkdown(review);
   const sourceReviewPath = join(sourceDir, "review.md");
   const prevReview = existsSync(sourceReviewPath) ? readFileSync(sourceReviewPath, "utf8") : undefined;
   writeFileSync(sourceReviewPath, markdown, "utf8");
 
+  const nowIso = new Date().toISOString();
+  const environment = typeof input.environment === "string" && input.environment.trim() ? input.environment.trim() : undefined;
+  const coveredScope = cleanStringList(input.coveredScope);
+  const uncoveredScope = cleanStringList(input.uncoveredScope) ?? (review.missingBlocks.length > 0 ? [...review.missingBlocks] : undefined);
+  const operations = cleanStringList(input.operations);
+
   let ticketDir = sourceDir;
+  let autoReworkHandled = false;
+  let autoReworked = false;
+  let reworkCount = typeof meta?.reworkCount === "number" ? meta.reworkCount : 0;
+  let remainingReworkRounds: number | undefined;
+  let escalatedToHuman = false;
+  let stalledNoNewEvidence: boolean | undefined;
+  let escalationQuestionId: string | undefined;
+
   if (shouldMove) {
     mkdirSync(doneRoot, { recursive: true });
     // Move to done/ BEFORE finalizeHooks so worktree.merged unlocks dependsOn tickets atomically.
@@ -207,52 +135,78 @@ export async function submitBlackboxReview(
     ticketDir = doneDir;
   }
 
+  const verificationRecord: VerificationSlotRecord = {
+    id: `V-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+    testedVersion: requestedTestedVersion,
+    verdict: review.verdict,
+    actor,
+    ...(environment ? { environment } : {}),
+    ...(coveredScope ? { coveredScope } : {}),
+    ...(uncoveredScope ? { uncoveredScope } : {}),
+    ...(operations ? { operations } : {}),
+    ...(evidenceImages.length > 0 ? { evidenceImages } : {}),
+    reviewPath: relative(workspaceDir, join(ticketDir, "review.md")).replaceAll("\\", "/"),
+    reportSummary: review.report.trim().slice(0, 320),
+    staleForCurrentVersion: Boolean(meta?.deliveryVersion && requestedTestedVersion !== currentDeliveryVersion),
+    at: nowIso,
+  };
+
+  if (meta && existsSync(join(ticketDir, "meta.json"))) {
+    const prevList = Array.isArray(meta.verifications) ? (meta.verifications as VerificationSlotRecord[]) : [];
+    const updatedMeta: Record<string, unknown> = {
+      ...meta,
+      lastVerification: verificationRecord,
+      verifications: [...prevList, verificationRecord].slice(-20),
+    };
+    writeMetaAtomicRaw(join(ticketDir, "meta.json"), updatedMeta);
+  }
+
   let merged = false;
   let mergeDetail: string | undefined;
+  if (shouldMove) {
+    const hookOutcome = await runFinalizeHooks({
+      input, ticketId, actor, workspaceDir, sourceDir, doneDir, ticketDir, sourceReviewPath,
+      prevReview, meta, review, blueprintCheck, evidenceImages, requestedTestedVersion, verificationRecord,
+    });
+    if (hookOutcome.blockedResult) return hookOutcome.blockedResult;
+    merged = hookOutcome.merged;
+    mergeDetail = hookOutcome.mergeDetail;
+  }
 
-  if (shouldMove && Array.isArray(input.finalizeHooks) && input.finalizeHooks.length > 0) {
-    try {
-      for (const hook of input.finalizeHooks) {
-        const hookRes = await hook({ ticketId, workspaceDir, ticketDir, meta });
-        if (!hookRes) continue;
-        if (!hookRes.ok) {
-          renameWithRetry(doneDir, sourceDir);
-          const conflictNote = `\n\n## 结单合入阻断说明\n\n${hookRes.detail || "主仓合入失败，工单暂留待验区。"}`;
-          const blockedReport = `${review.report}${conflictNote}`;
-          const blockedMarkdown = formatReviewMarkdown({
-            verdict: "blocked",
-            missingBlocks: review.missingBlocks,
-            report: blockedReport,
-          });
-          writeFileSync(sourceReviewPath, blockedMarkdown, "utf8");
-          return recordAndEmitReview({
-            input,
-            ticketId,
-            actor,
-            verdict: "blocked",
-            requestedVerdict: review.verdict,
-            missingBlocks: review.missingBlocks,
-            report: blockedReport,
-            reviewMarkdown: blockedMarkdown,
-            reviewPath: sourceReviewPath,
-            ticketDir: sourceDir,
-            moved: false,
-            merged: false,
-            conflict: Boolean(hookRes.conflict),
-            mergeDetail: hookRes.detail,
-            blueprintCheck: blueprintCheck || undefined,
-            evidenceImages: evidenceImages.length > 0 ? evidenceImages : undefined,
-          });
-        }
-        if (hookRes.merged) merged = true;
-        if (hookRes.detail) mergeDetail = hookRes.detail;
-      }
-    } catch (err) {
-      if (existsSync(doneDir) && !existsSync(sourceDir)) renameWithRetry(doneDir, sourceDir);
-      if (prevReview !== undefined) writeFileSync(sourceReviewPath, prevReview, "utf8");
-      else rmSync(sourceReviewPath, { force: true });
-      throw err;
+  let unlockedNextTickets: string[] = [];
+  const nextHints: string[] = [];
+
+  if (review.verdict === "fail" && meta?.autoReworkOnFail === true) {
+    const outcome = handleAutoReworkOrEscalate({
+      input, ticketsRoot, workspaceDir, sourceDir, ticketId, actor, nowIso,
+      meta, review, requestedTestedVersion, verificationRecord, reworkCount,
+    });
+    autoReworkHandled = true;
+    ticketDir = outcome.ticketDir;
+    autoReworked = outcome.autoReworked;
+    reworkCount = outcome.reworkCount;
+    remainingReworkRounds = outcome.remainingReworkRounds;
+    escalatedToHuman = outcome.escalatedToHuman;
+    stalledNoNewEvidence = outcome.stalledNoNewEvidence;
+    escalationQuestionId = outcome.escalationQuestionId;
+    nextHints.push(outcome.hint);
+  } else if (shouldMove) {
+    unlockedNextTickets = unlockDependentBacklogTickets(
+      ticketsRoot,
+      ticketId,
+      meta?.autoContinueOnPass === true,
+      input.timeline,
+      input.emit,
+      actor,
+    );
+    if (unlockedNextTickets.length > 0) {
+      nextHints.push(`独立验收已通过，并按授权自动解锁下一项：${unlockedNextTickets.join(", ")}。`);
     }
+    if (meta?.requireHumanDecision === true) {
+      nextHints.push(`客观功能验收已通过，但本事项仍标记需要人类本人作主观决定，不可由验收替代个人结论。`);
+    }
+  } else if (review.verdict === "unverified" || review.verdict === "blocked") {
+    nextHints.push("当前受限于环境或材料未能验证，已记为未通过放行，不代表功能通过或失败。");
   }
 
   return recordAndEmitReview({
@@ -270,6 +224,20 @@ export async function submitBlackboxReview(
     mergeDetail,
     blueprintCheck: blueprintCheck || undefined,
     evidenceImages: evidenceImages.length > 0 ? evidenceImages : undefined,
+    testedVersion: requestedTestedVersion,
+    verification: verificationRecord,
+    ...(autoReworkHandled
+      ? {
+          autoReworked,
+          reworkCount,
+          ...(remainingReworkRounds !== undefined ? { remainingReworkRounds } : {}),
+          escalatedToHuman,
+          ...(stalledNoNewEvidence !== undefined ? { stalledNoNewEvidence } : {}),
+          ...(escalationQuestionId ? { escalationQuestionId } : {}),
+        }
+      : {}),
+    ...(unlockedNextTickets.length > 0 ? { unlockedNextTickets } : {}),
+    ...(nextHints.length > 0 ? { nextHints } : {}),
   });
 }
 
@@ -298,6 +266,11 @@ export const blackboxQaPart: PartDefinition = {
       roles: ["qa"],
       parameters: WB_REVIEW_PARAMETERS,
       async execute(args, callCtx) {
+        const ctxActor = typeof callCtx.actor === "string" ? callCtx.actor.trim() : "";
+        const argActor = typeof args.actor === "string" ? args.actor.trim() : "";
+        const effectiveActor = (ctxActor && ctxActor !== "exo_organ" && ctxActor !== "mcp-http" && ctxActor !== "coordinator")
+          ? ctxActor
+          : (argActor || ctxActor || "qa");
         return submitBlackboxReview({
           ticketsRoot,
           workspaceDir: callCtx.workspaceDir,
@@ -308,10 +281,15 @@ export const blackboxQaPart: PartDefinition = {
           verdict: args.verdict as Verdict,
           missingBlocks: args.missingBlocks as string[] | undefined,
           report: args.report as string,
+          testedVersion: typeof args.testedVersion === "string" ? args.testedVersion : undefined,
+          environment: typeof args.environment === "string" ? args.environment : undefined,
+          coveredScope: Array.isArray(args.coveredScope) ? (args.coveredScope as string[]) : undefined,
+          uncoveredScope: Array.isArray(args.uncoveredScope) ? (args.uncoveredScope as string[]) : undefined,
+          operations: Array.isArray(args.operations) ? (args.operations as string[]) : undefined,
           blueprintCheck: args.blueprintCheck as string | undefined,
           evidenceImages: args.evidenceImages as string[] | undefined,
           lesson: args.lesson as string | undefined,
-          actor: callCtx.actor,
+          actor: effectiveActor,
         });
       },
     });

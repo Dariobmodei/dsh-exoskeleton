@@ -23,6 +23,7 @@ const appVersion = versionArg ? versionArg.slice("--exo-version=".length) : "0.7
 const minimizeWindow = () => ipcRenderer.invoke("exo:window:minimize");
 const toggleMaximizeWindow = () => ipcRenderer.invoke("exo:window:toggle-maximize");
 const closeToTray = () => ipcRenderer.invoke("exo:window:close-to-tray");
+const quitApp = () => ipcRenderer.invoke("exo:window:quit");
 const openMainWindow = () => ipcRenderer.invoke("exo:window:open-main");
 
 contextBridge.exposeInMainWorld("__EXO_DESKTOP__", Object.freeze({
@@ -38,7 +39,8 @@ contextBridge.exposeInMainWorld("__EXO_DESKTOP__", Object.freeze({
   hideToEdge: closeToTray,
   closeToSide: closeToTray,
   hideWindow: closeToTray,
-  closeWindow: closeToTray,
+  closeWindow: quitApp,
+  quitApp,
   openMainWindow,
 
   togglePeekWindow: () => ipcRenderer.invoke("exo:peek:toggle"),

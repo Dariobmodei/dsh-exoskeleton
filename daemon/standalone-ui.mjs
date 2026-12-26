@@ -1,13 +1,50 @@
 /**
- * Standalone Human Cockpit v1 HTML for Exoskeleton Core Daemon (`GET /`).
+ * Next-Gen Standalone & Embedded Host UI for Exoskeleton Core Daemon (`daemon/standalone-ui.mjs`).
  *
- * Exports both `renderStandaloneHtml` (used by `daemon/server.mjs`) and
- * `renderStandaloneConsoleHtml` (alias). Zero external CDN, zero colored emoji,
- * 1.5px monochrome linear SVG icons, light/dark system theme sync, and on-demand
- * Classic Workbench fallback (`sidebarRight` / `sidebarRightTabs` DSH host shim).
+ * Single-source renderer for both standalone desktop/web console (`GET /`) and Antigravity
+ * side-pane (`?host=antigravity` / `GET /api/exoskeleton/ui/shell-html`).
+ * Zero external CDN, zero colored emoji/pictographs, Warm Paper + Deep Ink Night dual theme,
+ * single-row 44px topbar, exclusive sidebar global navigation, and on-demand Classic Workbench.
  */
-import { renderCockpitScript } from "./cockpit-script.mjs";
+import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { COCKPIT_CLIENT_FILES, renderCockpitScript } from "./cockpit-script.mjs";
 import { renderCockpitStyles } from "./cockpit-styles.mjs";
+
+const UI_SOURCE_DIR = dirname(fileURLToPath(import.meta.url));
+export const UI_SOURCE_FILES = Object.freeze([
+  "standalone-ui.mjs",
+  "cockpit-styles-tokens.mjs",
+  "cockpit-styles.mjs",
+  "cockpit-script.mjs",
+  "cockpit-script-views.mjs",
+  ...COCKPIT_CLIENT_FILES,
+]);
+
+let cachedUiBuildId = "";
+
+/**
+ * Compute a deterministic 8-char hex build fingerprint shared by the standalone web console
+ * and the Antigravity side-pane (`shells/antigravity/ui/app.html`).
+ */
+export function computeUiBuildId() {
+  if (cachedUiBuildId) return cachedUiBuildId;
+  const h = createHash("sha256");
+  for (const name of UI_SOURCE_FILES) {
+    h.update(name);
+    h.update("\0");
+    try {
+      h.update(readFileSync(join(UI_SOURCE_DIR, name)));
+    } catch {
+      h.update("missing");
+    }
+    h.update("\0");
+  }
+  cachedUiBuildId = h.digest("hex").slice(0, 8);
+  return cachedUiBuildId;
+}
 
 function escapeHtml(text) {
   return String(text ?? "")
@@ -27,11 +64,12 @@ function safeJsonForScript(value) {
 }
 
 /**
- * Render the standalone Exoskeleton Human Cockpit v1 console page.
- * @param {{ version?: string; apiPrefix?: string; workspaceDir?: string; port?: number; embeddedHost?: string; bridgeScriptHtml?: string; bridgeScriptCode?: string }} [meta]
+ * Render the Exoskeleton Hub & Artifact Workbench HTML page.
+ * @param {{ version?: string; buildId?: string; apiPrefix?: string; workspaceDir?: string; port?: number; embeddedHost?: string; bridgeScriptHtml?: string; bridgeScriptCode?: string }} [meta]
  */
 export function renderStandaloneHtml(meta = {}) {
   const version = String(meta.version || "0.7.0");
+  const buildId = typeof meta.buildId === "string" && meta.buildId.trim() ? meta.buildId.trim() : computeUiBuildId();
   const apiPrefix = String(meta.apiPrefix || "/api/workbench-v2").replace(/\/+$/, "");
   const workspaceDir = String(meta.workspaceDir || "");
   const port = Number.isInteger(meta.port) ? meta.port : 0;
@@ -44,6 +82,7 @@ export function renderStandaloneHtml(meta = {}) {
       : "");
   const bootConfig = {
     version,
+    buildId,
     apiPrefix,
     workspaceDir,
     port,
@@ -53,21 +92,34 @@ export function renderStandaloneHtml(meta = {}) {
     ? `  var saved = "";`
     : `  var saved = "";\n  try { saved = window.localStorage.getItem("exoskeleton.standalone.theme") || ""; } catch (e) {}`;
   const openStandaloneBtnHtml = isEmbedded
-    ? `\n        <button type="button" class="open-standalone-btn" id="openStandaloneBtn" title="在浏览器打开独立网页控制台">\n          <svg class="ic ic-xs" viewBox="0 0 24 24"><path d="M14 4h6v6M10 14 20 4M18 13v6a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/></svg>\n          <span>独立网页</span>\n        </button>`
+    ? `\n        <button type="button" class="open-standalone-btn" id="openStandaloneBtn" title="在独立窗口中打开">\n          <span aria-hidden="true">&#8599;</span><span class="open-standalone-text">宽屏</span>\n        </button>`
     : "";
+  const desktopWinControlsHtml = isEmbedded
+    ? ""
+    : `\n        <div class="desktop-win-controls" id="desktopWinControls" data-window-controls="1" aria-label="窗口控制">\n          <button type="button" class="icon-btn" id="winHideBtn" title="收起">\n            <svg class="ic ic-sm" viewBox="0 0 24 24"><path d="M9 18l6-6-6-6"/><path d="M19 5v14"/></svg>\n          </button>\n          <button type="button" class="icon-btn" id="winMinBtn" title="最小化">\n            <svg class="ic ic-sm" viewBox="0 0 24 24"><path d="M5 12h14"/></svg>\n          </button>\n          <button type="button" class="icon-btn" id="winMaxBtn" title="最大化">\n            <svg class="ic ic-sm" viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="14" rx="1.5"/></svg>\n          </button>\n          <button type="button" class="icon-btn win-close-btn" id="winCloseBtn" title="关闭" aria-label="关闭窗口">\n            <svg class="ic ic-sm" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg>\n          </button>\n        </div>`;
 
   return `<!doctype html>
 <html lang="zh-CN" data-theme="light"${isEmbedded ? ` data-embedded-host="${escapeHtml(embeddedHost)}"` : ""}>
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>桌面外骨骼 · 人机指挥台</title>
+<title>桌面外骨骼 · 本地协作工作台</title>
 <script>
 (function () {
   window.__DSH_WORKBENCH_V2_API__ = ${safeJsonForScript(apiPrefix)};
   window.__EXOSKELETON_STANDALONE__ = ${safeJsonForScript(bootConfig)};
   var qTheme = "";
-  try { qTheme = new URLSearchParams(window.location.search || "").get("theme") || ""; } catch (e) {}
+  var qHost = "";
+  try {
+    var sp = new URLSearchParams(window.location.search || "");
+    qTheme = (sp.get("theme") || "").trim().toLowerCase();
+    qHost = (sp.get("host") || "").trim().toLowerCase();
+  } catch (e) {}
+  var effectiveEmbedded = ${safeJsonForScript(embeddedHost)} || (qHost && qHost !== "standalone" && qHost !== "browser" && qHost !== "web" ? qHost : "");
+  if (effectiveEmbedded) {
+    document.documentElement.setAttribute("data-embedded-host", effectiveEmbedded);
+    window.__EXOSKELETON_STANDALONE__.embeddedHost = effectiveEmbedded;
+  }
 ${savedThemeInit}
   var prefersDark = false;
   try { prefersDark = !!(window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches); } catch (e) {}
@@ -75,7 +127,7 @@ ${savedThemeInit}
     ? qTheme
     : ((saved === "dark" || saved === "light") ? saved : (prefersDark ? "dark" : "light"));
   document.documentElement.setAttribute("data-theme", theme);
-  if (${isEmbedded ? "false" : "Boolean(window.__EXO_DESKTOP__)"}) {
+  if (!effectiveEmbedded && Boolean(window.__EXO_DESKTOP__)) {
     document.documentElement.classList.add("is-desktop-app");
   }
 })();
@@ -83,602 +135,636 @@ ${savedThemeInit}
 ${bridgeScriptTag ? `${bridgeScriptTag}\n` : ""}<style>${renderCockpitStyles()}</style>
 </head>
 <body>
-<div class="cockpit-shell" data-exoskeleton-standalone="true" data-cockpit-version="v1">
-  <div class="drawer-scrim" id="drawerScrim"></div>
+<div class="cockpit-shell" data-exoskeleton-standalone="true" data-cockpit-version="v2" data-ui-build-id="${escapeHtml(buildId)}">
 
-  <!-- 1. Left narrow sidebar (240px, collapsible) -->
-  <aside class="sidebar${isEmbedded ? " collapsed" : ""}" id="sidebar" aria-label="导航与记忆侧栏">
-    <div class="sidebar-top">
-      <div class="sidebar-brand-row">
-        <button type="button" class="btn-new-topic" id="btnNewTopic">
-          <svg class="ic ic-sm" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>
-          <span>新话题</span>
-        </button>
-        <button type="button" class="icon-btn" id="collapseSidebarBtn" title="收起侧栏">
-          <svg class="ic ic-sm" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16"/></svg>
-        </button>
+  <!-- 1. Strict Single-Row 44px Topbar (Zero Wrap Across 1440 / 1280 / 820 / 420) -->
+  <header class="topbar" id="topbar">
+    <div class="topbar-left">
+      <button type="button" class="icon-btn" id="sidebarToggleBtn" title="展开或收起左侧导航">
+        <svg class="ic ic-sm" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16"/></svg>
+      </button>
+      <button type="button" class="brand-chip" id="brandHomeBtn" title="回到全部项目">
+        <span class="brand-glyph" aria-hidden="true">
+          <svg class="ic ic-xs" viewBox="0 0 24 24"><path d="M8 5 4 9v6l4 4M16 5l4 4v6l-4 4M10 12h4"/></svg>
+        </span>
+        <span class="brand-title">外骨骼</span>
+      </button>
+      <div class="ws-switcher-wrap" id="wsPickerWrap" title="切换当前项目">
+        <select class="ws-select" id="workspaceSelect" aria-label="切换当前项目">
+          <option value="">加载项目中…</option>
+        </select>
+        <span class="ws-global-badge hidden" id="wsGlobalBadge" title="待确认事项总数">0</span>
       </div>
-      <label class="search-box">
-        <svg class="ic ic-sm" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
-        <input type="text" id="sideSearch" placeholder="搜聊过的事与记忆" autocomplete="off" />
-      </label>
     </div>
 
-    <div class="sidebar-scroll" id="sidebarScroll">
-      <!-- Live search results -->
-      <section class="nav-group hidden" id="searchResultGroup">
-        <div class="nav-head"><span>搜索结果</span></div>
-        <div id="searchResultList" style="display:flex;flex-direction:column;gap:6px"></div>
-      </section>
-
-      <!-- Pending approvals / inbox (auto-collapsed when 0) -->
-      <section class="nav-group hidden" id="pendingGroup">
-        <div class="nav-head">
-          <span>待你拍板 / 暂存</span>
-          <span class="nav-badge" id="pendingCount">0</span>
-        </div>
-        <div id="pendingList" style="display:flex;flex-direction:column;gap:6px"></div>
-      </section>
-
-      <!-- External cortex memory shortcuts -->
-      <section class="nav-group" id="memoryGroup">
-        <div class="nav-head">
-          <span>我记住的事</span>
-          <span class="nav-count-sub" id="sideMemCount">0 条</span>
-        </div>
-        <button type="button" class="nav-item" data-open-cabinet="habit">
-          <span class="nav-item-left">
-            <svg class="ic ic-xs" viewBox="0 0 24 24"><path d="M6 4h12v16l-6-4-6 4V4z"/></svg>
-            <span class="nav-item-title">个人习惯与偏好</span>
-          </span>
-          <span class="nav-item-meta" id="sideHabitMeta">0 条</span>
+    <div class="topbar-right">
+      <div class="host-capsules" id="hostCapsules" aria-label="AI 与设备在线状态">
+        <button type="button" class="host-status-btn" id="hostStatusDropdownBtn" aria-expanded="false" aria-controls="hostStatusPopover" title="查看本机 AI 与手机在线状态">
+          <span class="status-dot muted"></span>
+          <span class="host-status-text">同步中</span>
         </button>
-        <button type="button" class="nav-item" data-open-cabinet="work">
-          <span class="nav-item-left">
-            <svg class="ic ic-xs" viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h10"/></svg>
-            <span class="nav-item-title">工作与写作规范</span>
-          </span>
-          <span class="nav-item-meta" id="sideWorkMeta">0 条</span>
-        </button>
-        <button type="button" class="nav-item" data-open-cabinet="all">
-          <span class="nav-item-left">
-            <svg class="ic ic-xs" viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="3"/><path d="M9 12h6"/></svg>
-            <span class="nav-item-title">当前项目认知</span>
-          </span>
-          <span class="nav-item-meta" id="sideProjMeta">已同步</span>
-        </button>
-      </section>
-
-      <!-- Past topics -->
-      <section class="nav-group" id="historyGroup">
-        <div class="nav-head"><span>以前聊过</span></div>
-        <div id="historyTopicList"></div>
-      </section>
-    </div>
-
-    <!-- Footer: plain-language members online + theme + settings -->
-    <div class="sidebar-footer">
-      <button type="button" class="members-btn" id="membersBtn" title="查看接入状态与连接设置">
-        <span class="status-dot muted" id="hostStatusDot"></span>
-        <span class="members-text" id="hostStatusText">正在检查连接状态…</span>
-      </button>
-      <button type="button" class="icon-btn" id="sidebarThemeBtn" title="切换亮色 / 暗色主题">
-        <svg class="ic ic-sm" id="sidebarThemeIcon" viewBox="0 0 24 24"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg>
-      </button>
-      <button type="button" class="icon-btn" id="settingsBtn" title="设置与进阶选项">
-        <svg class="ic ic-sm" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
-      </button>
-    </div>
-  </aside>
-
-  <!-- 2. Center main stage -->
-  <section class="center-pane" id="centerPane">
-    <header class="center-topbar">
-      <div class="topbar-left">
-        <button type="button" class="icon-btn" id="expandSidebarBtn" style="display:${isEmbedded ? "inline-flex" : "none"}" title="展开侧栏">
-          <svg class="ic ic-sm" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16"/></svg>
-        </button>
-        <span class="topic-title" id="topTopicTitle">桌面外骨骼</span>
-        <div class="ws-picker-wrap hidden" id="wsPickerWrap" title="切换当前查看的项目工作区">
-          <select class="ws-select" id="workspaceSelect" aria-label="切换项目工作区"></select>
-        </div>
       </div>
 
-      <div class="topbar-right">
-        <button type="button" class="safety-stop-btn" id="safetyStopBtn" title="紧急暂停所有自动执行，随时可一键恢复">
-          <svg class="ic ic-xs" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>
-          <span id="safetyStopLabel">急停</span>
-        </button>
+      <button type="button" class="cmdk-trigger" id="cmdkBtn" title="搜索项目、功能与记忆 (Ctrl+K / Cmd+K)">
+        <svg class="ic ic-xs" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+        <span class="cmdk-label">搜索</span>
+        <span class="kbd-cap">&#8984;K</span>
+      </button>
 
-        <div class="deck-anchor">
-          <button type="button" class="deck-trigger-btn" id="topDeckBtn" aria-expanded="false" aria-controls="deckPopover" title="需要时自动显示，也可以手动固定或收起">
-            <svg class="ic ic-xs" viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5" stroke-dasharray="2.5 2"/></svg>
-            <span>功能面板</span>
-            <span class="deck-count" id="deckBadge">0</span>
+      <button type="button" class="catalog-trigger-btn" id="openCatalogBtn" title="打开全部功能与扩展目录">
+        <svg class="ic ic-xs" viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>
+        <span class="catalog-trigger-label">全部功能</span>
+      </button>
+
+      <button type="button" class="icon-btn" id="themeToggleBtn" title="切换暖纸白 / 深墨夜主题">
+        <svg class="ic ic-sm" id="themeToggleIcon" viewBox="0 0 24 24"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg>
+      </button>
+
+      <button type="button" class="ui-update-pill hidden" id="uiUpdateBannerTop" title="界面已有新版，点击平滑刷新">界面已有新版 · 点击刷新</button>
+
+      <button type="button" class="safety-stop-btn" id="safetyStopBtn" title="紧急停止：暂停所有自动执行，保留当前进度">
+        <svg class="ic ic-xs" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>
+        <span id="safetyStopLabel">急停</span>
+      </button>${openStandaloneBtnHtml}${desktopWinControlsHtml}
+    </div>
+  </header>
+
+  <!-- Aggregated Online AI & Devices Status Popover -->
+  <div class="host-status-popover hidden" id="hostStatusPopover" role="dialog" aria-label="AI 与设备在线状态"></div>
+
+  <!-- 2. 420px Narrow / Embedded Sidecar Single Compact Tab Bar -->
+  <nav class="sentinel-tabs" id="sentinelTabs" aria-label="侧栏切换">
+    <button type="button" class="sentinel-tab is-active" data-sentinel-tab="home">
+      <span>当前</span>
+      <span class="sentinel-badge hidden" id="sentinelHomeBadge">0</span>
+    </button>
+    <button type="button" class="sentinel-tab" data-sentinel-tab="blueprint"><span>方案</span></button>
+    <button type="button" class="sentinel-tab" data-sentinel-tab="preview"><span>预览</span></button>
+    <button type="button" class="sentinel-tab" data-sentinel-tab="rooms"><span>群聊</span></button>
+    <button type="button" class="sentinel-tab" data-sentinel-tab="connect"><span>更多</span></button>
+  </nav>
+
+  <!-- 3. Three-Pane Workspace Body: Exclusive Sidebar + 1fr Main Stage + Right Panel -->
+  <div class="workspace-body" id="workspaceBody">
+    <div class="drawer-scrim" id="drawerScrim"></div>
+
+    <!-- Exclusive Left Global Navigation Rail -->
+    <aside class="sidebar${isEmbedded ? " collapsed" : ""}" id="sidebar" aria-label="全局导航">
+      <div class="sidebar-scroll">
+        <section class="nav-section" aria-label="全局入口">
+          <button type="button" class="nav-item is-active" data-view="home">
+            <span class="nav-item-left">
+              <svg class="ic ic-sm" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 10h18M9 10v10"/></svg>
+              <span class="nav-item-label">全部项目</span>
+            </span>
+            <span class="nav-count hidden" id="navHomeBadge">0</span>
           </button>
-          <div class="deck-popover" id="deckPopover" role="dialog" aria-label="功能面板"></div>
-        </div>${openStandaloneBtnHtml}
-
-        <button type="button" class="icon-btn" id="topMonitorBtn" title="实时状态监控">
-          <svg class="ic" viewBox="0 0 24 24"><path d="M3 12h4l3-7 4 14 3-7h4"/></svg>
-          <span class="mini-dot" id="topMonitorDot"></span>
-        </button>
-
-        <button type="button" class="icon-btn" id="topPreviewBtn" title="成品预览画板">
-          <svg class="ic" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M14 4v16"/></svg>
-          <span class="mini-count" id="previewBadge">0</span>
-        </button>${isEmbedded ? "" : `
-        <div class="desktop-win-controls" id="desktopWinControls" aria-label="窗口控制">
-          <button type="button" class="icon-btn win-ctrl-btn" id="winMinBtn" title="最小化">
-            <svg class="ic ic-sm" viewBox="0 0 24 24"><path d="M5 12h14"/></svg>
+          <button type="button" class="nav-item" data-view="rooms">
+            <span class="nav-item-left">
+              <svg class="ic ic-sm" viewBox="0 0 24 24"><path d="M21 12a8.5 8.5 0 0 1-8.5 8.5c-1.4 0-2.7-.3-3.9-.9L3 21l1.4-5.1A8.5 8.5 0 1 1 21 12Z"/><path d="M8 11h8M8 14.5h5"/></svg>
+              <span class="nav-item-label">群聊</span>
+            </span>
+            <span class="nav-count hidden" id="navRoomsBadge"></span>
           </button>
-          <button type="button" class="icon-btn win-ctrl-btn" id="winMaxBtn" title="最大化或还原">
-            <svg class="ic ic-sm" viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="14" rx="1.5"/></svg>
-          </button>
-          <button type="button" class="icon-btn win-ctrl-btn" id="winHideBtn" title="收起到屏幕侧边">
-            <svg class="ic ic-sm" viewBox="0 0 24 24"><path d="M9 18l6-6-6-6"/><path d="M19 5v14"/></svg>
-          </button>
-        </div>`}
-      </div>
-    </header>
-
-    <div class="stage-scroll" id="stageScroll">
-      <!-- State A: Daily command & review stream -->
-      <div class="cockpit-stream active" id="cockpitStream">
-        <div class="live-bar" id="liveBar">
-          <div class="live-bar-left">
-            <span class="status-dot pulse" id="liveDot"></span>
-            <span class="live-bar-title" id="liveTitle">正在协同处理任务</span>
-          </div>
-          <div class="live-bar-actions">
-            <button type="button" class="inline-action" id="liveOpenMonitorBtn">查看监控</button>
-          </div>
-        </div>
-
-        <div class="magnetic-deck" id="magneticDeck" aria-live="polite"></div>
-
-        <section class="pending-decisions-card hidden" id="pendingDecisionsCard" aria-live="polite"></section>
-
-        <section class="remote-host-card hidden" id="remoteHostCard" data-remote-dispatch="1" aria-label="给在线 AI 软件发指令">
-          <div class="remote-host-head">
-            <div class="remote-host-title">
-              <svg class="ic ic-sm" viewBox="0 0 24 24"><path d="M22 2 11 13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/></svg>
-              <span>给在线 AI 软件发指令</span>
-            </div>
-            <div style="display:inline-flex;align-items:center;gap:6px">
-              <span class="deliverable-status-pill" id="remoteHostPill">自动选择就绪</span>
-              <button type="button" class="mag-ctrl-btn" id="closeRemoteHostBtn" title="收起发指令卡片">收起</button>
-            </div>
-          </div>
-          <div class="remote-host-desc" id="remoteHostDesc">可选电脑上在线的 DSH、反重力或其他 AI 软件直接发指令，暂未直连时自动记入共享记录。</div>
-          <div class="remote-host-select-row">
-            <label class="remote-host-label" for="hostTargetSelect">发送给</label>
-            <select class="host-select" id="hostTargetSelect" aria-label="选择目标 AI 软件">
-              <option value="auto">自动选择（优先在线 AI 软件）</option>
-            </select>
-            <button type="button" class="btn-mini" id="refreshHostsBtn">刷新列表</button>
-          </div>
-          <div class="remote-host-input-row">
-            <input type="text" class="host-cmd-input" id="hostCmdInput" placeholder="输入要发给电脑在线 AI 的指令..." autocomplete="off" />
-            <button type="button" class="btn-primary" id="hostSendBtn">发送指令</button>
-          </div>
-          <div class="remote-host-replies hidden" id="remoteHostReplies" aria-live="polite"></div>
         </section>
 
-        <div id="streamMessages" style="display:flex;flex-direction:column;gap:16px"></div>
+        <section class="nav-section" id="sidebarSpacesSection" aria-label="项目">
+          <div class="nav-section-head">
+            <span>项目</span>
+            <button type="button" class="sidebar-add-btn" id="openCreateSpaceBtn" title="新建项目或话题空间">
+              <svg class="ic ic-xs" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>
+              <span class="create-space-label">新建</span>
+            </button>
+          </div>
+          <div class="spaces-rail-list" id="sidebarSpacesBox"></div>
+        </section>
+
+        <section class="nav-section" aria-label="已连接">
+          <div class="nav-section-head">
+            <span>已连接</span>
+            <span style="display:inline-flex;align-items:center;gap:2px">
+              <button type="button" class="icon-btn" id="openWebAiQuickBtn" style="width:22px;height:22px" title="连接本机浏览器里的网页版 AI">
+                <svg class="ic ic-xs" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"/></svg>
+              </button>
+              <button type="button" class="icon-btn" id="openPairQuickBtn" style="width:22px;height:22px" title="连接手机与远程中转">
+                <svg class="ic ic-xs" viewBox="0 0 24 24"><rect x="6" y="3" width="12" height="18" rx="2"/><path d="M10 17h4"/></svg>
+              </button>
+            </span>
+          </div>
+          <div id="sidebarSessionsBox"></div>
+        </section>
       </div>
 
-      <!-- State B: First-run 3-minute auto-discovery onboarding -->
-      <div class="onboarding-view" id="onboardingView">
-        <div class="onb-hero">
-          <div class="onb-mark" aria-hidden="true">
-            <svg class="ic ic-lg" viewBox="0 0 24 24"><path d="M4 15.5 9 9l4 5 3-4 4 5.5"/><circle cx="9" cy="9" r="1"/><circle cx="16" cy="10" r="1"/></svg>
-          </div>
-          <h1 class="onb-title">你好，桌面外骨骼已准备就绪</h1>
-          <p class="onb-sub" id="onbSub">我们顺手查看了这台电脑与局域网，不用填端口或配置，点一下就能连成同一套记忆与指挥面。</p>
-        </div>
-
-        <div class="discovery-card">
-          <div class="discovery-head">
-            <span class="discovery-title" id="discoveryTitle">正在自动发现本机常用入口</span>
-            <span class="pill-neutral" id="discoveryPill"><span>探测中</span></span>
-          </div>
-
-          <div class="discovery-list" id="discoveryList"></div>
-
-          <div class="deliverable-actions">
-            <button type="button" class="btn-primary" id="openMonitorOnbBtn">打开实时监控</button>
-            <button type="button" class="btn-secondary" id="skipOnboardingBtn">进入监控与记忆台</button>
-          </div>
-        </div>
-
-        <div>
-          <div class="nav-head" style="padding:0 2px 8px"><span>或者点下面任意一件事立刻开干</span></div>
-          <div class="starter-grid">
-            <button type="button" class="starter-card" data-starter-prompt="帮我把桌面最近一周的表格和 PDF 按项目分类整理，并写一页简明摘要">
-              <svg class="ic" style="color:var(--text-sub)" viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/></svg>
-              <div class="starter-card-title">整理桌面零散文档</div>
-              <div class="starter-card-desc">丢进来几份文件，自动按项目归档并生成可读摘要。</div>
-            </button>
-
-            <button type="button" class="starter-card" id="starterMobileCard" data-requires-mobile="1" data-starter-prompt="让手机在后台帮我查一下最近关注商品的实盘价格并汇总回来" disabled aria-disabled="true" title="手机连上同一 Wi-Fi 后自动亮起">
-              <svg class="ic" style="color:var(--text-sub)" viewBox="0 0 24 24"><rect x="6" y="3" width="12" height="18" rx="2"/><path d="M10 17h4"/></svg>
-              <div class="starter-card-title">让手机后台查软件比价</div>
-              <div class="starter-card-desc">电脑开口下令，手机安静查完把结构化结果回传。</div>
-              <div class="starter-card-status" id="starterMobileStatus">手机连上同一 Wi-Fi 后自动亮起</div>
-            </button>
-
-            <button type="button" class="starter-card" data-starter-prompt="记住我的长期工作习惯：汇报直说结论与下一步，修改文件前先留快照备份">
-              <svg class="ic" style="color:var(--text-sub)" viewBox="0 0 24 24"><path d="M6 4h12v16l-6-4-6 4V4z"/></svg>
-              <div class="starter-card-title">记住我的长期习惯</div>
-              <div class="starter-card-desc">说一遍排版与做事偏好，所有接入的工具一起记住。</div>
-            </button>
-          </div>
-        </div>
-      </div>
-    </div>
-
-    <!-- Bottom one-second drop & paste composer (hidden in embedded host side-pane) -->
-    <footer class="composer-outer${isEmbedded ? " hidden" : ""}" id="composerDock">
-      <div class="composer-box" id="composerBox">
-        <div class="composer-attachments" id="composerAttachments"></div>
-        <div class="composer-row">
-          <input type="file" id="hiddenFileInput" multiple style="display:none" />
-          <button type="button" class="icon-btn" id="attachFileBtn" title="添加文件或截图">
-            <svg class="ic" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>
+      <div class="sidebar-footer">
+        <div class="sidebar-footer-nav">
+          <button type="button" class="nav-item" data-view="local_apps">
+            <span class="nav-item-left">
+              <svg class="ic ic-sm" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/></svg>
+              <span class="nav-item-label">本机软件</span>
+            </span>
+            <span class="nav-count hidden" id="navAssetsCount">0</span>
           </button>
-          <input type="text" class="composer-input" id="desktopInput" placeholder="直接说你想办的事，或拖入图片、PDF、表格..." autocomplete="off" />
-          <button type="button" class="btn-send" id="sendBtn" title="发送">
-            <svg class="ic ic-sm" viewBox="0 0 24 24"><path d="M12 19V5M5 12l7-7 7 7"/></svg>
+          <button type="button" class="nav-item" id="settingsBtn" title="设置、费用边界与经典视图">
+            <span class="nav-item-left">
+              <svg class="ic ic-sm" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+              <span class="nav-item-label">设置</span>
+            </span>
           </button>
         </div>
-        <div class="composer-meta">
-          <span id="composerHostHint">当前为外骨骼监控与记忆台，连入 DSH 等 AI 软件后可直接在这里发指令</span>
-          <span id="composerSendHint" style="white-space:nowrap;flex-shrink:0;">回车发送</span>
-        </div>
-      </div>
-    </footer>
-  </section>
-
-  <!-- 3. Right on-demand panel (default 0px closed, expands to 400px) -->
-  <aside class="right-panel closed" id="rightPanel" aria-label="右侧按需画板">
-    <div class="right-header">
-      <div class="right-tabs">
-        <button type="button" class="right-tab active" data-rtab="monitor">实时监控</button>
-        <button type="button" class="right-tab" data-rtab="preview">蓝图与预览</button>
-        <button type="button" class="right-tab" data-rtab="memory">记忆柜</button>
-      </div>
-      <button type="button" class="icon-btn" id="closeRightBtn" title="关闭画板">
-        <svg class="ic ic-sm" viewBox="0 0 24 24"><path d="M18 6 6 18M6 6l12 12"/></svg>
-      </button>
-    </div>
-
-    <div class="right-scroll">
-      <!-- Right View 1: Real-time Status Monitor -->
-      <div class="right-view active" id="viewMonitor">
-        <div class="sm-toolbar">
-          <div class="sm-toolbar-title">
-            <span class="status-dot"></span>
-            <span>实时状态监控</span>
-          </div>
-          <button type="button" class="btn-mini" id="probeBtn">探测</button>
-        </div>
-
-        <div class="sm-card sm-hero">
-          <div class="sm-check-ring" id="smCheckRing">
-            <div class="sm-check-core" id="smCheckCore">
-              <svg class="ic ic-sm" viewBox="0 0 24 24" style="stroke-width:2.2"><path d="m5 12 4.5 4.5L19 7"/></svg>
-            </div>
-          </div>
-          <div class="sm-hero-body">
-            <div class="sm-hero-top">
-              <span class="sm-state-tag" id="smStateBadge">空闲待命</span>
-              <span class="sm-hero-right" id="smHeroRight">在线</span>
-            </div>
-            <div class="sm-hero-title" id="smHeroTitle">空闲待命 · 连接正常</div>
-            <div class="sm-hero-sub" id="smHeroSub">正在获取本地中枢实时状态…</div>
-          </div>
-        </div>
-
-        <div class="sm-card">
-          <div class="sm-chart-head">
-            <span class="sm-card-label">本地链路延迟实测</span>
-            <div class="sm-chart-metrics">
-              <span>当前 <b id="latCur">--</b></span>
-              <span>均值 <b id="latAvg">--</b></span>
-              <span>可用率 <b id="latAvail">--</b></span>
-            </div>
-          </div>
-          <div class="sm-spark-wrap">
-            <svg viewBox="0 0 340 46" preserveAspectRatio="none" id="sparkSvg" aria-label="延迟趋势折线图">
-              <defs>
-                <linearGradient id="sparkFill" x1="0" y1="0" x2="0" y2="1">
-                  <stop offset="0%" stop-color="#22A06B" stop-opacity="0.22" />
-                  <stop offset="100%" stop-color="#22A06B" stop-opacity="0.0" />
-                </linearGradient>
-              </defs>
-              <path id="sparkArea" d="M0,26 L336,26 L336,46 L0,46 Z" fill="url(#sparkFill)" />
-              <path id="sparkLine" d="M0,26 L336,26" fill="none" stroke="var(--green-line)" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round" />
-              <circle id="sparkEndDot" cx="336" cy="26" r="3" fill="var(--green)" />
-            </svg>
-          </div>
-          <div class="sm-chart-foot" id="probeFoot">尚未采样 · 点击右上「探测」发起真实探活</div>
-        </div>
-
-        <div class="sm-card sm-stack">
-          <div class="sm-stack-row">
-            <div>
-              <div class="sm-row-kicker">动作心跳</div>
-              <div class="sm-row-val" id="hbStep">等待首个动作</div>
-              <div class="sm-row-sub" id="hbSub">中枢空闲中，有任务动作将实时记录</div>
-            </div>
-            <span class="sm-row-right">实时</span>
-          </div>
-          <div class="sm-stack-row">
-            <div>
-              <div class="sm-row-kicker">接入成员与链路</div>
-              <div class="sm-row-val" id="smMembersVal">仅本窗口在线</div>
-              <div class="sm-row-sub" id="smMembersSub">暂未连入其他软件</div>
-            </div>
-            <span class="sm-row-right ok">连通正常</span>
-          </div>
-          <div class="sm-stack-row">
-            <div>
-              <div class="sm-row-kicker">本地中枢服务</div>
-              <div class="sm-row-val" id="smServiceVal">运行平稳</div>
-              <div class="sm-row-sub" id="smServiceSub">正在读取运行时长与内存占用…</div>
-            </div>
-            <span class="sm-row-right ok" id="smServiceRight">健康正常</span>
-          </div>
-          <div class="sm-stack-row adv-only" id="smPortAdvRow">
-            <div>
-              <div class="sm-row-kicker">本地服务端点（进阶详情）</div>
-              <div class="sm-row-val" id="smPortAdvVal">127.0.0.1:${port}</div>
-              <div class="sm-row-sub" id="smPortAdvSub">${escapeHtml(workspaceDir || "仅本机回环访问")}</div>
-            </div>
-            <span class="sm-row-right">v${escapeHtml(version)}</span>
-          </div>
-        </div>
-
-        <div class="sm-card">
-          <div class="sm-token-head">
-            <span class="sm-card-label" style="color:var(--text);font-weight:600">对话用量统计</span>
-            <span class="sm-cache-pill muted" id="smCachePill">等待客户端上报</span>
-          </div>
-          <div class="sm-token-empty" id="smTokenEmpty">
-            当前尚未收到 AI 软件上报的用量。连入反重力、DSH 等客户端并上报真实计量后，这里会自动呈现上下文占用与缓存省流比例。
-          </div>
-          <div class="sm-token-grid" id="smTokenGrid" style="display:none">
-            <div class="sm-token-col">
-              <div class="sm-token-k">本轮上下文</div>
-              <div class="sm-token-v" id="tokCtx">--</div>
-            </div>
-            <div class="sm-token-col">
-              <div class="sm-token-k">本会话累计</div>
-              <div class="sm-token-v" id="tokSess">--</div>
-            </div>
-            <div class="sm-token-col">
-              <div class="sm-token-k">今日全部会话</div>
-              <div class="sm-token-v" id="tokToday">--</div>
-            </div>
-          </div>
-          <div class="sm-cache-bar" id="smCacheBar" style="display:none" aria-label="缓存命中分布">
-            <div class="sm-cache-seg-new" id="cacheSegNew"></div>
-            <div class="sm-cache-seg-hit" id="cacheSegHit"></div>
-          </div>
-          <div class="sm-token-foot" id="smTokenFoot" style="display:none">
-            <button type="button" id="tokenDetailToggle" style="font-size:11.5px;color:var(--text-sub);display:inline-flex;align-items:center;gap:4px">
-              <svg class="ic ic-xs" id="tokenDetArrow" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></svg>
-              <span>明细</span>
-            </button>
-            <span id="tokCalls">0 次上报</span>
-          </div>
-          <div class="sm-token-detail" id="tokenDetail">
-            <div class="sm-detail-line"><span>命中缓存读取</span><b id="tokDetCache">--</b></div>
-            <div class="sm-detail-line"><span>新增提示输入</span><b id="tokDetNew">--</b></div>
-            <div class="sm-detail-line"><span>模型生成输出</span><b id="tokDetOut">--</b></div>
-          </div>
-        </div>
-
-        <div class="sm-card">
-          <div class="sm-ev-head">
-            <span class="sm-card-label" style="color:var(--text);font-weight:600">实时事件流</span>
-            <span style="font-size:11px;color:var(--text-muted)">精确时间戳</span>
-          </div>
-          <div class="sm-ev-list" id="eventList">
-            <div class="nav-empty-hint" style="padding:8px 0">正在同步最近事件…</div>
-          </div>
-        </div>
-      </div>
-
-      <!-- Right View 2: Deliverable Preview & Safe Undo -->
-      <div class="right-view" id="viewPreview">
-        <div class="preview-action-bar">
-          <div class="preview-action-btns">
-            <button type="button" class="btn-ghost-danger" id="previewRevertBtn" style="height:29px;padding:0 10px;font-size:12px" disabled aria-disabled="true" title="正在检查本地改动快照…">撤销改动</button>
-          </div>
-          <button type="button" class="icon-btn" id="previewPopoutBtn" title="新窗口打开预览">
-            <svg class="ic ic-sm" viewBox="0 0 24 24"><path d="M14 4h6v6M10 14 20 4M18 13v6a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/></svg>
+        <div class="sidebar-footer-row">
+          <button type="button" class="sidebar-status-btn" id="openVitalsPeekBtn" title="查看本地状态与延迟检测">
+            <span class="status-dot muted" id="hostStatusDot"></span>
+            <span class="sidebar-status-text" id="hostStatusText">正在同步状态…</span>
+          </button>
+          <button type="button" class="icon-btn" id="sidebarKitsBtn" data-open-kits="1" title="打开内置使用指南与离线教具">
+            <svg class="ic ic-sm" viewBox="0 0 24 24"><path d="M2 5.5A2.5 2.5 0 0 1 4.5 3H10a2 2 0 0 1 2 2v14a1.5 1.5 0 0 0-1.5-1.5H4.5A2.5 2.5 0 0 0 2 20Z"/><path d="M22 5.5A2.5 2.5 0 0 0 19.5 3H14a2 2 0 0 0-2 2v14a1.5 1.5 0 0 1 1.5-1.5h6A2.5 2.5 0 0 1 22 20Z"/></svg>
           </button>
         </div>
-
-        <div class="preview-frame-card">
-          <div class="preview-frame-head">
-            <div>
-              <div class="preview-frame-title">成品预览画板</div>
-              <div class="preview-frame-sub" id="previewWorkspaceSub">网页原型、图表与回传画面会实时呈现在这里</div>
-            </div>
-            <span class="pill-green" id="previewStatusPill">实时预览</span>
-          </div>
-          <div class="preview-ver-bar hidden" id="previewVersionBar" aria-label="切换预览版本"></div>
-          <iframe id="previewFrame" class="preview-iframe" title="成品实时预览"></iframe>
-          <div class="preview-fallback" id="previewFallback" style="display:none">
-            当前暂无正在展示的预览页面。有新成品生成时会自动同步到这里。
-          </div>
-        </div>
-
-        <div class="sm-card bp-card" id="blueprintBoardCard">
-          <div class="bp-card-head">
-            <div class="bp-card-title">项目蓝图</div>
-            <span class="deliverable-status-pill" id="bpCountBadge">0 节</span>
-          </div>
-          <div class="bp-overview-box" id="bpOverviewBox"></div>
-          <div class="bp-tree-box" id="blueprintTreeBox"></div>
-        </div>
-
-        <div class="sm-card tk-card" id="ticketBoardCard">
-          <div class="tk-card-head">
-            <div class="bp-card-title">工单看板</div>
-            <div style="display:inline-flex;align-items:center;gap:6px">
-              <span class="deliverable-status-pill" id="tkCountBadge">0 单</span>
-              <button type="button" class="btn-mini primary hidden" id="ticketReleaseAllBtn" data-ticket-release-all="1">全部开闸</button>
-            </div>
-          </div>
-          <div class="tk-summary" id="tkSummaryRow"></div>
-          <div class="tk-list" id="ticketBoardBox"></div>
-        </div>
-
-        <div class="preview-note">
-          <div class="preview-note-title">撤销修改（无损版本撤回）</div>
-          <div class="preview-note-text" id="undoNoteText">正在检查本地版本留档记录…</div>
-          <div class="undo-mini-list" id="undoListBox"></div>
-        </div>
       </div>
+    </aside>
 
-      <!-- Right View 3: Transparent Memory Glass Cabinet -->
-      <div class="right-view" id="viewMemory">
-        <label class="search-box" style="background:var(--bg);border-color:var(--border)">
-          <svg class="ic ic-sm" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
-          <input type="text" id="memSearch" placeholder="按人话搜我记住的事" autocomplete="off" />
-        </label>
+    <!-- Draggable Split Resizer: Left Sidebar <-> Center Stage -->
+    <div class="pane-resizer${isEmbedded ? " is-hidden" : ""}" id="leftPaneResizer" data-resize-pane="left" role="separator" aria-orientation="vertical" title="左右拖动调整侧栏宽度；双击切换 52px 图标轨"></div>
 
-        <div class="mem-filter-row" id="memFilterRow">
-          <button type="button" class="filter-chip active" data-cat="all">全部</button>
-          <button type="button" class="filter-chip" data-cat="habit">个人习惯</button>
-          <button type="button" class="filter-chip" data-cat="work">工作规范</button>
-          <button type="button" class="filter-chip" data-cat="project">项目认知</button>
-          <button type="button" class="filter-chip" data-cat="obsolete">已过时</button>
+    <!-- Central 1fr Main Stage -->
+    <main class="main-stage" id="centerPane">
+      <!-- Current Project Active Modules Bar (Zero Duplication with Left Global Nav) -->
+      <div class="space-tabs-bar" id="spaceTabsBar" aria-label="当前项目工作模块"></div>
+
+      <!-- View 1: All Projects Overview (Clean, Zero Redundant Banner) -->
+      <section class="stage-view is-active" id="viewHome" data-stage-view="home" aria-label="全部项目">
+        <div class="stage-container">
+          <div id="homeQuietStrip" class="quiet-confirm-strip hidden" aria-hidden="true"></div>
+          <div id="pendingDecisionsCard" class="decision-stack hidden" aria-live="polite"></div>
+          <div id="desktopDiscoverBox" class="hidden"></div>
+          <section id="workspacesOverviewBox"></section>
+          <section id="extWidgetsHost" class="hidden" aria-label="已挂载扩展小部件"></section>
         </div>
+      </section>
 
-        <div class="mem-assist-row" id="memAssistRow">
-          <button type="button" class="btn-mini" id="blindReviewBtn" aria-pressed="false" title="临时屏蔽旧方案与历史记录，让 AI 只按核心原则重新客观审视">屏蔽旧思路：关</button>
-          <button type="button" class="btn-mini" id="smartSearchBtn" title="用近义词重新查找我的记忆">换词帮找</button>
-          <button type="button" class="btn-mini" id="compileMemoryBtn" title="本地只读整理近期记录，提炼要点且绝不改写原文件">整理最近记录</button>
+      <!-- View 1.5: Embedded Unified Group Chat Stage -->
+      <section class="stage-view is-flush" id="viewRooms" data-stage-view="rooms" aria-label="群聊">
+        <div class="rooms-stage-wrap" id="roomsStageWrap">
+          <div class="rooms-loading-fallback" id="roomsFallback">
+            <div style="font-size:14px;font-weight:560;color:var(--exo-ink-primary)">正在打开群聊…</div>
+            <div style="font-size:12.5px;color:var(--exo-ink-tertiary)">项目群聊与各软件会话将直接在此处展示。</div>
+          </div>
+          <iframe id="roomsEmbeddedFrame" class="rooms-embedded-iframe" title="外骨骼群聊" loading="lazy"></iframe>
         </div>
-        <div class="mem-assist-status hidden" id="memAssistStatus"></div>
+      </section>
 
-        <details class="sm-card mem-sync-card" id="memSyncCard">
-          <summary class="mem-sync-head">
-            <span style="font-size:12.5px;font-weight:600;color:var(--text)">换机与备份同步</span>
-            <span class="deliverable-status-pill" id="memSyncBadge">未配置</span>
-          </summary>
-          <div class="mem-sync-body">
-            <div class="mem-sync-meta" id="memSyncMeta">可把我的记忆同步到本地网盘目录或私有 Git 仓库，换电脑时一键恢复。</div>
-            <div class="mem-sync-form">
-              <select class="host-select" id="memSyncMode" aria-label="同步方式">
-                <option value="local-dir">本地同步目录（网盘 / U 盘 / NAS）</option>
-                <option value="git">私有 Git 仓库</option>
-              </select>
-              <input type="text" class="pair-url-input" id="memSyncTarget" placeholder="填写本地同步目录路径或私有仓库地址" autocomplete="off" />
-              <div class="mem-sync-actions">
+      <!-- View 2: Project Plan & Pending Drafts + Task Progress -->
+      <section class="stage-view" id="viewBlueprint" data-stage-view="blueprint" aria-label="项目方案">
+        <div class="stage-container">
+          <div class="section-head">
+            <div class="view-title-wrap">
+              <div class="section-title">
+                <button type="button" class="btn-mini back-home-btn" data-jump-view="home" title="回到全部项目">&#8592; 返回</button>
+                <span>方案</span>
+                <span class="pill-chip" id="bpCountBadge">0 节</span>
+                <span class="pill-chip amber hidden" id="bpDraftCountBadge">0 条待定</span>
+              </div>
+              <div class="section-sub">默认按最新在前展示前 3 节，其余折叠为标题行；点目录或标题即可展开全文与批注。</div>
+            </div>
+            <div class="bp-toolbar-actions">
+              <div class="bp-sort-seg" role="group" aria-label="章节排序">
+                <button type="button" class="bp-sort-btn is-active" data-bp-sort="newest">最新在前</button>
+                <button type="button" class="bp-sort-btn" data-bp-sort="outline">目录顺序</button>
+              </div>
+              <button type="button" class="btn-mini" id="bpToggleAllBtn" data-bp-expand-toggle="1">全部展开</button>
+              <button type="button" class="btn-mini wide-popout-hint" data-open-wide="blueprint">&#8599; 宽屏打开</button>
+            </div>
+          </div>
+
+          <div class="bp-toc-bar hidden" id="bpTocBar" aria-label="方案目录大纲"></div>
+
+          <div class="blueprint-split">
+            <div class="bp-paper">
+              <div class="bp-overview hidden" id="bpOverviewBox"></div>
+              <div class="bp-tree" id="blueprintTreeBox"></div>
+            </div>
+            <div class="bp-drafts-col" id="blueprintDraftsBox"></div>
+          </div>
+
+          <div class="tk-card" id="ticketBoardCard">
+            <div class="section-head">
+              <div class="section-title">
+                <span>任务进度</span>
+                <span class="pill-chip" id="tkCountBadge">0 项</span>
+              </div>
+              <div style="display:inline-flex;align-items:center;gap:6px;flex-wrap:wrap">
+                <div id="tkSummaryRow" style="display:inline-flex;align-items:center;gap:5px;flex-wrap:wrap"></div>
+                <button type="button" class="btn-mini primary hidden" id="ticketReleaseAllBtn" data-ticket-release-all="1">全部放行</button>
+              </div>
+            </div>
+            <div class="tk-list" id="ticketBoardBox"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- View 3: Full 1fr Preview Canvas -->
+      <section class="stage-view is-flush" id="viewPreview" data-stage-view="preview" aria-label="预览">
+        <div class="preview-stage-wrap" id="previewStageWrap">
+          <div class="preview-thin-bar">
+            <div class="preview-bar-left">
+              <button type="button" class="btn-mini back-home-btn" data-jump-view="home" title="回到全部项目">&#8592; 返回</button>
+              <div class="view-switcher-anchor">
+                <button type="button" class="view-switcher-btn" id="previewSwitcherBtn" aria-expanded="false" aria-controls="previewSwitcherMenu">
+                  <span id="previewSwitcherLabel">内置预览</span>
+                  <svg class="ic ic-xs" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg>
+                </button>
+                <div class="view-switcher-menu hidden" id="previewSwitcherMenu" role="menu" aria-label="切换预览视图或已装扩展"></div>
+              </div>
+              <div class="preview-ver-pills hidden" id="previewVersionBar" aria-label="切换预览版本"></div>
+            </div>
+            <div class="preview-bar-right">
+              <span class="pill-chip hidden" id="previewStatusPill"></span>
+              <button type="button" class="btn-mini" id="previewRevertBtn" disabled aria-disabled="true" title="暂无可恢复的历史版本">恢复上一步</button>
+              <button type="button" class="icon-btn" id="previewZoomBtn" title="全屏或还原预览">
+                <svg class="ic ic-sm" viewBox="0 0 24 24"><path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"/></svg>
+              </button>
+              <button type="button" class="icon-btn" id="previewPopoutBtn" title="新窗口打开预览">
+                <svg class="ic ic-sm" viewBox="0 0 24 24"><path d="M14 4h6v6M10 14 20 4M18 13v6a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/></svg>
+              </button>
+            </div>
+          </div>
+
+          <div class="ext-offline-banner hidden" id="extOfflineBanner" role="status"></div>
+          <div id="receivedPhotos" class="hidden" aria-label="手机图片" style="display:flex;align-items:center;gap:8px;padding:6px 10px;overflow-x:auto;flex-shrink:0;font-size:12px"></div>
+
+          <div class="preview-body">
+            <iframe id="previewFrame" class="preview-iframe" title="效果预览"></iframe>
+            <div class="preview-fallback" id="previewFallback" style="display:none">
+              <div style="font-size:14px;font-weight:560;color:var(--exo-ink-primary)">当前项目暂无可展示的预览内容</div>
+              <div style="font-size:12.5px;max-width:400px">生成网页原型、图表、文档预览，或挂载自定义扩展后，将直接在此处展示。</div>
+              <div style="display:inline-flex;gap:8px;margin-top:4px;flex-wrap:wrap;justify-content:center">
+                <button type="button" class="btn-secondary" data-jump-view="vault">管理历史版本与扩展</button>
+                <button type="button" class="btn-mini wide-popout-hint" data-open-wide="preview">&#8599; 宽屏打开</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- View 4: Multi-AI Collaboration Progress -->
+      <section class="stage-view" id="viewCollab" data-stage-view="collab" aria-label="多 AI 协同">
+        <div class="stage-container" id="collabContent"></div>
+      </section>
+
+      <!-- View 5: Local Memory & Preferences -->
+      <section class="stage-view" id="viewMemory" data-stage-view="memory" aria-label="记忆与偏好">
+        <div class="stage-container">
+          <div class="section-head">
+            <div>
+              <div class="section-title">
+                <button type="button" class="btn-mini back-home-btn" data-jump-view="home" title="回到全部项目">&#8592; 返回</button>
+                <span>记忆与偏好</span>
+                <span class="pill-chip" id="memTotalBadge">0 条</span>
+              </div>
+              <div class="section-sub">全部以纯文本保存在本机：只读个人底色、可随时暂停的长期偏好与单次项目记录清晰分区。</div>
+            </div>
+            <div style="display:inline-flex;align-items:center;gap:6px;flex-wrap:wrap">
+              <button type="button" class="btn-mini primary" id="addPrefToggleBtn">记一条长期偏好</button>
+              <button type="button" class="btn-mini" id="blindReviewBtn" aria-pressed="false" title="临时屏蔽旧方案与历史记录，让 AI 只按核心原则客观审视">屏蔽旧思路：关</button>
+              <button type="button" class="btn-mini" id="smartSearchBtn" title="用近义词重新查找本地记忆">换词帮找</button>
+              <button type="button" class="btn-mini" id="compileMemoryBtn" title="本地只读整理近期记录，不改写原文件">整理最近记录</button>
+            </div>
+          </div>
+
+          <div class="mem-toolbar">
+            <label class="mem-search-wrap">
+              <svg class="ic ic-sm" viewBox="0 0 24 24" style="color:var(--exo-ink-tertiary)"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+              <input type="text" id="memSearch" placeholder="输入关键词搜索本地记忆，回车检索全文…" autocomplete="off" />
+            </label>
+            <div style="display:inline-flex;align-items:center;gap:5px;flex-wrap:wrap" id="memFilterRow">
+              <button type="button" class="filter-chip active" data-cat="all">全部</button>
+              <button type="button" class="filter-chip" data-cat="habit">个人底色与习惯</button>
+              <button type="button" class="filter-chip" data-cat="work">工作规范</button>
+              <button type="button" class="filter-chip" data-cat="project">项目与临时记录</button>
+              <button type="button" class="filter-chip" data-cat="obsolete">已过时</button>
+            </div>
+          </div>
+
+          <div class="panel-card hidden" id="addPrefForm">
+            <div style="font-size:13px;font-weight:560">新增一条跨软件长期偏好</div>
+            <div style="display:flex;gap:8px;flex-wrap:wrap">
+              <input type="text" class="exo-input" id="newPrefInput" style="flex:1;min-width:220px" placeholder="例如：汇报先说结论与下一步；改动文件前先创建备份" autocomplete="off" />
+              <button type="button" class="btn-primary" id="saveNewPrefBtn">保存偏好</button>
+              <button type="button" class="btn-secondary" id="cancelNewPrefBtn">取消</button>
+            </div>
+          </div>
+
+          <div id="memAssistStatus" class="hidden" style="font-size:12.5px;color:var(--exo-ink-secondary)"></div>
+          <div id="memProposalsBanner" class="decision-stack hidden"></div>
+          <div id="memCompartments" class="mem-compartments"></div>
+
+          <details class="mem-sync-card" id="memSyncCard">
+            <summary class="mem-sync-head">
+              <span style="font-size:13px;font-weight:560;color:var(--exo-ink-primary)">换机与备份同步</span>
+              <span class="pill-chip" id="memSyncBadge">未配置</span>
+            </summary>
+            <div class="mem-sync-body">
+              <div style="font-size:12px;color:var(--exo-ink-tertiary)" id="memSyncMeta">可把本地记忆同步到网盘目录或私有代码仓库，换电脑时一键恢复。</div>
+              <div style="display:flex;gap:8px;flex-wrap:wrap">
+                <select class="exo-select" id="memSyncMode" aria-label="同步方式">
+                  <option value="local-dir">本地同步目录（网盘 / U 盘 / 私有云）</option>
+                  <option value="git">私有代码仓库</option>
+                </select>
+                <input type="text" class="exo-input" id="memSyncTarget" style="flex:1;min-width:200px" placeholder="填写本地同步目录路径或私有仓库地址" autocomplete="off" />
                 <button type="button" class="btn-mini" id="memSyncSaveBtn">保存设置</button>
                 <button type="button" class="btn-mini primary" id="memSyncRunBtn">立即同步</button>
               </div>
             </div>
+          </details>
+        </div>
+      </section>
+
+      <!-- View 6: History Versions & Extensions -->
+      <section class="stage-view" id="viewVault" data-stage-view="vault" aria-label="历史版本">
+        <div class="stage-container">
+          <div class="section-head">
+            <div>
+              <div class="section-title">
+                <button type="button" class="btn-mini back-home-btn" data-jump-view="home" title="回到全部项目">&#8592; 返回</button>
+                <span>历史版本与扩展</span>
+              </div>
+              <div class="section-sub">普通文件夹也能随时恢复上一步，并按需接入本机扩展画板或专业工具。</div>
+            </div>
+            <button type="button" class="btn-mini" id="vaultOpenKitsBtn" data-open-kits="1">离线教具（含论文去 AI 味教程）</button>
           </div>
-        </details>
 
-        <div id="cabinetList" style="display:flex;flex-direction:column;gap:9px"></div>
+          <div class="vault-grid">
+            <div class="panel-card">
+              <div class="section-head">
+                <div class="section-title" style="font-size:14px">历史版本时间轴</div>
+                <div style="display:inline-flex;gap:6px">
+                  <button type="button" class="btn-mini" data-take-snapshot="1">创建备份</button>
+                  <button type="button" class="btn-mini" id="refreshUndoBtn">刷新记录</button>
+                </div>
+              </div>
+              <div style="font-size:12.5px;color:var(--exo-ink-secondary)" id="undoNoteText">正在检查历史版本记录…</div>
+              <div class="timeline-list" id="undoListBox"></div>
+            </div>
+
+            <div class="panel-card">
+              <div class="section-head">
+                <div class="section-title" style="font-size:14px">已装扩展与自定义面板</div>
+                <span class="pill-chip" id="extCountBadge">0 个已挂载</span>
+              </div>
+              <div id="vaultDetectedEcosystems"></div>
+              <div id="extInstalledList" class="timeline-list"></div>
+              <div style="border-top:1px solid var(--exo-border-hairline);padding-top:11px;display:flex;flex-direction:column;gap:8px">
+                <div style="font-size:12.5px;font-weight:560">挂载自定义面板或工具</div>
+                <div class="ext-form-grid">
+                  <label class="field-label">扩展标识<input type="text" class="exo-input" id="extIdInput" placeholder="例如 realtime-3d-explorer" autocomplete="off" /></label>
+                  <label class="field-label">显示名称<input type="text" class="exo-input" id="extNameInput" placeholder="例如 3D 文件分类预览" autocomplete="off" /></label>
+                  <label class="field-label">展示位置
+                    <select class="exo-select" id="extSlotSelect">
+                      <option value="view">主区工作标签</option>
+                      <option value="panel_widget">右侧面板卡片</option>
+                      <option value="organ">群聊工具</option>
+                      <option value="tool">扩展工具</option>
+                    </select>
+                  </label>
+                  <label class="field-label">接入方式
+                    <select class="exo-select" id="extHostKindSelect">
+                      <option value="local_web">本机网页服务</option>
+                      <option value="micro_html">单文件离线页面</option>
+                      <option value="mcp_app">原生扩展应用</option>
+                    </select>
+                  </label>
+                  <label class="field-label" style="grid-column:1/-1">本机地址或页面路径<input type="text" class="exo-input" id="extUrlInput" placeholder="http://localhost:4179/ 或 local-panel.html" autocomplete="off" /></label>
+                </div>
+                <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+                  <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;color:var(--exo-ink-secondary);cursor:pointer">
+                    <input type="checkbox" id="extReplacesPreview" checked />
+                    <span>接管默认预览区（可随时一键切回内置）</span>
+                  </label>
+                  <button type="button" class="btn-mini primary" id="extRegisterBtn">添加扩展</button>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="panel-card">
+            <div class="section-head">
+              <div class="section-title" style="font-size:14px">内置能力说明</div>
+              <span class="section-sub">区分稳用核心与可替换模块，按需选用</span>
+            </div>
+            <div id="maturityManifestList" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,320px),1fr));gap:8px"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- View 6.5: Local Software & Extensions Inventory (Backed by /api/exoskeleton/assets) -->
+      <section class="stage-view" id="viewLocalApps" data-stage-view="local_apps" aria-label="本机软件">
+        <div class="stage-container" id="localAppsContent"></div>
+      </section>
+
+      <!-- View 7: Narrow Sidecar More Hub (5th Tab in 420px mode) -->
+      <section class="stage-view" id="viewConnect" data-stage-view="connect" aria-label="更多">
+        <div class="stage-container" id="connectHubBox"></div>
+      </section>
+
+      <!-- View 8: Open Extension Full-Stage Container -->
+      <section class="stage-view is-flush" id="viewExtensionStage" data-stage-view="ext_stage" aria-label="扩展视图">
+        <div class="ext-stage-wrap" id="extStageWrap"></div>
+      </section>
+
+      <!-- View 9: Dual-Model Comparison Arena -->
+      <section class="stage-view" id="viewCompareStage" data-stage-view="compare_stage" aria-label="方案对比">
+        <div class="compare-stage-wrap" id="compareStageWrap"></div>
+      </section>
+
+      <!-- View 10: On-Demand Empty Stage -->
+      <section class="stage-view" id="viewEmptyStage" data-stage-view="empty_stage" aria-label="工作台已清空">
+        <div class="stage-container" style="align-items:center;justify-content:center;min-height:60vh;text-align:center">
+          <div class="panel-card" style="max-width:460px;align-items:center;padding:26px 24px">
+            <div style="font-size:15px;font-weight:600;color:var(--exo-ink-primary)">当前项目主区模块已收起</div>
+            <div style="font-size:12.5px;color:var(--exo-ink-secondary);line-height:1.6">所有模块均可随时在「全部功能」中重新打开，布局设置会按项目自动保存。</div>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;justify-content:center">
+              <button type="button" class="btn-primary" data-open-modal="catalogModal">全部功能</button>
+              <button type="button" class="btn-secondary" data-jump-view="home">回到全部项目</button>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <!-- Draggable Split Resizer: Center Stage <-> Right Panel -->
+    <div class="pane-resizer${isEmbedded ? " is-hidden" : ""}" id="rightPaneResizer" data-resize-pane="right" role="separator" aria-orientation="vertical" title="左右拖动调整右侧面板宽度；双击收起或展开"></div>
+
+    <!-- Narrow-Screen Right Panel Backdrop -->
+    <div class="workbench-scrim" id="workbenchScrim"></div>
+
+    <!-- Right Collapsible Per-Project Panel -->
+    <aside class="side-workbench${isEmbedded ? " collapsed" : ""}" id="sideWorkbenchPane" aria-label="右侧面板">
+      <div class="workbench-head">
+        <div class="workbench-head-title">
+          <span>右侧面板</span>
+          <span class="pill-chip" id="workbenchRecipeBadge">项目卡片</span>
+        </div>
+        <div style="display:inline-flex;align-items:center;gap:3px">
+          <button type="button" class="wb-ctrl-btn" id="workbenchAddBtn" title="从全部功能中为当前项目添加或移除卡片">添加</button>
+          <button type="button" class="icon-btn" id="workbenchCollapseBtn" style="width:24px;height:24px" title="收起右侧面板">
+            <svg class="ic ic-xs" viewBox="0 0 24 24"><path d="M9 18l6-6-6-6"/></svg>
+          </button>
+        </div>
       </div>
-    </div>
+      <div class="workbench-body" id="workbenchWidgetsBox"></div>
+    </aside>
 
-    <div class="right-footer" id="rightFooter">
-      <span id="rightFooterLeft">本地中枢运行中</span>
+    <!-- Right On-Demand Side Peek Drawer -->
+    <aside class="side-peek closed" id="sidePeek" aria-label="侧栏详情">
+      <div class="peek-header">
+        <span class="peek-title" id="peekTitle">详情</span>
+        <button type="button" class="icon-btn" id="closePeekBtn" title="关闭详情栏">
+          <svg class="ic ic-sm" viewBox="0 0 24 24"><path d="M18 6 6 18M6 6l12 12"/></svg>
+        </button>
+      </div>
+      <div class="peek-body" id="peekBody"></div>
+    </aside>
+  </div>
+
+  <!-- 4. Minimal 26px Status Footer -->
+  <footer class="bottom-bar" id="bottomBar">
+    <div class="bottom-left">
+      <span id="bottomStatusText">本地核心运行中</span>
+      <span>·</span>
+      <span id="bottomWorkspaceHint">项目就绪</span>
+      <button type="button" class="ui-update-pill ui-update-pill-footer hidden" id="uiUpdateBannerFooter" title="界面已有新版，点击平滑刷新">界面已有新版 · 点击刷新</button>
+    </div>
+    <div class="bottom-right">
+      <span id="uiBuildId" class="ui-build-subtle" data-build-id="${escapeHtml(buildId)}" title="当前界面构建版本：build ${escapeHtml(buildId)}">build ${escapeHtml(buildId)}</span>
+      <span class="ui-build-sep">·</span>
+      <span>&#8984;K 搜索</span>
+      <span>·</span>
       <span id="syncTime">同步：--:--:--</span>
     </div>
-  </aside>
+  </footer>
 
-  <!-- Modal: Connected members & pairing -->
-  <div class="modal-backdrop" id="pairModal">
+  <!-- Modal 1: Mobile Pairing + Optional Public Relay -->
+  <div class="modal-backdrop" id="pairModal" role="dialog" aria-modal="true" aria-label="连接手机与远程中转">
     <div class="modal-card">
       <div class="modal-head">
-        <span>已接入成员与设备配对</span>
+        <span>连接手机与远程中转</span>
         <button type="button" class="icon-btn" data-close-modal="pairModal" title="关闭">
           <svg class="ic ic-sm" viewBox="0 0 24 24"><path d="M18 6 6 18M6 6l12 12"/></svg>
         </button>
       </div>
       <div class="modal-body">
-        <div class="pair-pass-card" id="mobilePassCard">
-          <div class="pair-pass-head">
-            <div>
-              <div class="pair-card-title">一码全包直连配对（局域网 · 热点 · 加密通道）</div>
-              <div class="pair-card-desc">复制配对链接粘贴到手机 ShellMind，或输入下方 6 位连接码，一次配好局域网、热点、数据线与加密通道。</div>
-            </div>
-          </div>
-          <div class="pair-code-row">
-            <span class="pair-code-digits" id="pairCodeVal">------</span>
+        <div class="pair-block" id="mobilePassCard">
+          <div style="font-size:13.5px;font-weight:560">ShellMind 手机直连配对（局域网 · 热点 · 数据线 · 公网中转）</div>
+          <div style="font-size:12px;color:var(--exo-ink-secondary)">在手机 ShellMind 中粘贴配对链接或输入下方 6 位连接码即可完成加密绑定。</div>
+          <div class="pair-code-box">
+            <div class="pair-code-digits" id="pairCodeVal">------</div>
             <div class="pair-code-actions">
               <button type="button" class="btn-mini primary" id="copyPairUriBtn">复制配对链接</button>
               <button type="button" class="btn-mini" id="copyPairCodeBtn">复制连接码</button>
               <button type="button" class="btn-mini" id="refreshPairCodeBtn">换一个</button>
             </div>
           </div>
-          <div class="shellmind-launch-row hidden" id="pairShellMindRow">
-            <a class="btn-secondary shellmind-link-btn" id="openShellMindModalLink" href="exo://pair" data-open-shellmind="1">
-              <svg class="ic ic-sm" viewBox="0 0 24 24"><rect x="6" y="3" width="12" height="18" rx="2"/><path d="M10 17h4"/></svg>
-              <span>在本机 ShellMind 中打开并导入</span>
-            </a>
+          <div class="hidden" id="pairShellMindRow">
+            <a class="btn-secondary" id="openShellMindModalLink" href="exo://pair" data-open-shellmind="1" style="width:100%">在本机 ShellMind 中打开并导入</a>
           </div>
-          <div class="pair-pass-meta" id="pairPassMeta">正在读取本机连接信息…</div>
-          <div class="pair-mobile-controls" id="pairMobileControls">
-            <div class="pair-mobile-sub" id="pairMobileSub">手机连上同一 Wi-Fi 后自动亮起</div>
+          <div style="font-size:12px;color:var(--exo-ink-tertiary)" id="pairPassMeta">正在读取本机直连通道状态…</div>
+          <div id="pairMobileControls" style="display:flex;flex-direction:column;gap:6px;padding-top:4px;border-top:1px solid var(--exo-border-hairline)">
+            <div style="font-size:12px;color:var(--exo-ink-tertiary)" id="pairMobileSub">手机通过局域网、USB 或公网中转连上后自动亮起</div>
+            <div style="font-size:12px;color:var(--exo-ink-secondary)" id="pairLastVerified">正在读取最近验证记录…</div>
             <div class="pair-mobile-btns">
-              <button type="button" class="btn-mini" data-mobile-action="snapshot" disabled aria-disabled="true" title="手机连上同一 Wi-Fi 后自动亮起">查看手机屏幕</button>
-              <button type="button" class="btn-mini" data-mobile-action="search" disabled aria-disabled="true" title="手机连上同一 Wi-Fi 后自动亮起">后台执行</button>
-              <button type="button" class="btn-mini" data-mobile-action="push" disabled aria-disabled="true" title="手机连上同一 Wi-Fi 后自动亮起">推送文件</button>
+              <button type="button" class="btn-mini" data-mobile-action="status" disabled aria-disabled="true" title="读取手机电量、网络与副屏状态">检测手机状态</button>
+              <button type="button" class="btn-mini" data-mobile-action="notify" disabled aria-disabled="true" title="向手机推送一条加密提醒">发提醒到手机</button>
+              <button type="button" class="btn-mini" data-mobile-action="usb-ignite" title="手机插着电脑数据线时，免 Wi-Fi 一键点亮后台副屏">USB 激活手机副屏</button>
             </div>
+            <div id="pairMobileResult" style="font-size:11.5px;color:var(--exo-ink-secondary);display:none;padding:7px 9px;border-radius:8px;background:var(--exo-bg-subtle);line-height:1.5;white-space:pre-wrap"></div>
           </div>
         </div>
 
-        <div class="pair-url-card" id="remoteTunnelCard">
-          <div class="pair-card-title">出门加密通道（远程直连家里电脑）</div>
-          <div class="pair-card-desc" id="remoteTunnelSummary">正在检测免费加密通道状态…</div>
-          <div class="pair-code-actions" style="margin-top:6px">
-            <button type="button" class="btn-mini primary" id="toggleCfTunnelBtn">开启免费加密通道</button>
+        <!-- Optional Remote Relay Settings (collapsed by default) -->
+        <details class="pair-block" id="pairAdvancedRelayDetails">
+          <summary style="font-size:13px;font-weight:560;cursor:pointer;user-select:none">查看远程连接与中转设置</summary>
+          <div style="display:flex;flex-direction:column;gap:10px;margin-top:10px">
+        <div class="pair-block" id="frpRelayCard">
+          <div class="section-head">
+            <span style="font-size:13.5px;font-weight:560">自定义远程中转（可选）</span>
+            <span class="pill-chip" id="frpStatusPill">未连接</span>
+          </div>
+          <div style="font-size:13px;font-weight:550;line-height:1.6" id="frpConnectionFacts">正在读取本机中转程序与受限入口状态…</div>
+          <div style="font-size:12px;color:var(--exo-ink-secondary);line-height:1.6" id="frpStatusSummary">正在核对手机连接…</div>
+          <div class="frp-grid">
+            <label class="field-label">服务器公网 IP 或域名
+              <input type="text" class="exo-input" id="frpServerAddrInput" placeholder="例如 47.100.x.x 或 relay.example.com" autocomplete="off" />
+            </label>
+            <label class="field-label">中转服务端口
+              <input type="number" class="exo-input" id="frpServerPortInput" value="7000" min="1" max="65535" />
+            </label>
+            <label class="field-label">公网映射端口
+              <input type="number" class="exo-input" id="frpRemotePortInput" value="18957" min="1" max="65535" />
+            </label>
+            <label class="field-label">自定义 HTTPS 域名（可选）
+              <input type="text" class="exo-input" id="frpCustomDomainInput" placeholder="留空则使用 IP 与映射端口" autocomplete="off" />
+            </label>
+          </div>
+          <div class="pair-code-actions" style="justify-content:flex-start">
+            <button type="button" class="btn-mini primary" id="frpSaveBtn">保存配置</button>
+            <button type="button" class="btn-mini" id="frpToggleBtn" disabled>启动中转程序</button>
+            <button type="button" class="btn-mini" id="frpProbeBtn">手动探测公网</button>
+            <button type="button" class="btn-mini" id="frpCopyInstallBtn">复制服务器安装脚本</button>
+          </div>
+          <div style="font-size:11.5px;color:var(--exo-ink-tertiary)" id="frpHintText">未配置自建服务器不影响局域网与数据线直连。</div>
+        </div>
+
+        <div class="pair-block" id="remoteTunnelCard">
+          <div class="section-head">
+            <span style="font-size:13px;font-weight:560">临时免费加密通道</span>
+            <span class="pill-chip" id="cfTunnelPill">检测中</span>
+          </div>
+          <div style="font-size:12px;color:var(--exo-ink-secondary)" id="remoteTunnelSummary">正在检测临时加密通道状态…</div>
+          <div class="pair-code-actions" style="justify-content:flex-start">
+            <button type="button" class="btn-mini" id="toggleCfTunnelBtn">开启临时通道</button>
             <button type="button" class="btn-mini" id="refreshRemoteStatusBtn">刷新状态</button>
           </div>
-          <div class="pair-url-hint" id="remoteTunnelHint">远程连接全程走加密通道，未加密请求会被直接拦截。</div>
+          <div style="font-size:11.5px;color:var(--exo-ink-tertiary)" id="remoteTunnelHint">远程请求全部经由端到端加密校验，未加密直连将被拦截。</div>
         </div>
 
-        <details class="pair-url-card" id="remoteWebUrlCard">
-          <summary class="pair-card-title" style="cursor:pointer">备用：旧版网页地址（仅兼容传统入口）</summary>
-          <div class="pair-card-desc" style="margin-top:6px">推荐使用上方一码全包直连。如仍需兼容旧版网页跳转，可在此填写 https:// 网址。</div>
-          <div class="pair-url-row">
-            <input type="url" class="pair-url-input" id="remoteWebUrlInput" placeholder="https://..." autocomplete="off">
+        <details class="pair-block" id="remoteWebUrlCard">
+          <summary style="font-size:12.5px;font-weight:560;cursor:pointer">备用：自定义 HTTPS 入口网址</summary>
+          <div style="font-size:12px;color:var(--exo-ink-secondary);margin-top:6px">如已有反向代理域名，可在此登记并自动合入手机配对链接。</div>
+          <div class="pair-url-row" style="margin-top:8px">
+            <input type="url" class="exo-input" id="remoteWebUrlInput" placeholder="https://..." autocomplete="off" />
             <button type="button" class="btn-mini" id="saveRemoteWebUrlBtn">保存</button>
           </div>
-          <div class="pair-url-hint" id="remoteWebUrlHint">留空保存可清除已存地址。</div>
+          <div style="font-size:11.5px;color:var(--exo-ink-tertiary);margin-top:4px" id="remoteWebUrlHint">留空保存可清除已存地址。</div>
+        </details>
+          </div>
         </details>
 
-        <div class="pair-grid">
-          <div class="qr-mock" aria-hidden="true">
-            <svg class="ic" style="width:40px;height:40px;stroke-width:1.4" viewBox="0 0 24 24">
-              <rect x="6" y="3" width="12" height="18" rx="2"/>
-              <path d="M10 17h4"/>
-            </svg>
-          </div>
-          <div>
-            <div style="font-size:13px;font-weight:600;color:var(--text)">桌面软件与手机同局域网自动协同</div>
-            <div style="font-size:12px;color:var(--text-sub);margin-top:4px;line-height:1.5">反重力、DSH 装好外骨骼插件后会自动连进来，与手机共用同一份记忆和预览。</div>
-          </div>
-        </div>
         <div class="setting-list" id="pairMembersList"></div>
       </div>
     </div>
   </div>
 
-  <!-- Modal: Settings & collapsible advanced options -->
-  <div class="modal-backdrop" id="settingsModal">
+  <!-- Modal 2: Global Search & Quick Actions (Cmd/Ctrl+K) -->
+  <div class="modal-backdrop" id="cmdkModal" role="dialog" aria-modal="true" aria-label="全局搜索与快捷操作">
+    <div class="modal-card cmdk-card">
+      <div class="cmdk-input-row">
+        <svg class="ic ic-sm" viewBox="0 0 24 24" style="color:var(--exo-ink-tertiary)"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+        <input type="text" class="cmdk-input" id="cmdkInput" placeholder="搜索项目、功能、动作或本地记忆…" autocomplete="off" />
+        <span class="kbd-cap">ESC</span>
+      </div>
+      <div class="cmdk-list" id="cmdkList"></div>
+    </div>
+  </div>
+
+  <div class="modal-backdrop" id="photoModal" role="dialog" aria-modal="true" aria-label="手机图片">
+    <div class="modal-card" style="width:min(820px,94vw)">
+      <div class="modal-head"><span id="photoTitle">手机图片</span><button type="button" class="btn-mini" data-close-modal="photoModal">关闭</button></div>
+      <div class="modal-body" id="photoContent" aria-live="polite"></div>
+    </div>
+  </div>
+
+  <!-- Modal 3: Settings & Policy Boundaries -->
+  <div class="modal-backdrop" id="settingsModal" role="dialog" aria-modal="true" aria-label="设置">
     <div class="modal-card">
       <div class="modal-head">
         <span>设置</span>
@@ -689,84 +775,192 @@ ${bridgeScriptTag ? `${bridgeScriptTag}\n` : ""}<style>${renderCockpitStyles()}<
       <div class="modal-body">
         <div class="setting-list">
           <div class="setting-item" id="modalThemeRow" style="cursor:pointer">
-            <span>外观主题（跟随系统 / 手动切换）</span>
-            <span style="font-size:12px;color:var(--text-sub)" id="modalThemeVal">亮色</span>
+            <span>外观主题（暖纸白 / 深墨夜）</span>
+            <span style="font-size:12px;color:var(--exo-ink-tertiary)" id="modalThemeVal">暖纸白</span>
           </div>
           <div class="setting-item">
-            <span>独立外骨骼版本</span>
-            <span style="font-size:12px;color:var(--text-sub)">v${escapeHtml(version)}</span>
+            <span>离线教具（含论文去 AI 味教程）</span>
+            <button type="button" class="btn-mini" id="settingsOpenKitsBtn" data-open-kits="1">打开教具</button>
+          </div>
+          <div class="setting-item">
+            <span>记忆同步（换机与备份）</span>
+            <button type="button" class="btn-mini" id="settingsOpenMemSyncBtn">前往同步设置</button>
+          </div>
+          <div class="setting-item">
+            <span>诊断面板显示本地端口详情</span>
+            <span class="toggle-pill" id="advPortToggle" role="switch" aria-label="显示本地端口详情"></span>
+          </div>
+          <div class="setting-item">
+            <span>桌面外骨骼版本</span>
+            <span class="exo-num" style="font-size:12px;color:var(--exo-ink-tertiary)">v${escapeHtml(version)}</span>
+          </div>
+          <div class="setting-item">
+            <span>经典视图（兼容旧版界面）</span>
+            <button type="button" class="btn-mini" id="openClassicBtn">打开经典视图</button>
           </div>
         </div>
-
-        <button type="button" class="adv-btn" id="advAccordionBtn">
-          <span>进阶选项（端口详情、经典旧工作台）</span>
-          <svg class="ic ic-xs" id="advChevron" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg>
-        </button>
-        <div class="adv-panel" id="advPanel">
-          <div class="setting-list">
-            <div class="setting-item">
-              <span>监控仪显示端口与技术详情</span>
-              <span class="toggle-pill" id="advPortToggle" role="switch" aria-label="显示端口与技术详情"></span>
-            </div>
-            <div class="setting-item">
-              <span>经典工作台视图（完整多栏界面）</span>
-              <button type="button" class="btn-mini" id="openClassicBtn">打开经典视图</button>
-            </div>
-          </div>
-        </div>
+        <div id="settingsPolicyBox"></div>
       </div>
     </div>
   </div>
 
-  <!-- Modal: Offline Built-in Kits Reader & Local De-AI Slop Checker -->
+  <!-- Modal 4: Offline Built-in Kits Reader & Local De-AI Slop Checker -->
   <div class="modal-backdrop" id="kitsModal" role="dialog" aria-modal="true" aria-label="离线内置教具">
     <div class="modal-card kits-modal-card">
       <div class="modal-head">
-        <div class="kits-head-title-wrap">
+        <div style="display:flex;align-items:baseline;gap:8px;flex-wrap:wrap">
           <span>离线内置教具</span>
-          <span class="kits-head-sub">随包自带 · 免联网可看可用</span>
+          <span style="font-size:11.5px;font-weight:400;color:var(--exo-ink-tertiary)">随包自带 · 免联网可看可用</span>
         </div>
         <button type="button" class="icon-btn" data-close-modal="kitsModal" title="关闭">
           <svg class="ic ic-sm" viewBox="0 0 24 24"><path d="M18 6 6 18M6 6l12 12"/></svg>
         </button>
       </div>
-      <div class="modal-body kits-modal-body">
+      <div class="modal-body">
         <div class="kits-top-bar">
           <div class="kits-switcher" id="kitsSwitcher" role="tablist" aria-label="切换内置教具"></div>
-          <div class="kits-action-row" id="kitsActionRow">
+          <div style="display:inline-flex;align-items:center;gap:6px;flex-wrap:wrap">
             <button type="button" class="btn-secondary" id="kitsSendAiBtn">把这份教具发给 AI</button>
             <button type="button" class="btn-secondary" id="kitsInstallWfBtn">导入循环流程</button>
           </div>
         </div>
-        <div class="kits-summary-line" id="kitsSummaryLine">正在读取随包内置教具…</div>
+        <div style="font-size:12.5px;color:var(--exo-ink-secondary)" id="kitsSummaryLine">正在读取随包内置教具…</div>
 
         <div class="kits-reader-layout">
           <nav class="kits-doc-nav" id="kitsDocNav" aria-label="离线指南目录"></nav>
           <article class="kits-doc-pane" id="kitsDocPane">
-            <div class="kits-doc-meta" id="kitsDocMeta"></div>
-            <div class="kits-doc-prose" id="kitsDocContent">正在加载教程原文…</div>
+            <div style="font-size:11.5px;color:var(--exo-ink-tertiary);margin-bottom:6px" id="kitsDocMeta"></div>
+            <div id="kitsDocContent">正在加载教程原文…</div>
           </article>
         </div>
 
         <details class="kits-slop-card hidden" id="kitsSlopCard" open>
-          <summary class="kits-slop-head">
-            <span class="kits-slop-title">粘贴一段文字，免联网测 AI 味儿</span>
-            <span class="kits-slop-badge">本地离线秒测</span>
+          <summary style="display:flex;align-items:center;justify-content:space-between;cursor:pointer;font-size:13px;font-weight:560">
+            <span>粘贴一段文字，免联网测 AI 味儿</span>
+            <span class="pill-chip ok">本地离线秒测</span>
           </summary>
-          <div class="kits-slop-body">
-            <div class="kits-slop-controls">
-              <div class="kits-genre-group" id="kitsGenreGroup" role="group" aria-label="选择文体">
+          <div style="margin-top:10px;display:flex;flex-direction:column;gap:8px">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+              <div style="display:inline-flex;gap:6px" id="kitsGenreGroup" role="group" aria-label="选择文体">
                 <button type="button" class="filter-chip active" data-slop-genre="prose">论文正文</button>
                 <button type="button" class="filter-chip" data-slop-genre="script">答辩讲稿</button>
               </div>
-              <span class="kits-slop-privacy">纯本地运行，不会把文字发到网上</span>
+              <span style="font-size:11.5px;color:var(--exo-ink-tertiary)">纯本地运行，不会把文字发到网上</span>
             </div>
-            <textarea class="kits-slop-textarea" id="kitsSlopInput" rows="4" placeholder="粘贴一段中文论文正文或答辩讲稿，免联网秒测常见套话、翻译腔、机械开头与排版问题…"></textarea>
-            <div class="kits-slop-foot">
-              <span class="kits-slop-hint" id="kitsSlopHint">不用配模型和梯子，粘贴后点右侧按钮立刻出结论</span>
+            <textarea class="exo-textarea" id="kitsSlopInput" rows="4" placeholder="粘贴一段中文论文正文或答辩讲稿，免联网秒测常见套话、翻译腔、机械开头与排版问题…"></textarea>
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+              <span style="font-size:12px;color:var(--exo-ink-tertiary)" id="kitsSlopHint">不用配模型和梯子，粘贴后点右侧按钮立刻出结论</span>
               <button type="button" class="btn-primary" id="kitsSlopRunBtn">立即离线体检</button>
             </div>
-            <div class="kits-slop-result hidden" id="kitsSlopResult" aria-live="polite"></div>
+            <div class="hidden" id="kitsSlopResult" aria-live="polite" style="padding:10px 12px;border-radius:var(--exo-radius-sm);background:var(--exo-bg-surface);border:1px solid var(--exo-border-hairline);font-size:12.5px"></div>
+          </div>
+        </details>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal 5: Create New Project / Topic Space -->
+  <div class="modal-backdrop" id="createSpaceModal" role="dialog" aria-modal="true" aria-label="新建项目">
+    <div class="modal-card create-space-modal-card">
+      <div class="modal-head">
+        <span>新建项目</span>
+        <button type="button" class="icon-btn" data-close-modal="createSpaceModal" title="关闭">
+          <svg class="ic ic-sm" viewBox="0 0 24 24"><path d="M18 6 6 18M6 6l12 12"/></svg>
+        </button>
+      </div>
+      <div class="modal-body">
+        <label class="field-label">项目名称
+          <input type="text" class="exo-input" id="createSpaceNameInput" placeholder="例如：毕业论文润色、声学微调、趣味日常群" autocomplete="off" />
+        </label>
+        <div style="display:flex;flex-direction:column;gap:6px">
+          <div style="font-size:12px;font-weight:560;color:var(--exo-ink-secondary)">选择初始模板（创建后仍可随时增减模块）</div>
+          <div class="template-grid" id="createSpaceTemplates"></div>
+        </div>
+        <div class="frp-grid">
+          <label class="field-label">关联本地文件夹（可选，留空即建纯话题空间）
+            <input type="text" class="exo-input" id="createSpaceWsInput" placeholder="留空无需文件夹，适合日常讨论与灵感记录" autocomplete="off" />
+          </label>
+          <label class="field-label">每日预算提醒上限（元，可选）
+            <input type="number" class="exo-input" id="createSpaceBudgetInput" min="0" step="0.5" placeholder="例如 5（留空不设限）" />
+          </label>
+        </div>
+        <label class="field-label" id="createSpacePersonaWrap">风格与约定笔记（可选，随时可在右侧面板修改）
+          <textarea class="exo-textarea" id="createSpacePersonaInput" rows="2" placeholder="例如：保持简洁口吻，每晚 9 点汇总今日进展…"></textarea>
+        </label>
+        <div style="display:flex;justify-content:flex-end;gap:8px">
+          <button type="button" class="btn-secondary" data-close-modal="createSpaceModal">取消</button>
+          <button type="button" class="btn-primary" id="submitCreateSpaceBtn">创建并打开</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal 6: All Features Drawer / Panel -->
+  <div class="modal-backdrop" id="catalogModal" role="dialog" aria-modal="true" aria-label="全部功能">
+    <div class="modal-card catalog-modal-card">
+      <div class="modal-head">
+        <div style="display:flex;align-items:baseline;gap:8px;flex-wrap:wrap">
+          <span>全部功能</span>
+          <span class="pill-chip" id="catalogSpacePill">当前项目</span>
+        </div>
+        <button type="button" class="icon-btn" data-close-modal="catalogModal" title="关闭">
+          <svg class="ic ic-sm" viewBox="0 0 24 24"><path d="M18 6 6 18M6 6l12 12"/></svg>
+        </button>
+      </div>
+      <div class="modal-body">
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+          <label class="mem-search-wrap" style="max-width:none;flex:1">
+            <svg class="ic ic-sm" viewBox="0 0 24 24" style="color:var(--exo-ink-tertiary)"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+            <input type="text" id="catalogSearchInput" placeholder="搜索功能，如：去 AI 味、历史版本、网页 AI、ChemSmith、方案对比…" autocomplete="off" />
+          </label>
+          <button type="button" class="btn-mini primary" id="catalogOpenWebAiBtn">连接网页版 AI</button>
+          <button type="button" class="btn-mini" id="catalogOpenVaultExtBtn">管理扩展</button>
+        </div>
+
+        <div id="catalogSpaceModulesStrip" class="pair-block" style="padding:10px 12px"></div>
+        <div id="catalogEcosystemsBanner"></div>
+        <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap" id="catalogCategoryTabs"></div>
+        <div class="catalog-grid" id="catalogItemsGrid"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal 7: Browser Web AI Bridge -->
+  <div class="modal-backdrop" id="webAiModal" role="dialog" aria-modal="true" aria-label="连接网页版 AI">
+    <div class="modal-card webai-modal-card">
+      <div class="modal-head">
+        <div style="display:flex;align-items:baseline;gap:8px;flex-wrap:wrap">
+          <span>连接网页版 AI</span>
+          <span class="pill-chip" id="webAiReadyBadge">检测中</span>
+        </div>
+        <button type="button" class="icon-btn" data-close-modal="webAiModal" title="关闭">
+          <svg class="ic ic-sm" viewBox="0 0 24 24"><path d="M18 6 6 18M6 6l12 12"/></svg>
+        </button>
+      </div>
+      <div class="modal-body">
+        <div class="webai-compliance-bar">
+          无需填写接口密钥 · 不保存账号密码或登录信息 · 直接复用你本机可见浏览器中已登录的网页标签页；如遇登录、二次验证或验证码会自动停手，由你亲自完成后继续。
+        </div>
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+          <div style="font-size:12.5px;color:var(--exo-ink-secondary)" id="webAiBrowserStatus">正在检测本机可见浏览器连接状态…</div>
+          <button type="button" class="btn-mini" id="refreshWebAiStatusBtn">重新检测</button>
+        </div>
+        <div class="webai-provider-grid" id="webAiProvidersGrid"></div>
+        <details class="pair-block" id="webAiCustomDetails">
+          <summary style="font-size:12.5px;font-weight:560;cursor:pointer">接入自定义网页版 AI 站点或指定连接端口（可选）</summary>
+          <div class="frp-grid" style="margin-top:8px">
+            <label class="field-label">自定义站点名称
+              <input type="text" class="exo-input" id="webAiCustomIdInput" placeholder="例如 my-ai-site" autocomplete="off" />
+            </label>
+            <label class="field-label">网页对话地址 (https://)
+              <input type="url" class="exo-input" id="webAiCustomUrlInput" placeholder="https://example.com/chat" autocomplete="off" />
+            </label>
+            <label class="field-label">本机浏览器连接端口（默认 19222）
+              <input type="number" class="exo-input" id="webAiCdpPortInput" min="1024" max="65535" placeholder="19222" />
+            </label>
+            <div style="display:flex;align-items:flex-end">
+              <button type="button" class="btn-mini primary" id="connectCustomWebAiBtn">连接自定义站点</button>
+            </div>
           </div>
         </details>
       </div>
@@ -779,13 +973,13 @@ ${bridgeScriptTag ? `${bridgeScriptTag}\n` : ""}<style>${renderCockpitStyles()}<
 <!-- On-demand Classic Workbench overlay (preserves full DSH-compatible React host shim) -->
 <div class="classic-shell" id="classicShell" aria-label="经典旧工作台视图">
   <header class="classic-bar">
-    <span style="font-size:13px;font-weight:600">外骨骼工作台 · 经典工程视图</span>
-    <button type="button" class="btn-mini" id="backToCockpitBtn">返回极简指挥台</button>
+    <span style="font-size:13px;font-weight:560">外骨骼工作台 · 经典视图</span>
+    <button type="button" class="btn-mini" id="backToCockpitBtn">返回工作台</button>
   </header>
   <main class="classic-main">
     <div id="exo-input-dock-mount" data-slot="conversation.input.dock"></div>
     <div id="exo-sidebar-mount" data-slot="sidebar.right.pane.tab" data-rightbar-col="true" data-expanded="true">
-      <div class="exo-boot-state" id="exo-boot-state">正在按需加载经典外骨骼工作台…</div>
+      <div id="exo-boot-state">正在按需加载经典工作台…</div>
     </div>
   </main>
 </div>

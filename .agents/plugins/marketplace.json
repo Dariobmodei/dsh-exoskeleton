@@ -1,0 +1,20 @@
+{
+  "name": "exoskeleton-local",
+  "interface": {
+    "displayName": "外骨骼 · 本地插件"
+  },
+  "plugins": [
+    {
+      "name": "exoskeleton-codex",
+      "source": {
+        "source": "local",
+        "path": "./shells/codex"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_INSTALL"
+      },
+      "category": "Productivity"
+    }
+  ]
+}

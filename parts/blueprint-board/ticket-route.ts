@@ -51,8 +51,7 @@ export function createTicketDetailHandler(opts: {
       return;
     }
     const meta = readTicketMeta(found.dir, ticketId, `.workbench/tickets/${found.column}/${ticketId}/ticket.md`);
-    const timeline = opts.timeline
-      .readAll()
+    const timeline = (opts.timeline.readView?.() ?? opts.timeline.readAll())
       .filter((ev) => {
         if (ev.topic === ticketId) return true;
         const data = ev.data && typeof ev.data === "object" ? (ev.data as Record<string, unknown>) : undefined;

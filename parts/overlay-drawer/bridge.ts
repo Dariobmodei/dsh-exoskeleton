@@ -176,6 +176,7 @@ export function mountWebServerBridge(
     };
     req.on?.("close", drop);
     res.on?.("close", drop);
+    res.on?.("error", drop);
   };
 
   const configHandler = async (req: Req, res: Res): Promise<void> => {

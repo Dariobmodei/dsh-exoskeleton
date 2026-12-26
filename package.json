@@ -1,6 +1,6 @@
 {
   "name": "dsh-exoskeleton",
-  "version": "0.7.0",
+  "version": "0.8.0",
   "type": "module",
   "description": "宿主中立的免费开源本机 AI 协作外骨骼（dsh-exoskeleton）：单实例独立本地核心 + 统一薄壳插件 + 跨软件共享纯文本记忆与循环工作流 + 手机 ShellMind 加密直连与跨软件互借工具总线，让多款桌面 AI 软件与手机协同工作。",
   "icon": "./assets/icon.svg",
@@ -54,6 +54,11 @@
     "client",
     "examples",
     "scripts/mcp-bridge.mjs",
+    "scripts/exo-team.mjs",
+    "scripts/exo-room.mjs",
+    "scripts/exo-report.mjs",
+    "scripts/exo-history-status.mjs",
+    "scripts/project-attachment.mjs",
     "scripts/wb.mjs",
     "scripts/doctor.mjs",
     "scripts/curate-showcase.mjs",
@@ -72,6 +77,8 @@
     "CHANGELOG.md",
     "LICENSE",
     "!**/*.test.*",
+    "!**/.workbench/**",
+    "!**/.worktrees/**",
     "!shells/**/node_modules/**",
     "!shells/**/.shots/**"
   ],

@@ -1,0 +1,947 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>实时文件分类预览面板 · 外骨骼开放视图插槽模板</title>
+  <style>
+    :root {
+      --bg: #f6f7f9;
+      --surface: #ffffff;
+      --surface-soft: #f0f2f6;
+      --border: #e2e6ee;
+      --border-strong: #cdd4e0;
+      --text: #1b2430;
+      --muted: #627084;
+      --accent: #2563eb;
+      --accent-soft: #eff6ff;
+      --code-bg: #f8fafc;
+      --shadow: 0 1px 2px rgba(15, 23, 42, 0.05);
+      --radius: 10px;
+      --font-sans: "PingFang SC", "Microsoft YaHei", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      --font-mono: "Cascadia Code", "JetBrains Mono", Consolas, "SFMono-Regular", monospace;
+    }
+
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      height: 100%;
+      background: var(--bg);
+      color: var(--text);
+      font-family: var(--font-sans);
+      font-size: 13px;
+      line-height: 1.5;
+    }
+
+    .app {
+      display: flex;
+      flex-direction: column;
+      height: 100vh;
+      overflow: hidden;
+    }
+
+    .topbar {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding: 10px 14px;
+      background: var(--surface);
+      border-bottom: 1px solid var(--border);
+      flex-wrap: wrap;
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      min-width: 0;
+    }
+    .brand-dot {
+      width: 10px;
+      height: 10px;
+      border-radius: 50%;
+      background: var(--accent);
+      flex: 0 0 auto;
+    }
+    .brand-title {
+      font-weight: 600;
+      font-size: 14px;
+      white-space: nowrap;
+    }
+    .ws-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 2px 9px;
+      border-radius: 999px;
+      background: var(--surface-soft);
+      color: var(--muted);
+      font-size: 12px;
+      max-width: 280px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      border: 1px solid var(--border);
+    }
+
+    .topbar-controls {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      margin-left: auto;
+      flex: 1 1 240px;
+      justify-content: flex-end;
+    }
+
+    .search-input {
+      width: 100%;
+      max-width: 240px;
+      padding: 6px 10px;
+      border: 1px solid var(--border-strong);
+      border-radius: 8px;
+      background: var(--surface);
+      color: var(--text);
+      font-size: 12.5px;
+      outline: none;
+    }
+    .search-input:focus {
+      border-color: var(--accent);
+      box-shadow: 0 0 0 2px rgba(37, 99, 235, 0.12);
+    }
+
+    .btn {
+      padding: 6px 11px;
+      border: 1px solid var(--border-strong);
+      border-radius: 8px;
+      background: var(--surface);
+      color: var(--text);
+      font-size: 12px;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+    .btn:hover { background: var(--surface-soft); }
+    .btn-active {
+      background: var(--accent-soft);
+      border-color: var(--accent);
+      color: var(--accent);
+      font-weight: 600;
+    }
+
+    .category-bar {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      padding: 8px 14px;
+      background: var(--surface);
+      border-bottom: 1px solid var(--border);
+      overflow-x: auto;
+    }
+
+    .cat-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 4px 10px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--muted);
+      font-size: 12px;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+    .cat-chip:hover { border-color: var(--border-strong); color: var(--text); }
+    .cat-chip.active {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #ffffff;
+    }
+    .cat-count {
+      font-size: 11px;
+      opacity: 0.85;
+      font-variant-numeric: tabular-nums;
+    }
+    .scan-meta {
+      margin-left: auto;
+      font-size: 11.5px;
+      color: var(--muted);
+      white-space: nowrap;
+    }
+
+    .main {
+      display: grid;
+      grid-template-columns: minmax(220px, 310px) 1fr;
+      flex: 1 1 auto;
+      min-height: 0;
+    }
+
+    .sidebar {
+      border-right: 1px solid var(--border);
+      background: var(--surface);
+      overflow-y: auto;
+      padding: 8px;
+    }
+
+    .file-item {
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+      width: 100%;
+      text-align: left;
+      padding: 8px 10px;
+      border: 1px solid transparent;
+      border-radius: 8px;
+      background: transparent;
+      color: var(--text);
+      cursor: pointer;
+      margin-bottom: 2px;
+    }
+    .file-item:hover { background: var(--surface-soft); }
+    .file-item.selected {
+      background: var(--accent-soft);
+      border-color: rgba(37, 99, 235, 0.35);
+    }
+    .file-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .file-name {
+      font-weight: 500;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .file-badge {
+      font-size: 10.5px;
+      padding: 1px 6px;
+      border-radius: 999px;
+      background: var(--surface-soft);
+      color: var(--muted);
+      flex: 0 0 auto;
+    }
+    .file-sub {
+      display: flex;
+      justify-content: space-between;
+      gap: 8px;
+      font-size: 11px;
+      color: var(--muted);
+    }
+    .file-dir {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .viewer {
+      display: flex;
+      flex-direction: column;
+      min-width: 0;
+      min-height: 0;
+      background: var(--bg);
+    }
+
+    .viewer-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 10px 16px;
+      background: var(--surface);
+      border-bottom: 1px solid var(--border);
+      flex-wrap: wrap;
+    }
+    .viewer-path {
+      font-family: var(--font-mono);
+      font-size: 12.5px;
+      font-weight: 600;
+      word-break: break-all;
+    }
+    .viewer-meta {
+      font-size: 11.5px;
+      color: var(--muted);
+    }
+    .viewer-actions {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .viewer-body {
+      flex: 1 1 auto;
+      overflow: auto;
+      padding: 16px;
+    }
+
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      box-shadow: var(--shadow);
+      padding: 16px;
+    }
+
+    .empty-state {
+      color: var(--muted);
+      text-align: center;
+      padding: 48px 20px;
+    }
+
+    /* Code / Plain text with line numbers */
+    .code-wrap {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      overflow: auto;
+      font-family: var(--font-mono);
+      font-size: 12.5px;
+      line-height: 1.55;
+    }
+    .code-table {
+      width: 100%;
+      border-collapse: collapse;
+    }
+    .code-ln {
+      user-select: none;
+      text-align: right;
+      color: #94a3b8;
+      padding: 0 10px 0 12px;
+      width: 1%;
+      white-space: nowrap;
+      border-right: 1px solid var(--border);
+      background: var(--code-bg);
+      vertical-align: top;
+    }
+    .code-txt {
+      padding: 0 14px;
+      white-space: pre;
+      tab-size: 2;
+    }
+
+    /* JSON highlight */
+    .json-pre {
+      margin: 0;
+      padding: 16px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      font-family: var(--font-mono);
+      font-size: 12.5px;
+      line-height: 1.6;
+      overflow: auto;
+      white-space: pre;
+    }
+    .j-key { color: #0f4c81; }
+    .j-str { color: #166534; }
+    .j-num { color: #b45309; }
+    .j-bool { color: #7c3aed; font-weight: 600; }
+    .j-null { color: #64748b; font-style: italic; }
+
+    /* Markdown preview */
+    .md-body {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 20px 24px;
+      line-height: 1.7;
+      font-size: 13.5px;
+    }
+    .md-body h1, .md-body h2, .md-body h3, .md-body h4 {
+      margin: 1em 0 0.5em;
+      line-height: 1.3;
+    }
+    .md-body h1 { font-size: 20px; border-bottom: 1px solid var(--border); padding-bottom: 6px; }
+    .md-body h2 { font-size: 17px; }
+    .md-body h3 { font-size: 15px; }
+    .md-body p { margin: 0.6em 0; }
+    .md-body code {
+      font-family: var(--font-mono);
+      font-size: 12px;
+      background: var(--surface-soft);
+      padding: 1px 5px;
+      border-radius: 5px;
+    }
+    .md-body pre {
+      background: #0f172a;
+      color: #e2e8f0;
+      padding: 12px 14px;
+      border-radius: 8px;
+      overflow: auto;
+    }
+    .md-body pre code {
+      background: transparent;
+      color: inherit;
+      padding: 0;
+    }
+    .md-body blockquote {
+      margin: 0.8em 0;
+      padding: 6px 12px;
+      border-left: 3px solid var(--accent);
+      background: var(--accent-soft);
+      color: #334155;
+      border-radius: 0 6px 6px 0;
+    }
+    .md-body ul, .md-body ol { padding-left: 22px; margin: 0.5em 0; }
+    .md-body table { border-collapse: collapse; width: 100%; margin: 10px 0; font-size: 12.5px; }
+    .md-body th, .md-body td { border: 1px solid var(--border); padding: 6px 10px; text-align: left; }
+    .md-body th { background: var(--surface-soft); }
+
+    /* Image preview */
+    .img-stage {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      min-height: 260px;
+      padding: 20px;
+      border-radius: var(--radius);
+      border: 1px solid var(--border);
+      background-color: #ffffff;
+      background-image:
+        linear-gradient(45deg, #eef1f6 25%, transparent 25%),
+        linear-gradient(-45deg, #eef1f6 25%, transparent 25%),
+        linear-gradient(45deg, transparent 75%, #eef1f6 75%),
+        linear-gradient(-45deg, transparent 75%, #eef1f6 75%);
+      background-size: 18px 18px;
+      background-position: 0 0, 0 9px, 9px -9px, -9px 0;
+      overflow: auto;
+    }
+    .img-stage img {
+      max-width: 100%;
+      max-height: 70vh;
+      object-fit: contain;
+      box-shadow: 0 4px 16px rgba(15, 23, 42, 0.08);
+      border-radius: 4px;
+    }
+    .img-stage.actual img {
+      max-width: none;
+      max-height: none;
+    }
+
+    .hook-box {
+      background: var(--surface);
+      border: 1px dashed var(--border-strong);
+      border-radius: var(--radius);
+      padding: 22px;
+      line-height: 1.7;
+    }
+    .hook-box pre {
+      background: var(--code-bg);
+      border: 1px solid var(--border);
+      padding: 10px 12px;
+      border-radius: 8px;
+      font-family: var(--font-mono);
+      font-size: 12px;
+      overflow: auto;
+    }
+
+    .ws-editor {
+      display: none;
+      gap: 8px;
+      padding: 8px 14px;
+      background: var(--surface-soft);
+      border-bottom: 1px solid var(--border);
+      align-items: center;
+    }
+    .ws-editor.open { display: flex; }
+    .ws-editor input {
+      flex: 1 1 auto;
+      padding: 6px 10px;
+      border: 1px solid var(--border-strong);
+      border-radius: 8px;
+      font-family: var(--font-mono);
+      font-size: 12px;
+    }
+
+    @media (max-width: 720px) {
+      .main {
+        grid-template-columns: 1fr;
+        grid-template-rows: 220px 1fr;
+      }
+      .sidebar {
+        border-right: none;
+        border-bottom: 1px solid var(--border);
+      }
+    }
+  </style>
+</head>
+<body>
+  <div class="app">
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand-dot" aria-hidden="true"></span>
+        <span class="brand-title">文件分类预览面板</span>
+        <span id="wsPill" class="ws-pill" title="当前工作区">加载中…</span>
+      </div>
+      <div class="topbar-controls">
+        <input id="searchInput" class="search-input" type="search" placeholder="筛选文件名或路径…" />
+        <button id="toggleWsBtn" class="btn" type="button">切目录</button>
+        <button id="refreshBtn" class="btn" type="button">刷新</button>
+      </div>
+    </header>
+
+    <div id="wsEditor" class="ws-editor">
+      <input id="wsInput" type="text" placeholder="输入本机工作区绝对路径，如 D:\my-project" />
+      <button id="applyWsBtn" class="btn btn-active" type="button">打开</button>
+      <button id="cancelWsBtn" class="btn" type="button">取消</button>
+    </div>
+
+    <nav id="categoryBar" class="category-bar" aria-label="文件分类"></nav>
+
+    <main class="main">
+      <aside id="fileList" class="sidebar" aria-label="文件列表"></aside>
+      <section class="viewer" aria-label="实时预览">
+        <div id="viewerHead" class="viewer-head" style="display:none;">
+          <div>
+            <div id="viewerPath" class="viewer-path"></div>
+            <div id="viewerMeta" class="viewer-meta"></div>
+          </div>
+          <div id="viewerActions" class="viewer-actions"></div>
+        </div>
+        <div id="viewerBody" class="viewer-body">
+          <div class="empty-state">选择左侧任意文件即可毫秒级离线预览。</div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <script>
+    (function () {
+      var params = new URLSearchParams(window.location.search || "");
+      var state = {
+        workspaceDir: params.get("workspaceDir") || params.get("workspace") || params.get("dir") || "",
+        exoOrigin: params.get("exoOrigin") || "",
+        category: "all",
+        query: "",
+        categories: [],
+        files: [],
+        selectedPath: "",
+        preview: null,
+        viewMode: "rendered",
+        imageActualSize: false,
+      };
+
+      // Custom renderer hook so 3D / CAD / chemistry previewers can plug in within 5 lines:
+      // window.registerCustomPreviewRenderer([".glb", ".obj", ".stl"], function (container, fileMeta) { ... });
+      var customRenderers = [];
+      window.registerCustomPreviewRenderer = function (exts, renderFn) {
+        if (!Array.isArray(exts) || typeof renderFn !== "function") return;
+        customRenderers.push({
+          exts: exts.map(function (e) { return String(e || "").toLowerCase(); }),
+          render: renderFn,
+        });
+      };
+
+      var $ = function (id) { return document.getElementById(id); };
+
+      function escapeHtml(s) {
+        return String(s || "")
+          .replace(/&/g, "&amp;")
+          .replace(/</g, "&lt;")
+          .replace(/>/g, "&gt;")
+          .replace(/"/g, "&quot;")
+          .replace(/'/g, "&#39;");
+      }
+
+      function formatBytes(n) {
+        var b = Number(n) || 0;
+        if (b < 1024) return b + " B";
+        if (b < 1024 * 1024) return (b / 1024).toFixed(1) + " KB";
+        return (b / (1024 * 1024)).toFixed(2) + " MB";
+      }
+
+      function formatTime(ms) {
+        if (!ms) return "";
+        var d = new Date(ms);
+        var pad = function (x) { return String(x).padStart(2, "0"); };
+        return d.getFullYear() + "-" + pad(d.getMonth() + 1) + "-" + pad(d.getDate()) + " " + pad(d.getHours()) + ":" + pad(d.getMinutes());
+      }
+
+      function categoryLabel(id) {
+        var map = { docs: "文档", code: "代码", media: "图表", config: "配置", other: "其他" };
+        return map[id] || id;
+      }
+
+      // Safe lightweight offline Markdown -> HTML renderer
+      function renderMarkdown(mdText) {
+        var lines = String(mdText || "").replace(/\r\n/g, "\n").split("\n");
+        var out = [];
+        var inCode = false;
+        var codeBuf = [];
+        var listType = "";
+
+        function closeList() {
+          if (listType) {
+            out.push("</" + listType + ">");
+            listType = "";
+          }
+        }
+
+        function inlineFmt(text) {
+          var h = escapeHtml(text);
+          h = h.replace(/`([^`]+)`/g, "<code>$1</code>");
+          h = h.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+          h = h.replace(/\*([^*]+)\*/g, "<em>$1</em>");
+          h = h.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>');
+          return h;
+        }
+
+        for (var i = 0; i < lines.length; i += 1) {
+          var line = lines[i];
+          if (/^\s*```/.test(line)) {
+            closeList();
+            if (!inCode) {
+              inCode = true;
+              codeBuf = [];
+            } else {
+              out.push("<pre><code>" + escapeHtml(codeBuf.join("\n")) + "</code></pre>");
+              inCode = false;
+              codeBuf = [];
+            }
+            continue;
+          }
+          if (inCode) {
+            codeBuf.push(line);
+            continue;
+          }
+          if (!line.trim()) {
+            closeList();
+            continue;
+          }
+          var hm = /^(#{1,4})\s+(.*)$/.exec(line);
+          if (hm) {
+            closeList();
+            var lvl = hm[1].length;
+            out.push("<h" + lvl + ">" + inlineFmt(hm[2]) + "</h" + lvl + ">");
+            continue;
+          }
+          if (/^>\s?/.test(line)) {
+            closeList();
+            out.push("<blockquote>" + inlineFmt(line.replace(/^>\s?/, "")) + "</blockquote>");
+            continue;
+          }
+          if (/^[-*_]{3,}\s*$/.test(line)) {
+            closeList();
+            out.push("<hr />");
+            continue;
+          }
+          var ulm = /^\s*[-*+]\s+(.*)$/.exec(line);
+          if (ulm) {
+            if (listType !== "ul") { closeList(); listType = "ul"; out.push("<ul>"); }
+            out.push("<li>" + inlineFmt(ulm[1]) + "</li>");
+            continue;
+          }
+          var olm = /^\s*\d+\.\s+(.*)$/.exec(line);
+          if (olm) {
+            if (listType !== "ol") { closeList(); listType = "ol"; out.push("<ol>"); }
+            out.push("<li>" + inlineFmt(olm[1]) + "</li>");
+            continue;
+          }
+          // Simple GFM table block
+          if (line.indexOf("|") >= 0 && i + 1 < lines.length && /^\s*\|?[\s:-]+\|[\s|:-]*$/.test(lines[i + 1])) {
+            closeList();
+            var splitRow = function (r) {
+              return r.trim().replace(/^\|/, "").replace(/\|$/, "").split("|").map(function (c) { return c.trim(); });
+            };
+            var headers = splitRow(line);
+            i += 2;
+            var bodyRows = [];
+            while (i < lines.length && lines[i].indexOf("|") >= 0 && lines[i].trim()) {
+              bodyRows.push(splitRow(lines[i]));
+              i += 1;
+            }
+            i -= 1;
+            var tbl = "<table><thead><tr>" + headers.map(function (h) { return "<th>" + inlineFmt(h) + "</th>"; }).join("") + "</tr></thead><tbody>";
+            tbl += bodyRows.map(function (r) {
+              return "<tr>" + r.map(function (c) { return "<td>" + inlineFmt(c) + "</td>"; }).join("") + "</tr>";
+            }).join("");
+            tbl += "</tbody></table>";
+            out.push(tbl);
+            continue;
+          }
+          closeList();
+          out.push("<p>" + inlineFmt(line) + "</p>");
+        }
+        closeList();
+        if (inCode && codeBuf.length) {
+          out.push("<pre><code>" + escapeHtml(codeBuf.join("\n")) + "</code></pre>");
+        }
+        return out.join("\n");
+      }
+
+      function highlightJson(rawText) {
+        var pretty = rawText;
+        try { pretty = JSON.stringify(JSON.parse(rawText), null, 2); } catch (e) {}
+        var escaped = escapeHtml(pretty);
+        return escaped.replace(
+          /(&quot;(?:\\u[a-fA-F0-9]{4}|\\[^u]|[^\\&]|&(?!quot;))*&quot;(\s*:)?|\b(?:true|false|null)\b|-?\d+(?:\.\d*)?(?:[eE][+\-]?\d+)?)/g,
+          function (match) {
+            var cls = "j-num";
+            if (/^&quot;/.test(match)) {
+              cls = /:$/.test(match) ? "j-key" : "j-str";
+            } else if (/true|false/.test(match)) {
+              cls = "j-bool";
+            } else if (/null/.test(match)) {
+              cls = "j-null";
+            }
+            return '<span class="' + cls + '">' + match + "</span>";
+          }
+        );
+      }
+
+      function renderCodeLines(text) {
+        var lines = String(text || "").split(/\r?\n/);
+        var rows = [];
+        for (var i = 0; i < lines.length; i += 1) {
+          rows.push('<tr><td class="code-ln">' + (i + 1) + '</td><td class="code-txt">' + escapeHtml(lines[i]) + "</td></tr>");
+        }
+        return '<div class="code-wrap"><table class="code-table"><tbody>' + rows.join("") + "</tbody></table></div>";
+      }
+
+      function renderCategories() {
+        var bar = $("categoryBar");
+        var total = state.files.length;
+        var chips = [{ id: "all", label: "全部", count: total }].concat(state.categories || []);
+        bar.innerHTML = chips.map(function (c) {
+          var cls = "cat-chip" + (state.category === c.id ? " active" : "");
+          return '<button type="button" class="' + cls + '" data-cat="' + escapeHtml(c.id) + '">' +
+            escapeHtml(c.label) + ' <span class="cat-count">' + c.count + "</span></button>";
+        }).join("") + '<span id="scanMeta" class="scan-meta"></span>';
+      }
+
+      function getFilteredFiles() {
+        var q = state.query.trim().toLowerCase();
+        return state.files.filter(function (f) {
+          if (state.category !== "all" && f.category !== state.category) return false;
+          if (q && f.relPath.toLowerCase().indexOf(q) < 0) return false;
+          return true;
+        });
+      }
+
+      function renderFileList() {
+        var listEl = $("fileList");
+        var filtered = getFilteredFiles();
+        if (filtered.length === 0) {
+          listEl.innerHTML = '<div class="empty-state" style="padding:28px 10px;">当前筛选下没有匹配文件。</div>';
+          return;
+        }
+        listEl.innerHTML = filtered.map(function (f) {
+          var sel = f.relPath === state.selectedPath ? " selected" : "";
+          return '<button type="button" class="file-item' + sel + '" data-path="' + escapeHtml(f.relPath) + '">' +
+            '<div class="file-row">' +
+              '<span class="file-name" title="' + escapeHtml(f.relPath) + '">' + escapeHtml(f.name) + "</span>" +
+              '<span class="file-badge">' + escapeHtml(categoryLabel(f.category)) + "</span>" +
+            "</div>" +
+            '<div class="file-sub">' +
+              '<span class="file-dir">' + escapeHtml(f.dir || "根目录") + "</span>" +
+              "<span>" + formatBytes(f.bytes) + "</span>" +
+            "</div>" +
+          "</button>";
+        }).join("");
+      }
+
+      function renderPreview() {
+        var head = $("viewerHead");
+        var body = $("viewerBody");
+        var actions = $("viewerActions");
+        var p = state.preview;
+        if (!p) {
+          head.style.display = "none";
+          body.innerHTML = '<div class="empty-state">选择左侧任意文件即可毫秒级离线预览。</div>';
+          return;
+        }
+        head.style.display = "flex";
+        $("viewerPath").textContent = p.relPath;
+        var metaParts = [categoryLabel(p.category), formatBytes(p.bytes)];
+        if (typeof p.lineCount === "number") metaParts.push(p.lineCount + " 行");
+        if (p.jsonValid && typeof p.jsonKeyCount === "number") metaParts.push("顶层 " + p.jsonKeyCount + " 项");
+        if (p.mtimeMs) metaParts.push("修改于 " + formatTime(p.mtimeMs));
+        if (p.truncated) metaParts.push("仅显示前 256 KB");
+        $("viewerMeta").textContent = metaParts.join(" · ");
+
+        var btns = [];
+        if (p.previewKind === "markdown" || p.previewKind === "json" || p.previewKind === "svg") {
+          btns.push('<button type="button" class="btn ' + (state.viewMode === "rendered" ? "btn-active" : "") + '" data-mode="rendered">渲染视图</button>');
+          btns.push('<button type="button" class="btn ' + (state.viewMode === "raw" ? "btn-active" : "") + '" data-mode="raw">源码</button>');
+        }
+        if (p.previewKind === "image" || (p.previewKind === "svg" && state.viewMode === "rendered")) {
+          btns.push('<button type="button" class="btn ' + (state.imageActualSize ? "btn-active" : "") + '" data-toggle-zoom="1">' + (state.imageActualSize ? "适应窗口" : "原始尺寸") + "</button>");
+        }
+        btns.push('<a class="btn" href="' + escapeHtml(p.rawUrl) + '" target="_blank" rel="noopener noreferrer" style="text-decoration:none;">原文件</a>');
+        actions.innerHTML = btns.join("");
+
+        // Check if a custom extension renderer is registered for this file extension (e.g. 3D viewer)
+        var customHit = customRenderers.find(function (r) { return r.exts.indexOf(String(p.ext || "").toLowerCase()) >= 0; });
+        if (customHit) {
+          body.innerHTML = '<div id="customRendererMount" class="card"></div>';
+          try {
+            customHit.render($("customRendererMount"), p);
+            return;
+          } catch (err) {
+            body.innerHTML = '<div class="card">自定义渲染器执行出错：' + escapeHtml(err && err.message ? err.message : String(err)) + "</div>";
+            return;
+          }
+        }
+
+        if (p.previewKind === "image" || (p.previewKind === "svg" && state.viewMode === "rendered")) {
+          body.innerHTML = '<div class="img-stage' + (state.imageActualSize ? " actual" : "") + '"><img src="' + escapeHtml(p.rawUrl) + '" alt="' + escapeHtml(p.name) + '" /></div>';
+          return;
+        }
+        if (p.previewKind === "markdown" && state.viewMode === "rendered") {
+          body.innerHTML = '<article class="md-body">' + renderMarkdown(p.content || "") + "</article>";
+          return;
+        }
+        if (p.previewKind === "json" && state.viewMode === "rendered") {
+          body.innerHTML = '<pre class="json-pre">' + highlightJson(p.content || "") + "</pre>";
+          return;
+        }
+        if (p.previewKind === "3d" || p.previewKind === "binary") {
+          body.innerHTML =
+            '<div class="hook-box">' +
+              '<h3 style="margin-top:0;">' + (p.previewKind === "3d" ? "检测到 3D 模型文件" : "二进制 / 专用格式文件") + "：" + escapeHtml(p.name) + "</h3>" +
+              "<p>文件大小：" + formatBytes(p.bytes) + ' · 原文件直链：<a href="' + escapeHtml(p.rawUrl) + '" target="_blank" rel="noopener noreferrer">' + escapeHtml(p.rawUrl) + "</a></p>" +
+              "<p>你可以直接把自己的 Three.js / WebGL / 化学分子渲染器挂到下面 5 行钩子里，2 分钟接进外骨骼：</p>" +
+              '<pre>window.registerCustomPreviewRenderer([".glb", ".gltf", ".obj", ".stl"], (el, file) =&gt; {\n  // 使用 file.rawUrl 直接加载本地模型，完全不走外网\n  renderYour3DScene(el, file.rawUrl);\n});</pre>' +
+            "</div>";
+          return;
+        }
+
+        body.innerHTML = renderCodeLines(p.content || "");
+      }
+
+      async function selectFile(relPath) {
+        state.selectedPath = relPath;
+        state.viewMode = "rendered";
+        state.imageActualSize = false;
+        renderFileList();
+        var body = $("viewerBody");
+        body.innerHTML = '<div class="empty-state">读取预览中…</div>';
+        try {
+          var qs = new URLSearchParams();
+          if (state.workspaceDir) qs.set("workspace", state.workspaceDir);
+          qs.set("path", relPath);
+          var res = await fetch("/api/preview?" + qs.toString());
+          var data = await res.json();
+          if (!res.ok || !data.ok) {
+            state.preview = null;
+            $("viewerHead").style.display = "none";
+            body.innerHTML = '<div class="card">无法预览该文件：' + escapeHtml(data.error || ("HTTP " + res.status)) + "</div>";
+            return;
+          }
+          state.preview = data;
+          renderPreview();
+        } catch (err) {
+          body.innerHTML = '<div class="card">读取预览失败：' + escapeHtml(err && err.message ? err.message : String(err)) + "</div>";
+        }
+      }
+
+      async function loadWorkspace(targetDir) {
+        var qs = new URLSearchParams();
+        if (targetDir) qs.set("workspace", targetDir);
+        try {
+          var res = await fetch("/api/files" + (qs.toString() ? "?" + qs.toString() : ""));
+          var data = await res.json();
+          if (!res.ok || !data.ok) {
+            $("wsPill").textContent = "工作区不可用";
+            $("fileList").innerHTML = '<div class="empty-state" style="padding:20px;">' + escapeHtml(data.error || "加载工作区失败") + "</div>";
+            return;
+          }
+          state.workspaceDir = data.workspaceDir;
+          state.categories = data.categories || [];
+          state.files = data.files || [];
+          $("wsPill").textContent = data.workspaceName + (state.exoOrigin ? " · 已连外骨骼" : "");
+          $("wsPill").title = data.workspaceDir + (state.exoOrigin ? (" (外骨骼: " + state.exoOrigin + ")") : "");
+          $("wsInput").value = data.workspaceDir;
+          renderCategories();
+          var metaEl = $("scanMeta");
+          if (metaEl) {
+            metaEl.textContent = "共 " + data.totalFiles + " 个文件" + (data.truncated ? "（已截断）" : "") + " · " + data.scannedMs + "ms";
+          }
+          renderFileList();
+          var existsStill = state.files.some(function (f) { return f.relPath === state.selectedPath; });
+          if (existsStill) {
+            selectFile(state.selectedPath);
+          } else if (state.files.length > 0) {
+            var preferred = state.files.find(function (f) { return /^readme\.md$/i.test(f.name); }) || state.files[0];
+            selectFile(preferred.relPath);
+          } else {
+            state.selectedPath = "";
+            state.preview = null;
+            renderPreview();
+          }
+        } catch (err) {
+          $("fileList").innerHTML = '<div class="empty-state" style="padding:20px;">连接本地预览服务失败：' + escapeHtml(err && err.message ? err.message : String(err)) + "</div>";
+        }
+      }
+
+      $("categoryBar").addEventListener("click", function (ev) {
+        var btn = ev.target.closest("[data-cat]");
+        if (!btn) return;
+        state.category = btn.getAttribute("data-cat") || "all";
+        renderCategories();
+        renderFileList();
+      });
+
+      $("fileList").addEventListener("click", function (ev) {
+        var btn = ev.target.closest("[data-path]");
+        if (!btn) return;
+        selectFile(btn.getAttribute("data-path") || "");
+      });
+
+      $("viewerActions").addEventListener("click", function (ev) {
+        var modeBtn = ev.target.closest("[data-mode]");
+        if (modeBtn) {
+          state.viewMode = modeBtn.getAttribute("data-mode") || "rendered";
+          renderPreview();
+          return;
+        }
+        var zoomBtn = ev.target.closest("[data-toggle-zoom]");
+        if (zoomBtn) {
+          state.imageActualSize = !state.imageActualSize;
+          renderPreview();
+        }
+      });
+
+      $("searchInput").addEventListener("input", function (ev) {
+        state.query = ev.target.value || "";
+        renderFileList();
+      });
+
+      $("refreshBtn").addEventListener("click", function () {
+        loadWorkspace(state.workspaceDir);
+      });
+
+      $("toggleWsBtn").addEventListener("click", function () {
+        $("wsEditor").classList.toggle("open");
+        if ($("wsEditor").classList.contains("open")) $("wsInput").focus();
+      });
+      $("cancelWsBtn").addEventListener("click", function () {
+        $("wsEditor").classList.remove("open");
+      });
+      $("applyWsBtn").addEventListener("click", function () {
+        var next = $("wsInput").value.trim();
+        if (!next) return;
+        $("wsEditor").classList.remove("open");
+        state.selectedPath = "";
+        loadWorkspace(next);
+      });
+      $("wsInput").addEventListener("keydown", function (ev) {
+        if (ev.key === "Enter") $("applyWsBtn").click();
+      });
+
+      // Allow Exoskeleton host frame to push workspace updates seamlessly
+      window.addEventListener("message", function (ev) {
+        var d = ev && ev.data;
+        if (!d || typeof d !== "object") return;
+        if (d.type === "exoskeleton:workspace" && typeof d.workspaceDir === "string" && d.workspaceDir.trim()) {
+          state.selectedPath = "";
+          loadWorkspace(d.workspaceDir.trim());
+        }
+      });
+
+      loadWorkspace(state.workspaceDir);
+    })();
+  </script>
+</body>
+</html>

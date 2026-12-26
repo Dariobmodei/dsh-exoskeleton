@@ -20,7 +20,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 const TEST_DIR = dirname(fileURLToPath(import.meta.url));
 const SHELL_ROOT = resolve(TEST_DIR, "..");
 const REPO_ROOT = resolve(SHELL_ROOT, "..", "..");
-const APP_HTML_PATH = join(SHELL_ROOT, "ui", "app.html");
+const BRIDGE_BUNDLE_PATH = join(SHELL_ROOT, "ui", "bridge.bundle.js");
 const DAEMON_SERVER_SCRIPT = join(REPO_ROOT, "daemon", "server.mjs");
 const SHOTS_DIR = process.env.EXO_SHOTS_DIR
   ? resolve(process.env.EXO_SHOTS_DIR)
@@ -338,9 +338,9 @@ async function forwardDaemonHttp(isolatedDaemon, rpcArgs) {
 }
 
 async function run() {
-  assert.ok(existsSync(APP_HTML_PATH), `Missing built HTML: ${APP_HTML_PATH}`);
+  assert.ok(existsSync(BRIDGE_BUNDLE_PATH), `Missing built bridge bundle: ${BRIDGE_BUNDLE_PATH}`);
   assert.ok(existsSync(DAEMON_SERVER_SCRIPT), `Missing daemon server script: ${DAEMON_SERVER_SCRIPT}`);
-  const appHtml = readFileSync(APP_HTML_PATH, "utf8");
+  const bridgeCode = readFileSync(BRIDGE_BUNDLE_PATH, "utf8");
   mkdirSync(SHOTS_DIR, { recursive: true });
 
   // 1. Start a live isolated Exoskeleton Core Daemon in a clean non-Git workspace (true first-run state)
@@ -379,7 +379,16 @@ async function run() {
       }),
     });
 
-    // 2. Host server wrapping `app.html` with Antigravity CSP + live daemon_http forwarding
+    // 2. Fetch live thin-shell HTML from isolated daemon and inject local bridge.bundle.js
+    const liveShellRes = await fetch(`${isolatedDaemon.origin}/api/exoskeleton/ui/shell-html?host=antigravity`);
+    assert.equal(liveShellRes.status, 200, "live shell-html route must return 200");
+    const rawShellHtml = await liveShellRes.text();
+    const safeBridge = bridgeCode.replaceAll("</script>", "<\\/script>");
+    const bridgeTag = `<script data-exoskeleton-bridge="antigravity">${safeBridge}</script>`;
+    const appHtml = rawShellHtml.includes("<!--EXOSKELETON_BRIDGE_SLOT-->")
+      ? rawShellHtml.replace("<!--EXOSKELETON_BRIDGE_SLOT-->", bridgeTag)
+      : rawShellHtml.replace(/<\/head>/i, `${bridgeTag}\n</head>`);
+
     server = http.createServer(async (req, res) => {
       const url = new URL(req.url || "/", "http://127.0.0.1");
       if (url.pathname === "/panel.html") {

@@ -224,7 +224,9 @@ describe("Desktop Stage-1 core routes: AI discovery, backup connect/disconnect, 
       expect(connBody.ok).toBe(true);
       expect(connBody.id).toBe("cursor");
       expect(connBody.connected).toBe(true);
-      expect(connBody.message).toContain("已连上 Cursor");
+      expect(connBody).toMatchObject({ installed: true, live: false, needsRestart: true });
+      expect(connBody.message).toContain("已写入 Cursor 配置");
+      expect(connBody.message).toContain("尚未确认在线");
       expect(connBody.backupPath).toMatch(/mcp\.json\.exo-backup-.*\.json$/);
       expect(existsSync(connBody.backupPath)).toBe(true);
       expect(readFileSync(connBody.backupPath, "utf8")).toBe(originalCursorRaw);
@@ -285,7 +287,8 @@ describe("Desktop Stage-1 core routes: AI discovery, backup connect/disconnect, 
       expect(connAgy.status).toBe(200);
       const agyTarget = join(fakeHome, ".gemini", "config", "plugins", "exoskeleton-shell");
       expect(existsSync(join(agyTarget, "plugin.json"))).toBe(true);
-      expect(existsSync(join(agyTarget, "ui", "app.html"))).toBe(true);
+      expect(existsSync(join(agyTarget, "ui", "bridge.bundle.js"))).toBe(true);
+      expect(existsSync(join(agyTarget, "ui", "app.html"))).toBe(false);
       expect(existsSync(join(agyTarget, "ui-src"))).toBe(false);
       expect(existsSync(join(agyTarget, "node_modules"))).toBe(false);
       expect(existsSync(join(agyTarget, ".shots"))).toBe(false);
@@ -475,14 +478,15 @@ describe("Desktop Stage-1 core routes: AI discovery, backup connect/disconnect, 
     expect(mainHtml).toContain("正在检查电脑里已经安装的 AI 软件");
     expect(mainHtml).toContain("找到你电脑里的 ");
     expect(mainHtml).toContain("一键装进 ");
-    expect(mainHtml).toContain("重启一次就会自动连上");
-    expect(mainHtml).toContain("我重启好了，重新检查");
+    expect(mainHtml).toContain("已配置，尚未确认在线");
+    expect(mainHtml).toContain('id="customDirHost"');
+    expect(mainHtml).toContain("我重启好了，重新检测");
     expect(mainHtml).toContain("不知道怎么连，或用的是其他 AI 软件？把这句话直接发给你的 AI");
     expect(mainHtml).toContain("一键复制发给我的 AI");
     expect(mainHtml).toContain("给 AI 看的本机接入口明细");
-    expect(mainHtml).toContain("没搜到 DSH / 反重力？手动指定目录");
-    expect(mainHtml).toContain("电脑里一台 AI 软件都没装？粘贴接入密码在这里直接聊");
-    expect(mainHtml).toContain("粘贴接入密码（API Key）");
+    expect(mainHtml).toContain("没自动搜到？手动指定 AI 软件目录");
+    expect(mainHtml).toContain("用接口密钥直接聊天");
+    expect(mainHtml).toContain("粘贴接口密钥");
     expect(mainHtml).toContain("带我 30 秒领一个");
     expect(mainHtml).toContain("先免费逛逛");
     expect(mainHtml).toContain("帮我给一段论文或报告去 AI 味儿");
@@ -546,7 +550,7 @@ describe("Desktop Stage-1 core routes: AI discovery, backup connect/disconnect, 
       expect(() => new Function(code)).not.toThrow();
     }
     expect(uiHtml).toContain("离线教具（含论文去 AI 味教程）");
-    expect(uiHtml).toContain("免联网打开内置教具（论文去 AI 味儿 5 篇教程 + 本地测稿）");
+    expect(uiHtml).toContain("打开内置使用指南与离线教具");
     expect(uiHtml).toContain('id="kitsModal"');
     expect(uiHtml).toContain("把这份教具发给 AI");
     expect(uiHtml).toContain("导入循环流程");

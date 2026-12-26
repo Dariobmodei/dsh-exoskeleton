@@ -49,6 +49,14 @@ export function locateTicketDir(
   return undefined;
 }
 
+/** Existing host participants already handle assignment and independent review. */
+export function participantTicket(ticketsRoot: string, payload: unknown): boolean {
+  if (!payload || typeof payload !== "object") return false;
+  const id = (payload as Record<string, unknown>).ticketId;
+  const located = typeof id === "string" ? locateTicketDir(ticketsRoot, id) : undefined;
+  return !!located && readTicketMetaRecord(located.dir).executionMode === "participants";
+}
+
 export function updateTicketMeta(
   ticketsRoot: string,
   workspaceDir: string,
@@ -118,6 +126,8 @@ function scanColumn(
     const reviewMtime = column === "in-review" ? mtimeMsOf(join(ticketDir, "review.md")) : undefined;
     const guideMtime = column === "in-review" ? mtimeMsOf(guidePath) : undefined;
     const meta = readTicketMetaRecord(ticketDir);
+    // This also covers cold start, explicit sync, remote resume and host reattachment.
+    if (meta.executionMode === "participants") continue;
     const workDir = strField(meta, "workDir");
     const roleId = strField(meta, "roleId");
     const title = strField(meta, "title");
